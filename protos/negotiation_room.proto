@@ -1,6 +1,5 @@
 // SW4RM Protocol - Negotiation Room Proto Definition
 // Namespace Convention: sw4rm.{service} (e.g., sw4rm.negotiation_room)
-// See: docs/IMPLEMENTATION_PLAN.md Phase 1.1 for namespace standards.
 
 syntax = "proto3";
 
