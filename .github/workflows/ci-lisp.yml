@@ -35,6 +35,7 @@ jobs:
         working-directory: sdks/cl_sdk
         run: |
           ros run --non-interactive \
+               --eval '(sb-ext:disable-debugger)' \
                --eval '(push (truename ".") asdf:*central-registry*)' \
                --eval '(ql:quickload :sw4rm-sdk :silent t)' \
                --eval '(format t "~%Dependencies installed successfully~%")'
@@ -42,6 +43,7 @@ jobs:
       - name: Run tests with every canonical RPC over native gRPC
         run: |
           python tests/sdk_parity/with_wire_server.py -- ros run --non-interactive \
+               --eval '(sb-ext:disable-debugger)' \
                --eval '(push (truename "sdks/cl_sdk/") asdf:*central-registry*)' \
                --eval '(ql:quickload :sw4rm-sdk :silent t)' \
                --eval '(ql:quickload :fiveam :silent t)' \
@@ -51,6 +53,7 @@ jobs:
         working-directory: sdks/cl_sdk
         run: |
           ros run --non-interactive \
+               --eval '(sb-ext:disable-debugger)' \
                --eval '(push (truename ".") asdf:*central-registry*)' \
                --eval '(ql:quickload :sw4rm-sdk :silent t)' \
                --eval '(load "examples/echo-agent.lisp")' \

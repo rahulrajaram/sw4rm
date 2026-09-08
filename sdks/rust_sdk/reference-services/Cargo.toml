@@ -21,7 +21,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 async-trait = "0.1"
 dashmap = "6.0"
-clap = { version = "4.0", features = ["derive"] }
+clap = { version = "4.0", features = ["derive", "env"] }
 sw4rm-sdk = { path = "../../../sdks/rust_sdk" }
 base64 = "0.22"
 reqwest = { version = "0.12", features = ["json", "stream"] }

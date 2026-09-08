@@ -48,7 +48,22 @@ struct MockRouterService {
     >,
 }
 
+/// Poll until `condition` holds, so slow machines do not lose a fixed-sleep race.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 impl MockRouterService {
+    fn has_stream(&self, agent_id: &str) -> bool {
+        self.streams.lock().unwrap().contains_key(agent_id)
+    }
+
     fn send_to(&self, agent_id: &str, env: sw4rm::common::Envelope) {
         if let Some(tx) = self.streams.lock().unwrap().get(agent_id) {
             let _ = tx.send(Ok(sw4rm::router::StreamItem {
@@ -153,6 +168,11 @@ impl Agent for SmokeAgent {
 
 #[tokio::test]
 async fn test_runtime_stream_and_preemption() {
+    // The runtime persists activity to a fixed file name in the working
+    // directory. Isolate it; this is the only test in this process.
+    let state_dir = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(state_dir.path()).unwrap();
+
     // Start mock server (registry + router)
     let server = MockServer::start().await;
     let endpoints = Endpoints {
@@ -182,11 +202,16 @@ async fn test_runtime_stream_and_preemption() {
     // Run runtime in background
     let rt_handle = tokio::spawn(async move {
         // Run until shutdown (we'll trigger later)
-        let _ = runtime.run(agent).await;
+        if let Err(error) = runtime.run(agent).await {
+            eprintln!("agent runtime exited early: {error}");
+        }
     });
 
-    // Give runtime time to init
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // The mock router drops messages for agents that have not subscribed yet.
+    wait_until("the agent to subscribe", || {
+        server.router.has_stream("smoke-agent")
+    })
+    .await;
 
     // Send a DATA message to agent stream
     let env = sw4rm::common::Envelope {
@@ -210,8 +235,10 @@ async fn test_runtime_stream_and_preemption() {
     };
     server.send_to_agent("smoke-agent", env);
 
-    // Wait for processing
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    wait_until("the message to be handled", || {
+        msgs.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
     assert_eq!(msgs.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // Trigger preemption by sending a CONTROL JSON message

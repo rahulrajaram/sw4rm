@@ -154,5 +154,9 @@ message construction in context:
 - [:simple-rust: Rust echo agent](https://github.com/rahulrajaram/sw4rm/tree/master/sdks/rust_sdk/examples/echo_agent.rs)
 - [:simple-typescript: TypeScript echo agent](https://github.com/rahulrajaram/sw4rm/tree/master/sdks/js_sdk/examples/echoAgent.ts)
 
-If the generated Python protobuf modules are absent, run `make protos` before
-using the Python client.
+If the generated Python protobuf modules are absent, generate them before using
+the Python client:
+
+```bash
+make protos
+```

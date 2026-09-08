@@ -33,6 +33,8 @@ from pathlib import Path
 
 import grpc
 
+from sbcl_command import sbcl_command
+
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PY_SDK_PATH = REPO_ROOT / "sdks" / "py_sdk"
@@ -151,7 +153,7 @@ def _run_sbcl(script_body: str) -> str:
         script_path = Path(handle.name)
     try:
         completed = subprocess.run(
-            ["sbcl", "--script", str(script_path)],
+            [*sbcl_command(), "--script", str(script_path)],
             cwd=REPO_ROOT,
             text=True,
             capture_output=True,
@@ -189,7 +191,7 @@ def _run_sbcl_transport(script_body: str) -> str:
         script_path = Path(handle.name)
     try:
         completed = subprocess.run(
-            ["sbcl", "--script", str(script_path)],
+            [*sbcl_command(), "--script", str(script_path)],
             cwd=REPO_ROOT,
             text=True,
             capture_output=True,

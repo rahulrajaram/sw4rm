@@ -249,7 +249,6 @@ class HandoffClient:
         This is primarily for testing purposes. In production, this would not
         be available as handoff data would be managed by a distributed service.
         """
-        global _shared_handoffs, _shared_pending_by_agent
         with _shared_lock:
             _shared_handoffs.clear()
             _shared_pending_by_agent.clear()

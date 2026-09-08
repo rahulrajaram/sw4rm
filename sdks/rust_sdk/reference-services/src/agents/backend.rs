@@ -275,6 +275,7 @@ pub async fn run() -> Result<()> {
                         }
                     };
                     super::run_policy::validate_run_argv(&parsed)
+                        .map_err(|e| serde_json::json!({"error": e}))
                 } else {
                     let suggested = params.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
                     let llm_prompt = format!(

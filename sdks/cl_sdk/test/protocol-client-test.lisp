@@ -16,7 +16,7 @@
            (json-text (uiop:run-program (list "gzip" "-dc" (namestring source))
                                         :output :string)))
       (with-input-from-string (stream json-text)
-        (json:decode-json stream))))
+        (json:decode-json stream)))))
 
 (defun wire-json-message (name value)
   (loop for field in (sw4rm-sdk::protocol-message-fields name)

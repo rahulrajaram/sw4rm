@@ -83,7 +83,7 @@ known claim patterns and schema snippet mismatches; it cannot establish that any
 arbitrary sentence is true. The three pre-existing owner extension drafts are
 preserved and are not silently rewritten by the audit.
 
-For contributor setup (docs dependencies, `mkdocs serve`, build and deploy
+For contributor setup (docs dependencies, local preview, build and deploy
 options), see the documentation handbook at `documentation/README.md` in the
 repository — it is excluded from the published site on purpose and lives only
 in the source tree.

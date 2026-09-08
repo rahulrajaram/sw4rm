@@ -151,8 +151,8 @@ flowchart LR
 ```
 
 The reference Python Compose stack currently starts Registry on 50052, Router
-on 50051, and Scheduler on 50053, with service metrics on 9100, 9101, and
-9102. Optional coordination services have separate implementation and
+on 50051, and Scheduler on 50053, with service metrics on ports 9100, 9101,
+and 9102. Optional coordination services have separate implementation and
 deployment requirements; consult [implementation coverage](protocol/implementation.md)
 before designing a topology around them.
 

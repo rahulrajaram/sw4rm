@@ -29,7 +29,8 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             sdks/rust_sdk/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('sdks/rust_sdk/Cargo.lock') }}
+            sdks/rust_sdk/reference-services/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdks/rust_sdk/Cargo.lock', 'sdks/rust_sdk/reference-services/Cargo.lock') }}
 
       - name: Cargo test
         working-directory: sdks/rust_sdk
@@ -60,3 +61,7 @@ jobs:
           PROTO_DIR: ${{ github.workspace }}/protos
         run: |
           cargo test --features llm --locked --color=always
+
+      - name: Cargo test (reference services)
+        working-directory: sdks/rust_sdk/reference-services
+        run: cargo test --locked --color=always

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -10,6 +11,12 @@ from sw4rm.protos import common_pb2
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CODEC_PATH = REPO_ROOT / "sdks" / "cl_sdk" / "src" / "transport" / "protobuf-codec.lisp"
+CL_TEST_DIR = REPO_ROOT / "sdks" / "cl_sdk" / "test"
+
+if str(CL_TEST_DIR) not in sys.path:
+    sys.path.insert(0, str(CL_TEST_DIR))
+
+from sbcl_command import sbcl_command  # noqa: E402
 
 
 def _run_sbcl_script(script_body: str) -> subprocess.CompletedProcess[str]:
@@ -41,7 +48,7 @@ def _run_sbcl_script(script_body: str) -> subprocess.CompletedProcess[str]:
         script_path = Path(handle.name)
 
     return subprocess.run(
-        ["sbcl", "--script", str(script_path)],
+        [*sbcl_command(), "--script", str(script_path)],
         capture_output=True,
         text=True,
         check=False,

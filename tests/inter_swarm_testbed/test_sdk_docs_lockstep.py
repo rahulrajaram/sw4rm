@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -126,7 +127,7 @@ def test_rust_examples_cargo_check() -> None:
 def test_python_secrets_example_runs() -> None:
     """Verify that the Python secrets example runs to completion."""
     result = subprocess.run(
-        ["/home/rahul/311/bin/python", "sdks/py_sdk/examples/secrets_example.py"],
+        [sys.executable, "sdks/py_sdk/examples/secrets_example.py"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

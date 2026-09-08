@@ -69,6 +69,15 @@ def check_docs() -> int:
                 return j
             return None
 
+        def continues_list_item(idx: int) -> bool:
+            """Whether the unbroken text block above idx contains a list item."""
+            for j in range(idx - 1, -1, -1):
+                if lines[j].strip() == "" or in_fence_flags[j] or heading_re.match(lines[j]):
+                    return False
+                if ordered_re.match(lines[j]) or unordered_re.match(lines[j]):
+                    return True
+            return False
+
         for i, line in enumerate(lines):
             if in_fence_flags[i]:
                 continue
@@ -88,6 +97,7 @@ def check_docs() -> int:
                     or unordered_re.match(prev_immediate) is not None
                     or s.startswith("```")
                     or s.startswith("~~~")
+                    or continues_list_item(i)
                 )
                 if not ok:
                     if ordered_re.match(line):
