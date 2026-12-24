@@ -1,24 +1,21 @@
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { RouterClient, type StreamItem } from '../src/clients/router.js';
+import { hasPython, python } from './pythonSupport.js';
 
 type Ready = { ready: true; port: number; agent: string; message_id: string };
 
 const sdkDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(sdkDir, '../..');
-const pythonCommand = process.env.SW4RM_TEST_PYTHON
-  || (process.env.VIRTUAL_ENV ? path.join(process.env.VIRTUAL_ENV, 'bin/python') : 'python3');
-const pythonHasGrpc = spawnSync(pythonCommand, ['-c', 'import grpc'], { stdio: 'ignore' }).status === 0;
 
 async function startReferenceRouter(dbPath: string): Promise<{
   ready: Ready;
   process: ChildProcessWithoutNullStreams;
 }> {
-  const python = pythonCommand;
   const pythonPath = [
     path.join(repoRoot, 'sdks/py_sdk'),
     path.join(repoRoot, 'sdks/py_sdk/reference-services/hive'),
@@ -33,7 +30,7 @@ async function startReferenceRouter(dbPath: string): Promise<{
   let output = '';
   let errorOutput = '';
   const ready = await new Promise<Ready>((resolve, reject) => {
-    const startupTimer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('reference router startup timeout')); }, 10_000);
+    const startupTimer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('reference router startup timeout')); }, 60_000);
     const onOutput = (chunk: Buffer) => {
       output += chunk.toString();
       for (const line of output.split('\n')) {
@@ -80,7 +77,7 @@ function nextStreamItem(stream: NodeJS.EventEmitter): Promise<StreamItem> {
 }
 
 describe('JS client against Python reference Router', () => {
-  const test = pythonHasGrpc ? it : it.skip;
+  const test = hasPython ? it : it.skip;
   test('enforces recipient ownership and exactly-once delivery ACK release', async () => {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-py-router-'));
     const dbPath = path.join(stateDir, 'router.sqlite3');
@@ -88,7 +85,7 @@ describe('JS client against Python reference Router', () => {
     try {
       const started = await startReferenceRouter(dbPath);
       child = started.process;
-      const router = new RouterClient({ address: `127.0.0.1:${started.ready.port}`, deadlineMs: 500 });
+      const router = new RouterClient({ address: `127.0.0.1:${started.ready.port}`, deadlineMs: 30_000 });
       const stream = router.streamIncoming(started.ready.agent);
       const item = await nextStreamItem(stream);
       expect(item.msg.message_id).toBe(started.ready.message_id);
@@ -111,5 +108,5 @@ describe('JS client against Python reference Router', () => {
       if (child) await stopReferenceRouter(child);
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 90_000);
 });

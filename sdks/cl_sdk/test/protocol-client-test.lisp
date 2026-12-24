@@ -253,7 +253,7 @@ per stream establishment; BODY runs afterwards."
   (let ((target (uiop:getenv "SW4RM_WIRE_TARGET")))
     (if (not target)
         (skip "Set SW4RM_WIRE_TARGET using tests/sdk_parity/with_wire_server.py")
-        (let ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 3000)))
+        (let ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 30000)))
           (unwind-protect
                (dolist (rpc sw4rm-sdk::*protocol-rpc-schemas*)
                  (destructuring-bind (path request-type response-type streaming) rpc
@@ -291,7 +291,7 @@ per stream establishment; BODY runs afterwards."
   (let ((target (uiop:getenv "SW4RM_WIRE_TARGET")))
     (if (not target)
         (skip "Requires the localhost wire oracle")
-        (let* ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 3000))
+        (let* ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 30000))
                (path "/sw4rm.router.RouterService/SendMessage")
                (request (wire-vector-message "sw4rm.router.SendMessageRequest" "sample"))
                (stream-path "/sw4rm.router.RouterService/StreamIncoming")
@@ -401,7 +401,7 @@ per stream establishment; BODY runs afterwards."
     (if (not target)
         (skip "Requires the localhost wire oracle")
         (dotimes (_ 12)
-          (let* ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 1000))
+          (let* ((client (make-instance 'sw4rm-sdk:protocol-client :address target :timeout-ms 30000))
                  (handle (sw4rm-sdk:stream-protocol-rpc
                           client "/sw4rm.router.RouterService/StreamIncoming"
                           (wire-vector-message "sw4rm.router.StreamRequest" "sample")

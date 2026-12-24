@@ -9,15 +9,19 @@ PROTOS=$(PROTO_DIR)/*.proto
 $(PY_OUT):
 	mkdir -p $(PY_OUT)
 
+# Generate into a temporary directory and move only changed files into place.
+# Test suites run at the same time must never import a half-written stub.
 protos: $(PY_OUT)
-	@inc=$$($(PYTHON) -c "import pkg_resources, grpc_tools; print(pkg_resources.resource_filename('grpc_tools','_proto'))" 2>/dev/null || true); \
-	if [ -n "$$inc" ]; then \
-	  $(PYTHON) -m grpc_tools.protoc -I$(PROTO_DIR) -I"$$inc" --python_out=$(PY_OUT) --grpc_python_out=$(PY_OUT) --pyi_out=$(PY_OUT) $(PROTOS); \
-	else \
-	  $(PYTHON) -m grpc_tools.protoc -I$(PROTO_DIR) --python_out=$(PY_OUT) --grpc_python_out=$(PY_OUT) --pyi_out=$(PY_OUT) $(PROTOS); \
-	fi
-	@echo "Fixing relative imports..."
-	@cd $(PY_OUT) && sed -i 's/^import \(.*_pb2\)/from . import \1/' *_pb2.py *_pb2_grpc.py
+	@set -e; \
+	tmp=$$(mktemp -d $(PY_OUT)/.tmp.XXXXXX); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	inc=$$($(PYTHON) -c "import pkg_resources, grpc_tools; print(pkg_resources.resource_filename('grpc_tools','_proto'))" 2>/dev/null || true); \
+	$(PYTHON) -m grpc_tools.protoc -I$(PROTO_DIR) $${inc:+-I"$$inc"} --python_out="$$tmp" --grpc_python_out="$$tmp" --pyi_out="$$tmp" $(PROTOS); \
+	sed -i 's/^import \(.*_pb2\)/from . import \1/' "$$tmp"/*_pb2.py "$$tmp"/*_pb2_grpc.py; \
+	for file in "$$tmp"/*; do \
+	  target=$(PY_OUT)/$${file##*/}; \
+	  cmp -s "$$file" "$$target" || mv -f "$$file" "$$target"; \
+	done
 
 .PHONY: check-stubs
 check-stubs:
@@ -33,6 +37,7 @@ smoke-wheel:
 	WHEEL=$$(ls -t dist/*.whl | head -n1); \
 	if [ -z "$$WHEEL" ]; then echo "No wheel found in dist/. Run 'make release' first."; exit 1; fi; \
 	. $(VENV)/bin/activate; \
+	rm -f $(DEV_DEPS_STAMP); \
 	python -m pip install --force-reinstall "$$WHEEL" >/dev/null; \
 	python -c "import json; import subprocess; print('sw4rm import ok'); print(subprocess.run(['sw4rm-doctor'], capture_output=True, text=True).stdout)"
 
@@ -148,13 +153,25 @@ venv:
 	fi
 
 .PHONY: dev-deps
+# Reinstalls only when pyproject.toml changes, one process at a time, so test
+# targets can run together. Delete $(DEV_DEPS_STAMP) to force a reinstall.
+DEV_DEPS_STAMP := $(VENV)/.dev-deps-stamp
+DEPS_LOCK := $(shell command -v flock >/dev/null 2>&1 && echo flock $(VENV)/.deps-lock)
+
 dev-deps: venv
-	$(PYTHON) -m pip install -e ".[dev]"
+	@$(DEPS_LOCK) sh -ec ' \
+	if [ -f $(DEV_DEPS_STAMP) ] && [ ! pyproject.toml -nt $(DEV_DEPS_STAMP) ] \
+	    && $(PYTHON) -m pip show -q sw4rm-sdk 2>/dev/null; then \
+	  echo "[make] Python dependencies are up to date"; \
+	else \
+	  $(PYTHON) -m pip install -e ".[dev]"; \
+	  touch $(DEV_DEPS_STAMP); \
+	fi'
 
 # Documentation targets
 .PHONY: docs-serve docs-build docs-deps
 docs-deps: venv
-	$(PIP) install -e ".[docs]"
+	$(DEPS_LOCK) $(PIP) install -e ".[docs]"
 
 docs-build: docs-deps protos
 	$(PYTHON) -m mkdocs build

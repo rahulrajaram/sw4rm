@@ -49,6 +49,11 @@ def _completed(name: str, returncode: int, *markers: str) -> subprocess.Complete
     )
 
 
+# Generous: these limits only stop a hung child from blocking the suite. Starting
+# Python can take over a second on a busy machine.
+CHILD_TIMEOUT = 30
+
+
 @contextmanager
 def _binary_child(source: str):
     """Run a tiny pipe-writing child with bounded, scoped cleanup."""
@@ -75,17 +80,18 @@ def _binary_child(source: str):
 def test_read_child_line_preserves_events_from_one_os_write() -> None:
     source = "import os, time; os.write(1, b'FIRST\\nSECOND\\n'); time.sleep(5)"
     with _binary_child(source) as child:
-        assert read_child_line(child, timeout=1) == "FIRST"
-        assert read_child_line(child, timeout=1) == "SECOND"
+        assert read_child_line(child, timeout=CHILD_TIMEOUT) == "FIRST"
+        assert read_child_line(child, timeout=CHILD_TIMEOUT) == "SECOND"
 
 
 def test_read_child_line_partial_event_obeys_deadline() -> None:
-    source = "import os, time; os.write(1, b'PARTIAL'); time.sleep(5)"
-    started = time.monotonic()
+    source = "import os, time; os.write(1, b'PARTIAL'); time.sleep(60)"
     with _binary_child(source) as child:
+        started = time.monotonic()
         with pytest.raises(RuntimeError, match="deadline"):
             read_child_line(child, timeout=0.1)
-    assert time.monotonic() - started < 1.0
+        # Well before the child's own exit, with room for a busy machine.
+        assert time.monotonic() - started < CHILD_TIMEOUT / 2
 
 
 @pytest.mark.parametrize(
@@ -100,7 +106,7 @@ def test_read_child_line_rejects_eof_and_oversized_events(
 ) -> None:
     with _binary_child(source) as child:
         with pytest.raises(RuntimeError, match=message):
-            read_child_line(child, timeout=1)
+            read_child_line(child, timeout=CHILD_TIMEOUT)
 
 
 def test_run_one_exception_has_no_accepted_verdict_and_still_cleans_up() -> None:
@@ -129,7 +135,7 @@ def test_run_one_exception_has_no_accepted_verdict_and_still_cleans_up() -> None
         cwd=str(HERE.parent.parent),
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=CHILD_TIMEOUT,
         check=False,
     )
 

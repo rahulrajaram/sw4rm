@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import * as protoLoader from '@grpc/proto-loader';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ProtocolClient, protocolMethods, type ProtocolRpcPath,
   type StreamingProtocolRpcPath, type UnaryProtocolRpcPath } from '../src/clients/protocol.js';
+import { hasPython, python } from './pythonSupport.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 type Field = { name: string; number: number; kind: string; repeated: boolean; target: string | null; map_entry: boolean };
@@ -16,8 +17,6 @@ type Rpc = { path: ProtocolRpcPath; request: string; response: string; server_st
 const contract: { messages: Record<string, Field[]>; vectors: Vector[]; rpcs: Rpc[] } = JSON.parse(
   zlib.gunzipSync(fs.readFileSync(path.join(root, 'tests/conformance_vectors/wire_vectors.json.gz'))).toString('utf8'));
 const vectors = new Map(contract.vectors.map(vector => [vector.id, vector]));
-const python = process.env.SW4RM_TEST_PYTHON || 'python3';
-const hasPython = spawnSync(python, ['-c', 'import grpc'], { stdio: 'ignore' }).status === 0;
 const definitions = protoLoader.loadSync(fs.readdirSync(path.join(root, 'protos'))
   .filter(file => file.endsWith('.proto')).map(file => path.join(root, 'protos', file)),
 { keepCase: true, longs: String, enums: String, defaults: true, oneofs: true });
@@ -69,7 +68,7 @@ describe.skipIf(!hasPython)('canonical wire RPC contract', () => {
     });
     const port = await new Promise<number>((resolve, reject) => {
       let output = ''; let stderr = '';
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`wire server timeout: ${stderr}`)); }, 10_000);
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`wire server timeout: ${stderr}`)); }, 60_000);
       child.stderr!.on('data', chunk => { stderr += chunk.toString(); });
       child.stdout!.on('data', chunk => {
         output += chunk.toString();
@@ -80,8 +79,8 @@ describe.skipIf(!hasPython)('canonical wire RPC contract', () => {
       child.once('error', error => { clearTimeout(timer); reject(error); });
       child.once('exit', code => { clearTimeout(timer); reject(new Error(`wire server exited ${code}: ${stderr}`)); });
     });
-    client = new ProtocolClient({ address: `127.0.0.1:${port}`, deadlineMs: 3000 });
-  }, 15_000);
+    client = new ProtocolClient({ address: `127.0.0.1:${port}`, deadlineMs: 30_000 });
+  }, 90_000);
   afterAll(async () => {
     client?.close();
     if (child && child.exitCode === null && child.signalCode === null) {

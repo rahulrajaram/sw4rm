@@ -101,17 +101,23 @@ describe('TokenBucket', () => {
     expect(bucket.currentTokensPerMinute).toBe(before);
   });
 
-  it('recordSuccess increments success counter for recovery', () => {
+  it('recovers the budget only after enough successes', async () => {
     const bucket = new TokenBucket({
       tokensPerMinute: 100_000,
       enabled: true,
       adaptiveEnabled: true,
+      reductionFactor: 0.5,
+      recoveryFactor: 1.5,
+      cooldownSeconds: 0,
+      successesForRecovery: 3,
     });
+    bucket.recordRateLimit();
 
-    // Should not throw
-    bucket.recordSuccess();
-    bucket.recordSuccess();
-    bucket.recordSuccess();
+    for (const expected of [50_000, 50_000, 75_000]) {
+      bucket.recordSuccess();
+      await bucket.acquire(1);
+      expect(bucket.currentTokensPerMinute).toBeCloseTo(expected, 0);
+    }
   });
 });
 

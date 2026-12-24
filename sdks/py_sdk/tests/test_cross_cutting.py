@@ -100,25 +100,21 @@ def test_structured_formatter_with_correlation_id():
     set_correlation_id(None)
 
 
-def test_sw4rm_logger_methods():
-    """Test SW4RMLogger logging methods."""
-    # Create a test logger
+def test_sw4rm_logger_methods(caplog):
+    """Each method logs at its own level and passes extra fields on."""
     python_logger = logging.getLogger("test.sw4rm")
-    python_logger.setLevel(logging.DEBUG)
-    python_logger.handlers.clear()
-
-    # Add in-memory handler
-    handler = logging.StreamHandler()
-    python_logger.addHandler(handler)
-
     sw4rm_logger = SW4RMLogger(python_logger, agent_id="test-agent")
 
-    # Test all log levels (just make sure they don't crash)
-    sw4rm_logger.debug("Debug message", extra_field="value")
-    sw4rm_logger.info("Info message")
-    sw4rm_logger.warning("Warning message")
-    sw4rm_logger.error("Error message")
-    sw4rm_logger.critical("Critical message")
+    with caplog.at_level(logging.DEBUG, logger="test.sw4rm"):
+        for level in ("debug", "info", "warning", "error", "critical"):
+            getattr(sw4rm_logger, level)(f"{level} message", extra_field=level)
+
+    assert [
+        (r.levelname, r.getMessage(), r.extra_field) for r in caplog.records
+    ] == [
+        (level.upper(), f"{level} message", level)
+        for level in ("debug", "info", "warning", "error", "critical")
+    ]
 
 
 def test_get_logger():
@@ -635,8 +631,12 @@ def test_tracing_logging_integration():
         logger.info("Test message in trace context")
 
 
-def test_config_feature_flags_integration():
-    """Test that config and feature flags integrate correctly."""
+def test_config_feature_flags_integration(monkeypatch):
+    """Feature flags come from the global config unless the environment differs."""
+    monkeypatch.setattr(config, "_global_config", None)
+    monkeypatch.delenv("SW4RM_FEATURE_ENABLE_WORKFLOW", raising=False)
+    monkeypatch.delenv("SW4RM_FEATURE_ENABLE_AUDIT", raising=False)
+
     # Create config with feature flags
     cfg = config.SW4RMConfig(
         feature_flags={
@@ -651,8 +651,8 @@ def test_config_feature_flags_integration():
     # Get feature flags (should read from global config)
     flags = feature_flags.FeatureFlags()
 
-    # Flags should match config
-    # Note: This test may not work as expected if environment variables
-    # override the config. In a clean test environment it should work.
-    # assert flags.is_enabled("ENABLE_WORKFLOW") is True
-    # assert flags.is_enabled("ENABLE_AUDIT") is False
+    assert flags.is_enabled("ENABLE_WORKFLOW") is True
+    assert flags.is_enabled("ENABLE_AUDIT") is False
+
+    monkeypatch.setenv("SW4RM_FEATURE_ENABLE_AUDIT", "true")
+    assert flags.is_enabled("ENABLE_AUDIT") is True

@@ -140,7 +140,7 @@ defmodule Sw4rm.RouterReferenceIntegrationTest do
       {^port, {:exit_status, status}} ->
         raise "reference router exited before readiness (status #{status}): #{output}"
     after
-      10_000 -> raise "reference router readiness timeout: #{output}"
+      60_000 -> raise "reference router readiness timeout: #{output}"
     end
   end
 

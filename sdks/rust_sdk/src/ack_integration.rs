@@ -450,16 +450,34 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[tokio::test]
-    async fn test_ack_lifecycle_manager() {
-        let temp_file = NamedTempFile::new().unwrap();
-        std::fs::remove_file(temp_file.path()).unwrap();
-        let persistence = Box::new(JsonFilePersistence::new(temp_file.path()));
-        let _buffer = PersistentActivityBuffer::new(1000, Some(persistence)).unwrap();
+    async fn sent_message_stays_unacked_until_its_final_ack_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let envelope = data_message();
+        let id = envelope.message_id.clone();
+        assert!(
+            manager
+                .send_message_with_ack(envelope)
+                .await
+                .unwrap()
+                .accepted
+        );
 
-        // Note: We can't easily test with a real RouterClient without a running server
-        // This is a placeholder for the pattern
-        // let router = RouterClient::new("http://localhost:50052").await.unwrap();
-        // let manager = AckLifecycleManager::new(router, buffer, "test-agent".to_string(), true, 30);
+        for (stage, unacked) in [(ack_stage::RECEIVED, 1), (ack_stage::FULFILLED, 0)] {
+            let ack = build_ack_envelope(
+                "peer".to_string(),
+                id.clone(),
+                stage,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let record = manager.process_incoming_ack(&ack).unwrap().unwrap();
+            assert_eq!((record.message_id, record.ack_stage), (id.clone(), stage));
+            assert_eq!(manager.get_unacked_outgoing().unwrap().len(), unacked);
+        }
     }
 
     // Fake router implementing RouterLike to validate pass-through of accepted/reason

@@ -493,13 +493,13 @@ class TestThreadSpawnerShutdown:
         spawner = ThreadSpawner(max_agents=5)
         config = SpawnerConfig(agent_role="worker", agent_type="test")
 
-        spawner.spawn_agent(config)
-        spawner.spawn_agent(config)
+        for _ in range(2):
+            spawner.wait_ready(spawner.spawn_agent(config).agent_id, timeout_s=5)
 
         spawner.shutdown(wait=True)
 
-        # After shutdown, list_agents should show terminated or terminating
-        # Note: shutdown may have cleaned up, this is implementation-dependent
+        statuses = [agent.status for agent in spawner.list_agents()]
+        assert statuses == [AgentStatus.TERMINATED] * 2
 
 
 class TestAgentFactory:
