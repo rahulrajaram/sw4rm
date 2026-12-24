@@ -46,6 +46,8 @@ struct MockRouterService {
             >,
         >,
     >,
+    acks_received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    deliveries_released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Poll until `condition` holds, so slow machines do not lose a fixed-sleep race.
@@ -78,8 +80,13 @@ impl MockRouterService {
 impl sw4rm::router::router_service_server::RouterService for MockRouterService {
     async fn send_message(
         &self,
-        _request: Request<sw4rm::router::SendMessageRequest>,
+        request: Request<sw4rm::router::SendMessageRequest>,
     ) -> std::result::Result<Response<sw4rm::router::SendMessageResponse>, Status> {
+        let message_type = request.into_inner().msg.map(|msg| msg.message_type);
+        if message_type == Some(sw4rm::common::MessageType::Acknowledgement as i32) {
+            self.acks_received
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(Response::new(sw4rm::router::SendMessageResponse {
             accepted: true,
             reason: String::new(),
@@ -104,6 +111,8 @@ impl sw4rm::router::router_service_server::RouterService for MockRouterService {
         &self,
         request: Request<sw4rm::router::DeliveryAckRequest>,
     ) -> std::result::Result<Response<sw4rm::router::DeliveryAckResponse>, Status> {
+        self.deliveries_released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Response::new(sw4rm::router::DeliveryAckResponse {
             recorded: request.into_inner().seq > 0,
         }))
@@ -150,12 +159,17 @@ struct SmokeAgent {
     config: AgentConfig,
     preemption: PreemptionManager,
     msgs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    acks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl Agent for SmokeAgent {
     async fn on_message(&mut self, _envelope: EnvelopeData) -> Result<()> {
         self.msgs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    async fn on_ack(&mut self, _envelope: EnvelopeData) -> Result<()> {
+        self.acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
     fn config(&self) -> &AgentConfig {
@@ -168,8 +182,8 @@ impl Agent for SmokeAgent {
 
 #[tokio::test]
 async fn test_runtime_stream_and_preemption() {
-    // The runtime persists activity to a fixed file name in the working
-    // directory. Isolate it; this is the only test in this process.
+    // By default the runtime persists activity to a file in the working
+    // directory. Isolate it; other tests in this file use absolute paths.
     let state_dir = tempfile::tempdir().unwrap();
     std::env::set_current_dir(state_dir.path()).unwrap();
 
@@ -195,6 +209,7 @@ async fn test_runtime_stream_and_preemption() {
         config: config.clone(),
         preemption: PreemptionManager::new(),
         msgs: msgs.clone(),
+        acks: Default::default(),
     };
 
     let mut runtime = AgentRuntime::new(config);
@@ -269,5 +284,121 @@ async fn test_runtime_stream_and_preemption() {
     // Allow shutdown to propagate
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     // stop runtime
+    rt_handle.abort();
+}
+
+#[tokio::test]
+async fn runtime_keeps_acknowledging_past_activity_capacity() {
+    const MESSAGES: usize = 30;
+    let state_dir = tempfile::tempdir().unwrap();
+    let activity_file = state_dir.path().join("agent.json");
+
+    let server = MockServer::start().await;
+    let endpoints = Endpoints {
+        registry: server.endpoint(),
+        router: server.endpoint(),
+        scheduler: server.endpoint(),
+        ..Endpoints::default()
+    };
+    let config =
+        AgentConfig::new("busy-agent".to_string(), "Busy".to_string()).with_endpoints(endpoints);
+    let agent = SmokeAgent {
+        config: config.clone(),
+        preemption: PreemptionManager::new(),
+        msgs: Default::default(),
+        acks: Default::default(),
+    };
+    let mut runtime = AgentRuntime::new(config)
+        .with_activity_file(&activity_file)
+        .with_activity_capacity(6);
+    let rt_handle = tokio::spawn(async move {
+        if let Err(error) = runtime.run(agent).await {
+            eprintln!("agent runtime exited early: {error}");
+        }
+    });
+    wait_until("the agent to subscribe", || {
+        server.router.has_stream("busy-agent")
+    })
+    .await;
+
+    for i in 0..MESSAGES {
+        server.send_to_agent(
+            "busy-agent",
+            sw4rm::common::Envelope {
+                message_id: format!("m{i}"),
+                producer_id: "tester".to_string(),
+                message_type: sw4rm::common::MessageType::Data as i32,
+                ..Default::default()
+            },
+        );
+    }
+
+    // One RECEIVED and one FULFILLED ACK for every message.
+    wait_until("every message to be acknowledged twice", || {
+        server
+            .router
+            .acks_received
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 2 * MESSAGES
+    })
+    .await;
+    assert!(activity_file.exists());
+    rt_handle.abort();
+}
+
+#[tokio::test]
+async fn runtime_does_not_acknowledge_acks() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let state_dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let endpoints = Endpoints {
+        registry: server.endpoint(),
+        router: server.endpoint(),
+        scheduler: server.endpoint(),
+        ..Endpoints::default()
+    };
+    let config =
+        AgentConfig::new("ack-agent".to_string(), "Ack".to_string()).with_endpoints(endpoints);
+    let msgs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let acks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let agent = SmokeAgent {
+        config: config.clone(),
+        preemption: PreemptionManager::new(),
+        msgs: msgs.clone(),
+        acks: acks.clone(),
+    };
+    let mut runtime =
+        AgentRuntime::new(config).with_activity_file(state_dir.path().join("agent.json"));
+    let rt_handle = tokio::spawn(async move {
+        if let Err(error) = runtime.run(agent).await {
+            eprintln!("agent runtime exited early: {error}");
+        }
+    });
+    wait_until("the agent to subscribe", || {
+        server.router.has_stream("ack-agent")
+    })
+    .await;
+
+    // One valid and one malformed ACK. Both must leave the router's queue.
+    for payload in [r#"{"ack_for_message_id":"m1","ack_stage":3}"#, "not json"] {
+        server.send_to_agent(
+            "ack-agent",
+            sw4rm::common::Envelope {
+                message_id: format!("ack-{}", payload.len()),
+                producer_id: "peer".to_string(),
+                message_type: sw4rm::common::MessageType::Acknowledgement as i32,
+                content_type: "application/json".to_string(),
+                payload: payload.as_bytes().to_vec(),
+                ..Default::default()
+            },
+        );
+    }
+    wait_until("both deliveries to be released", || {
+        server.router.deliveries_released.load(SeqCst) == 2
+    })
+    .await;
+    assert_eq!(server.router.acks_received.load(SeqCst), 0);
+    assert_eq!(msgs.load(SeqCst), 0, "ACKs must not reach on_message");
+    assert_eq!(acks.load(SeqCst), 2);
     rt_handle.abort();
 }

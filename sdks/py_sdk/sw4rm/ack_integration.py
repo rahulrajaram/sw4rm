@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any, Dict, Optional, Callable, List
 from dataclasses import dataclass
 
 from .clients.router import RouterClient
-from .activity_buffer import PersistentActivityBuffer
+from .activity_buffer import FINISHED_ACK_STAGES, PersistentActivityBuffer
+from .exceptions import BufferFullError
 from .persistence import PersistentActivityRecord
 from .acks import build_ack_envelope
 from .error_mapping import ErrorCodeMapper, DEFAULT_MAPPER
 from . import constants as C
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -24,7 +28,11 @@ class SendResult:
 
 
 class ACKLifecycleManager:
-    """Manages ACK lifecycle integration with router responses and activity buffer."""
+    """Manages ACK lifecycle integration with router responses and activity buffer.
+
+    The manager turns on ``evict_finished`` for its buffer: every handled message
+    adds several records, so a full buffer must be able to drop finished ones.
+    """
 
     def __init__(
         self,
@@ -38,6 +46,7 @@ class ACKLifecycleManager:
     ):
         self.router = router_client
         self.buffer = activity_buffer
+        self.buffer.evict_finished = True
         self.agent_id = agent_id
         self.auto_ack = auto_ack
         # Spec default ACK timeout is 10s; align with spec for symmetry
@@ -46,26 +55,44 @@ class ACKLifecycleManager:
 
     def send_message_with_ack(self, envelope: Dict[str, Any]) -> SendResult:
         """Send a message and automatically handle ACK lifecycle."""
+        return self._send_tracked(envelope)
+
+    def _send_tracked(
+        self, envelope: Dict[str, Any], received_update: Optional[Dict[str, Any]] = None
+    ) -> SendResult:
+        """Send and track an envelope.
+
+        ``received_update`` marks the envelope as our ACK for a received message
+        and holds the update for that message's own record. Such an ACK is sent
+        even if the buffer has no room to track it.
+        """
         message_id = envelope.get("message_id", "")
-        
+        activity_record = None
+
         try:
-            # Record outgoing message
-            activity_record = self.buffer.record_outgoing(envelope)
-            
+            try:
+                activity_record = self.buffer.record_outgoing(envelope)
+            except BufferFullError as e:
+                if received_update is None:
+                    raise
+                logger.warning("Sending ACK %s untracked: %s", message_id, e)
+
             # Send to router
             response = self.router.send_message(envelope)
-            
+
             # Process router response
             accepted = getattr(response, 'accepted', False)
             reason = getattr(response, 'reason', '')
-            
+
             # Generate automatic ACK based on router response
-            if self.auto_ack:
+            if self.auto_ack and activity_record:
                 ack_stage = C.FULFILLED if accepted else C.REJECTED
                 error_code = C.ERROR_CODE_UNSPECIFIED if accepted else C.VALIDATION_ERROR
-                
-                # Update activity record
                 activity_record.ack(ack_stage, error_code, reason)
+
+            if received_update is not None:
+                self._update_received(received_update, accepted, reason)
+            if self.auto_ack or received_update is not None:
                 self.buffer.flush()
 
             return SendResult(
@@ -79,9 +106,12 @@ class ACKLifecycleManager:
         except Exception as e:
             # Handle send failure using configurable error mapper
             error_code = self.error_mapper.map_exception(e)
-            
-            if message_id in self.buffer._by_id:
-                self.buffer._by_id[message_id].ack(C.FAILED, error_code, str(e))
+
+            if activity_record:
+                activity_record.ack(C.FAILED, error_code, str(e))
+            if received_update is not None:
+                self._update_received(received_update, False, str(e))
+            if activity_record or received_update is not None:
                 self.buffer.flush()
 
             return SendResult(
@@ -89,8 +119,22 @@ class ACKLifecycleManager:
                 message_id=message_id,
                 accepted=False,
                 reason=str(e),
-                activity_record=self.buffer.get(message_id)
+                activity_record=activity_record
             )
+
+    def _update_received(self, update: Dict[str, Any], accepted: bool, reason: str) -> None:
+        """Move a received message's own record to the stage we acknowledged.
+
+        A final stage is recorded even if the router did not take the ACK: our
+        handling is over, and an unreachable router must not fill the buffer.
+        """
+        if not accepted:
+            if update["ack_stage"] not in FINISHED_ACK_STAGES:
+                return
+            problem = f"ACK not accepted: {reason}"
+            note = update["note"]
+            update = {**update, "note": f"{note} ({problem})" if note else problem}
+        self.buffer.ack(update)
 
     def process_incoming_ack(self, envelope: Dict[str, Any]) -> Optional[PersistentActivityRecord]:
         """Process an incoming ACK message and update activity records."""
@@ -117,7 +161,12 @@ class ACKLifecycleManager:
             return None
 
     def send_ack(self, ack_for_message_id: str, stage: int, error_code: int = C.ERROR_CODE_UNSPECIFIED, note: str = "") -> SendResult:
-        """Send an ACK message for a received message."""
+        """Send an ACK message for a received message.
+
+        The received message's own record moves to ``stage`` once the router
+        accepts the ACK. A final stage is recorded either way, with a note if
+        the ACK was not accepted; check the result to retry it.
+        """
         ack_envelope = build_ack_envelope(
             producer_id=self.agent_id,
             ack_for_message_id=ack_for_message_id,
@@ -126,7 +175,15 @@ class ACKLifecycleManager:
             note=note
         )
         
-        return self.send_message_with_ack(ack_envelope)
+        return self._send_tracked(
+            ack_envelope,
+            {
+                "ack_for_message_id": ack_for_message_id,
+                "ack_stage": stage,
+                "error_code": error_code,
+                "note": note,
+            },
+        )
 
     def get_unacked_outgoing(self) -> List[PersistentActivityRecord]:
         """Get outgoing messages that need ACK reconciliation."""
@@ -159,8 +216,12 @@ class ACKLifecycleManager:
         """Automatically send RECEIVED ACK for incoming message."""
         message_id = envelope.get("message_id", "")
         
-        # Record incoming message first
-        self.buffer.record_incoming(envelope)
+        # Record incoming message first. Tracking is advisory (spec section 10):
+        # a full buffer must not stop the message from being handled.
+        try:
+            self.buffer.record_incoming(envelope)
+        except BufferFullError as e:
+            logger.warning("Handling message %s untracked: %s", message_id, e)
         
         # Send RECEIVED ACK
         return self.send_ack(message_id, C.RECEIVED)
@@ -204,14 +265,19 @@ class MessageProcessor:
         message_type = envelope.get("message_type", C.MESSAGE_TYPE_UNSPECIFIED)
         message_id = envelope.get("message_id", "")
 
+        # Never answer an ACK with an ACK, even a malformed one: two agents
+        # would keep acknowledging each other forever.
+        if message_type == C.ACKNOWLEDGEMENT:
+            try:
+                self.ack_manager.process_incoming_ack(envelope)
+            except Exception as e:
+                logger.warning("Ignoring unusable ACK %s: %s", message_id, e)
+                return SendResult(success=False, message_id=message_id, accepted=False, reason=str(e))
+            return SendResult(success=True, message_id=message_id, accepted=True, reason="ACK processed")
+
         try:
             # Send RECEIVED ACK immediately
             self.ack_manager.auto_ack_received(envelope)
-
-            # Handle ACK messages specially
-            if message_type == C.ACKNOWLEDGEMENT:
-                self.ack_manager.process_incoming_ack(envelope)
-                return SendResult(success=True, message_id=message_id, accepted=True, reason="ACK processed")
 
             # Send READ ACK before processing
             self.ack_manager.auto_ack_read(message_id)

@@ -63,6 +63,7 @@ export * from './internal/runtime/activityBuffer.js';
 export {
   AckState,
   ACKLifecycleManager,
+  ACKLifecycleOptions,
   // Skip AckStage — canonical version exported from constants/index.js
 } from './internal/runtime/ackLifecycle.js';
 export {

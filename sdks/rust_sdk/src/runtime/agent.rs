@@ -1,13 +1,15 @@
-use crate::ack_integration::AckLifecycleManager;
+use crate::ack_integration::{AckLifecycleManager, SendResult};
 use crate::activity_buffer::PersistentActivityBuffer;
 use crate::clients::*;
 use crate::config::AgentConfig;
 use crate::envelope::EnvelopeData;
+use crate::persistence::JsonFilePersistence;
 use crate::proto::sw4rm::common::AgentState;
 use crate::runtime::preemption::PreemptionManager;
 use crate::{Error, Result};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
@@ -86,6 +88,15 @@ pub trait Agent: Send + Sync {
         Ok(())
     }
 
+    /// Handle an ACK for a message this agent sent
+    ///
+    /// The runtime has already updated its activity log. ACKs are not passed to
+    /// `on_message` and are never acknowledged themselves.
+    async fn on_ack(&mut self, envelope: EnvelopeData) -> Result<()> {
+        let _ = envelope; // Default: the activity log update is enough
+        Ok(())
+    }
+
     /// Get the agent's configuration
     fn config(&self) -> &AgentConfig;
 
@@ -93,13 +104,31 @@ pub trait Agent: Send + Sync {
     fn preemption_manager(&self) -> &PreemptionManager;
 }
 
+const DEFAULT_ACTIVITY_CAPACITY: usize = 1000;
+
 /// Runtime for executing SW4RM agents
+///
+/// The runtime tracks messages in an activity file, by default
+/// `sw4rm_activity.json` in the working directory. The file supports a single
+/// writer: give each agent its own with [`AgentRuntime::with_activity_file`].
 pub struct AgentRuntime {
     config: AgentConfig,
     preemption: PreemptionManager,
     registry_client: Option<RegistryClient>,
     router_client: Option<RouterClient>,
     scheduler_client: Option<SchedulerClient>,
+    activity_file: Option<PathBuf>,
+    activity_capacity: usize,
+}
+
+/// Message handling continues when an ACK cannot be sent, tracked or saved, but
+/// the problem must be visible.
+fn log_ack_problem(stage: &str, message_id: &str, result: Result<SendResult>) {
+    match result {
+        Ok(sent) if sent.accepted => {}
+        Ok(sent) => tracing::warn!("{} ACK for {} refused: {}", stage, message_id, sent.reason),
+        Err(error) => tracing::error!("{} ACK for {} failed: {}", stage, message_id, error),
+    }
 }
 
 impl AgentRuntime {
@@ -111,7 +140,25 @@ impl AgentRuntime {
             registry_client: None,
             router_client: None,
             scheduler_client: None,
+            activity_file: None,
+            activity_capacity: DEFAULT_ACTIVITY_CAPACITY,
         }
+    }
+
+    /// Store message activity in this file. Its directory must already exist.
+    pub fn with_activity_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.activity_file = Some(path.into());
+        self
+    }
+
+    /// Set how many activity records to keep (default 1000).
+    ///
+    /// Each handled message uses three: itself and two ACKs. When the log is
+    /// full, the oldest finished records are dropped. If only unfinished records
+    /// remain, new messages are still handled and acknowledged but not tracked.
+    pub fn with_activity_capacity(mut self, max_records: usize) -> Self {
+        self.activity_capacity = max_records;
+        self
     }
 
     /// Initialize the runtime by connecting to services
@@ -241,7 +288,12 @@ impl AgentRuntime {
     {
         if let Some(router_client) = &mut self.router_client {
             // Initialize ACK manager for automatic ACK lifecycle handling
-            let buffer = PersistentActivityBuffer::new(1000, None)?;
+            let persistence = match &self.activity_file {
+                Some(path) => JsonFilePersistence::new(path),
+                None => JsonFilePersistence::default(),
+            };
+            let buffer =
+                PersistentActivityBuffer::new(self.activity_capacity, Some(Box::new(persistence)))?;
             let ack_manager = AckLifecycleManager::new(
                 router_client.clone(),
                 buffer,
@@ -262,24 +314,43 @@ impl AgentRuntime {
                         Ok(incoming) => {
                             let envelope = incoming.envelope;
                             let delivery_seq = incoming.seq;
-                            // Send RECEIVED ACK immediately
-                            let _ = ack_manager.auto_ack_received(&envelope).await;
-
                             let message_id = envelope.message_id.clone();
                             let msg_type = envelope.message_type;
+                            // Answering an ACK with an ACK would make two agents
+                            // acknowledge each other forever.
+                            let is_ack =
+                                msg_type == crate::constants::message_type::ACKNOWLEDGEMENT;
+                            if is_ack {
+                                if let Err(e) = ack_manager.process_incoming_ack(&envelope) {
+                                    tracing::warn!("Unusable ACK {}: {}", message_id, e);
+                                }
+                            } else {
+                                let received = ack_manager.auto_ack_received(&envelope).await;
+                                log_ack_problem("RECEIVED", &message_id, received);
+                            }
 
                             if let Err(e) = Self::dispatch_message(&mut agent, envelope).await {
                                 tracing::error!("Error processing message: {}", e);
-                                let _ = ack_manager.auto_ack_failed(message_id.clone(), &e).await;
+                                if !is_ack {
+                                    let failed =
+                                        ack_manager.auto_ack_failed(message_id.clone(), &e).await;
+                                    log_ack_problem("FAILED", &message_id, failed);
+                                }
                             } else {
                                 let note = if msg_type == crate::constants::message_type::CONTROL {
                                     "Processed CONTROL"
                                 } else {
                                     "Processed successfully"
                                 };
-                                let _ = ack_manager
-                                    .auto_ack_fulfilled(message_id.clone(), Some(note.to_string()))
-                                    .await;
+                                if !is_ack {
+                                    let fulfilled = ack_manager
+                                        .auto_ack_fulfilled(
+                                            message_id.clone(),
+                                            Some(note.to_string()),
+                                        )
+                                        .await;
+                                    log_ack_problem("FULFILLED", &message_id, fulfilled);
+                                }
                                 if let Err(error) = delivery_ack_client
                                     .ack_delivered(&delivery_agent_id, delivery_seq)
                                     .await
@@ -329,6 +400,7 @@ impl AgentRuntime {
             x if x == MessageType::ToolCall as i32 => agent.on_tool_call(envelope).await,
             x if x == MessageType::HitlInvocation as i32 => agent.on_hitl(envelope).await,
             x if x == MessageType::Negotiation as i32 => agent.on_negotiation(envelope).await,
+            x if x == MessageType::Acknowledgement as i32 => agent.on_ack(envelope).await,
             _ => {
                 tracing::warn!("Unknown message type: {}", envelope.message_type);
                 agent.on_message(envelope).await

@@ -56,6 +56,11 @@ message Ack {
 | `FAILED` | 5 | Processing failed |
 | `TIMED_OUT` | 6 | Processing deadline expired |
 
+Never answer an ACK envelope with another ACK envelope, even if it is malformed:
+two agents would keep acknowledging each other. Release its router delivery with
+`AckDelivery` as usual. The Python and Rust message processors and the Rust
+runtime follow this rule. The Rust runtime passes ACKs to `Agent::on_ack`.
+
 An SDK lifecycle helper may emit these progress messages or update an activity
 record. Neither operation automatically acknowledges the incoming router stream
 item. Use the delivery API explicitly, or a runtime that documents doing so.

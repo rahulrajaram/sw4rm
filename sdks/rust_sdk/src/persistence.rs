@@ -73,9 +73,13 @@ impl PersistenceBackend for JsonFilePersistence {
 
             // The rename is only durable after the parent directory itself is
             // synchronized. This is required for crash-safe replacement.
-            let directory =
-                fs::File::open(self.file_path.parent().unwrap_or_else(|| Path::new(".")))?;
-            directory.sync_all()
+            // A bare file name has an empty parent, meaning the working directory.
+            let directory = self
+                .file_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            fs::File::open(directory)?.sync_all()
         })();
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temp_path);

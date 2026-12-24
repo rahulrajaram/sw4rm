@@ -126,4 +126,41 @@ describe('PersistentActivityBuffer durability', () => {
     buffer.recordOutgoing({ message_id: 'm1' });
     expect(() => buffer.flush()).toThrow('disk full');
   });
+
+  const FULFILLED = 3;
+  const ids = (buffer: PersistentActivityBuffer) => buffer.recent().map((r) => r.message_id);
+
+  it('drops the oldest finished record when full and never an unfinished one', () => {
+    const persistence = new JSONFilePersistence(tempFile());
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
+    buffer.recordIncoming({ message_id: 'a' });
+    buffer.recordIncoming({ message_id: 'b', idempotency_token: 'token-b' });
+    buffer.ack({ ack_for_message_id: 'b', ack_stage: FULFILLED });
+
+    buffer.recordOutgoing({ message_id: 'c' });
+    expect(ids(buffer)).toEqual(['a', 'c']);
+    expect(buffer.getByIdempotencyToken('token-b')).toBeUndefined();
+    expect(() => buffer.recordIncoming({ message_id: 'd' })).toThrow('full');
+
+    buffer.flush();
+    expect(ids(new PersistentActivityBuffer({ persistence }))).toEqual(['a', 'c']);
+  });
+
+  it('keeps rejecting when full unless eviction is enabled', () => {
+    const persistence = new JSONFilePersistence(tempFile());
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 1 });
+    buffer.recordIncoming({ message_id: 'a' });
+    buffer.ack({ ack_for_message_id: 'a', ack_stage: FULFILLED });
+    expect(() => buffer.recordIncoming({ message_id: 'b' })).toThrow('full');
+  });
+
+  it('keeps unfinished records when loading into a smaller evicting buffer', () => {
+    const persistence = new JSONFilePersistence(tempFile());
+    const buffer = new PersistentActivityBuffer({ persistence });
+    for (const id of ['a', 'b', 'c', 'd']) buffer.recordIncoming({ message_id: id });
+    buffer.ack({ ack_for_message_id: 'c', ack_stage: FULFILLED });
+    buffer.flush();
+    const smaller = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
+    expect(ids(smaller)).toEqual(['a', 'b', 'd']);
+  });
 });

@@ -14,6 +14,26 @@ from .persistence import (
     PersistentActivityRecord,
 )
 
+#: ACK stages after which a record needs no further ACK activity.
+FINISHED_ACK_STAGES = frozenset({C.FULFILLED, C.REJECTED, C.FAILED, C.TIMED_OUT})
+
+
+def _drop_oldest_finished(
+    by_id: Dict[str, Any], order: deque[str], by_token: Dict[str, str]
+) -> bool:
+    """Drop the oldest finished record. Return False if there is none."""
+    for index, message_id in enumerate(order):
+        record = by_id.get(message_id)
+        if record is None or record.ack_stage not in FINISHED_ACK_STAGES:
+            continue
+        del order[index]
+        del by_id[message_id]
+        token = record.envelope.get("idempotency_token", "")
+        if token and by_token.get(token) == message_id:
+            del by_token[token]
+        return True
+    return False
+
 
 def is_terminal_state(state: int) -> bool:
     """Check if an envelope state is terminal (no further transitions expected).
@@ -69,8 +89,11 @@ class ActivityBuffer:
     """In-memory activity buffer.
 
     Capacity is enforced per spec 10.1: registrations beyond max_items are
-    rejected with BufferFullError rather than silently evicted (no pluggable
-    eviction API; fp-ds-certification#F6 remove branch).
+    rejected with BufferFullError rather than silently evicted. With
+    ``evict_finished=True`` the oldest finished records (fulfilled, rejected,
+    failed or timed out) are dropped first; unfinished ones never are. Dropping
+    a record also forgets its idempotency token, so size the buffer to cover
+    the deduplication window.
 
     Tracks inbound/outbound envelopes by message_id and records ACK progression.
     Supports Three-ID model: deduplication via idempotency_token, workflow linking
@@ -83,13 +106,15 @@ class ActivityBuffer:
         self,
         *,
         max_items: int = 10000,
-        dedup_window_s: int = 3600
+        dedup_window_s: int = 3600,
+        evict_finished: bool = False,
     ) -> None:
         self._by_id: Dict[str, ActivityRecord] = {}
         self._by_idempotency_token: Dict[str, str] = {}  # token -> message_id
         self._order: deque[str] = deque()
         self._max_items = max_items
         self.dedup_window_s = dedup_window_s  # Default: 1 hour per spec §11.1
+        self.evict_finished = evict_finished
 
     def _check_capacity(self) -> None:
         """Reject new entries when buffer is full per spec §10.1.
@@ -97,6 +122,12 @@ class ActivityBuffer:
         Raises:
             BufferFullError: When buffer is at capacity
         """
+        while (
+            self.evict_finished
+            and len(self._by_id) >= self._max_items
+            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+        ):
+            pass
         if len(self._by_id) >= self._max_items:
             raise BufferFullError(
                 f"Activity buffer is full (max {self._max_items} items)",
@@ -220,6 +251,9 @@ class PersistentActivityBuffer:
     Supports multiple persistence backends (JSON file, SQLite, etc.)
     and provides reconciliation on startup to restore previous state.
     Includes Three-ID support for deduplication and workflow tracking.
+
+    A full buffer rejects new records unless ``evict_finished`` is set, which
+    works as described for :class:`ActivityBuffer`.
     """
 
     def __init__(
@@ -229,11 +263,13 @@ class PersistentActivityBuffer:
         persistence: Optional[PersistenceBackend] = None,
         dedup_window_s: int = 3600,
         load_failure_mode: str = "raise",
+        evict_finished: bool = False,
     ):
         self._by_id: Dict[str, PersistentActivityRecord] = {}
         self._by_idempotency_token: Dict[str, str] = {}  # token -> message_id
         self._order: deque[str] = deque()
         self._max_items = max_items
+        self.evict_finished = evict_finished
         self._persistence = persistence or JSONFilePersistence()
         self.dedup_window_s = dedup_window_s
         # "raise" (default): a corrupted persistence file fails startup loudly.
@@ -285,7 +321,13 @@ class PersistentActivityBuffer:
                 self._by_idempotency_token[token] = message_id
 
         self._order = deque(order)
-        if len(self._by_id) > self._max_items:
+        while (
+            self.evict_finished
+            and len(self._by_id) > self._max_items
+            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+        ):
+            self._dirty = True
+        if len(self._by_id) > self._max_items and not self.evict_finished:
             self._check_capacity()
 
         print(f"[ActivityBuffer] Loaded {len(self._by_id)} records from persistence")
@@ -309,6 +351,12 @@ class PersistentActivityBuffer:
         Raises:
             BufferFullError: When buffer is at capacity
         """
+        while (
+            self.evict_finished
+            and len(self._by_id) >= self._max_items
+            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+        ):
+            pass
         if len(self._by_id) >= self._max_items:
             raise BufferFullError(
                 f"Activity buffer is full (max {self._max_items} items)",

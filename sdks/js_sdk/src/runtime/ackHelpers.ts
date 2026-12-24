@@ -46,6 +46,7 @@ export async function sendMessageWithAck(
 
     const cleanup = () => {
       clearTimeout(timeout);
+      clearInterval(checkInterval);
       inboundStream.removeListener('data', onData);
       inboundStream.removeListener('error', onErr);
     };
@@ -63,7 +64,6 @@ export async function sendMessageWithAck(
       const state = ackLifecycle.get(envelope.message_id);
       if (!state) return;
       if (state.stage === AckStage.RECEIVED || state.stage === AckStage.READ || state.stage === AckStage.FULFILLED) {
-        clearInterval(checkInterval);
         cleanup();
         resolve();
       }

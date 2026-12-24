@@ -14,7 +14,7 @@ Its responsibilities are:
 - **ACK Tracking:** Monitor acknowledgment progression through stages
 - **Deduplication:** Prevent duplicate processing using idempotency tokens
 - **Persistence:** Survive restarts with optional persistent storage
-- **Capacity:** max_items is enforced per spec §10.1; registrations beyond the limit are rejected with `error_code=activity_buffer_full` (no pluggable eviction API)
+- **Capacity:** max_items is enforced per spec §10.1; registrations beyond the limit are rejected with `error_code=activity_buffer_full` (no pluggable eviction API). The Python and Rust ACK managers first drop the oldest finished records
 
 **Source:** `sdks/py_sdk/sw4rm/activity_buffer.py`
 
@@ -135,13 +135,15 @@ class ActivityBuffer:
         self,
         *,
         max_items: int = 10000,
-        dedup_window_s: int = 3600
+        dedup_window_s: int = 3600,
+        evict_finished: bool = False,
     ) -> None:
         """Create an in-memory activity buffer.
 
         Args:
             max_items: Maximum records before capacity is enforced (default: 10000)
             dedup_window_s: Deduplication window in seconds (default: 3600)
+            evict_finished: Drop the oldest finished records when full (default: False)
         """
 ```
 
@@ -272,7 +274,8 @@ class PersistentActivityBuffer:
         *,
         max_items: int = 10000,
         persistence: Optional[PersistenceBackend] = None,
-        dedup_window_s: int = 3600
+        dedup_window_s: int = 3600,
+        evict_finished: bool = False,
     ) -> None:
         """Create a persistent activity buffer.
 
@@ -280,6 +283,7 @@ class PersistentActivityBuffer:
             max_items: Maximum records before capacity is enforced (default: 10000)
             persistence: Storage backend (default: JSONFilePersistence)
             dedup_window_s: Deduplication window in seconds (default: 3600)
+            evict_finished: Drop the oldest finished records when full (default: False)
         """
 ```
 
@@ -335,8 +339,11 @@ deliberate and differs from the SDKs' advisory task-history buffers:
 
 | Runtime | Current behavior when full | Practical response |
 |---|---|---|
-| Python `ActivityBuffer` / `PersistentActivityBuffer` | Reject a new message with `BufferFullError`; existing records are preserved | Reconcile or explicitly purge completed records, or increase `max_items`; never silently discard an unacknowledged record |
-| Rust message buffer | Return `Error::BufferFull` | Apply the same explicit reconciliation/purge policy at the caller |
+| Python `ActivityBuffer` / `PersistentActivityBuffer` | Reject a new message with `BufferFullError`; existing records are preserved | Increase `max_items`, or pass `evict_finished=True` |
+| Rust `ActivityBuffer` / `PersistentActivityBuffer` | Return `Error::BufferFull` | Increase the capacity, or opt in to `PersistentActivityBuffer::with_finished_eviction()` |
+| JavaScript `PersistentActivityBuffer` | Throw `BufferFullError`; existing records are preserved | Increase `maxItems`, or pass `evictFinished: true` |
+| Any of these with eviction on | Drop the oldest fulfilled, rejected, failed or timed-out record; reject only when every record is unfinished | Size the buffer to cover the deduplication window: a dropped record's idempotency token is forgotten, and a late ACK for it matches nothing |
+| Python `ACKLifecycleManager`, Rust `AckLifecycleManager` and `AgentRuntime` | Turn eviction on for their buffer; if only unfinished records remain, handle and acknowledge new messages without tracking them, and log a warning | Investigate the unfinished messages. Rust sets the runtime's limit with `AgentRuntime::with_activity_capacity` |
 | Elixir activity buffer | Return `{:error, %BufferFull{}}` for a new key; updates to an existing key remain possible | Remove or reconcile entries, then retry the upsert |
 | JavaScript advisory task history | Apply a count cap by dropping the oldest history records | Treat this as local history, separate from router delivery state |
 

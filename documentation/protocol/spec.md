@@ -424,6 +424,8 @@ Implementations MAY enforce size limits on the Activity Buffer to prevent unboun
 
 - Implementations SHOULD default to a maximum of 10,000 active entries per Scheduler instance.
 - Implementations MUST NOT silently drop entries when limits are reached; instead, implementations MUST reject new activity registrations with `error_code=activity_buffer_full`.
+- As a documented exception for message activity records, an implementation MAY make room by removing the oldest finished records (FULFILLED, REJECTED, FAILED, or TIMED_OUT). It MUST NOT remove unfinished records, and MUST still reject the registration when only unfinished records remain. An acknowledgement that arrives after its record was removed matches nothing.
+- Rejecting a message activity record MUST NOT prevent the message from being handled or acknowledged. Implementations SHOULD log that it was not tracked.
 - Implementations SHOULD emit warning metrics when the Activity Buffer exceeds 80% capacity.
 - Implementations MAY implement per-Agent entry limits (RECOMMENDED default: 100 entries per Agent) to prevent a single misbehaving Agent from exhausting buffer capacity.
 - Completed/failed task entries in the history buffer SHOULD be subject to time-based or count-based eviction policies.
@@ -435,6 +437,8 @@ Operators SHOULD monitor Activity Buffer utilization and tune limits based on de
 Implementations MUST support a comprehensive message lifecycle with explicit acknowledgment semantics. The message lifecycle MUST follow this sequence: SENT -> RECEIVED -> READ -> FULFILLED. Error states include: REJECTED, FAILED, TIMED_OUT, RETRYING. Implementations MUST use a default acknowledgment timeout of 10 seconds to RECEIVED state; on timeout implementations MUST set state to TIMED_OUT and send NACK with error code `ack_timeout`.
 
 Note: RECEIVED serves as the acknowledgment stage in this protocol. There is no separate ACKNOWLEDGED state; acknowledgment semantics are encoded via AckStage.RECEIVED.
+
+A receiver MUST NOT send an ACK envelope in response to an ACK envelope, including one it cannot parse.
 
 ### Router delivery acknowledgement
 

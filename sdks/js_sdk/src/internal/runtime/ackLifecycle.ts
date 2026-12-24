@@ -18,8 +18,56 @@ export interface AckState {
   errorCode?: number;
 }
 
+export interface ACKLifecycleOptions {
+  /** Most entries to keep (default 10000). */
+  maxEntries?: number;
+}
+
+const FINISHED_STAGES: ReadonlySet<AckStage> = new Set([
+  AckStage.FULFILLED,
+  AckStage.REJECTED,
+  AckStage.FAILED,
+  AckStage.TIMED_OUT,
+]);
+
+/**
+ * In-memory ACK history.
+ *
+ * It keeps at most `maxEntries` messages. A new message in a full history
+ * replaces the least recently updated finished entry or, if none is finished,
+ * the least recently updated entry. Use `PersistentActivityBuffer` for records
+ * that must not be dropped while unfinished.
+ */
 export class ACKLifecycleManager {
+  // Ordered from least to most recently updated.
   private acks = new Map<string, AckState>();
+  private readonly maxEntries: number;
+
+  constructor(opts?: ACKLifecycleOptions) {
+    this.maxEntries = opts?.maxEntries ?? 10000;
+    if (!Number.isInteger(this.maxEntries) || this.maxEntries < 1) {
+      throw new RangeError('maxEntries must be a positive integer');
+    }
+  }
+
+  private store(state: AckState): void {
+    // Re-insert an existing entry so that it becomes the most recent.
+    if (!this.acks.delete(state.messageId) && this.acks.size >= this.maxEntries) {
+      this.dropOne();
+    }
+    this.acks.set(state.messageId, state);
+  }
+
+  private dropOne(): void {
+    for (const [messageId, state] of this.acks) {
+      if (FINISHED_STAGES.has(state.stage)) {
+        this.acks.delete(messageId);
+        return;
+      }
+    }
+    const oldest = this.acks.keys().next();
+    if (!oldest.done) this.acks.delete(oldest.value);
+  }
 
   mark(messageId: string, stage: AckStage, note?: string, errorCode?: number) {
     const st: AckState = {
@@ -29,7 +77,7 @@ export class ACKLifecycleManager {
       note,
       errorCode,
     };
-    this.acks.set(messageId, st);
+    this.store(st);
   }
 
   get(messageId: string): AckState | undefined {
@@ -54,6 +102,6 @@ export class ACKLifecycleManager {
 
   fromJSON(states: AckState[]) {
     this.acks.clear();
-    for (const s of states) this.acks.set(s.messageId, s);
+    for (const s of states) this.store(s);
   }
 }

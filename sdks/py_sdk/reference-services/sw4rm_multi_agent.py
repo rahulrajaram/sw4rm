@@ -260,7 +260,7 @@ class SW4RMAgent(ABC):
         self.logger = get_logger(f"agent.{agent_id}")
         self.metrics = InMemoryMetricsCollector()
         self.auditor = InMemoryAuditor()
-        self.activity_buffer = ActivityBuffer(max_items=1000, dedup_window_s=300)
+        self.activity_buffer = ActivityBuffer(max_items=1000, dedup_window_s=300, evict_finished=True)
 
         # Agent state
         self.running = False
@@ -385,8 +385,9 @@ class SW4RMAgent(ABC):
     async def send_to(self, recipient: str, message_type: int, payload: Any, correlation_id: str = ""):
         """Send a message to another agent."""
         envelope = self._build_envelope(message_type, payload, recipient, correlation_id)
-        self.activity_buffer.record_outgoing(envelope)
-        await self.router.send_message(envelope)
+        record = self.activity_buffer.record_outgoing(envelope)
+        result = await self.router.send_message(envelope)
+        record.ack(C.FULFILLED if result["success"] else C.FAILED)
 
     @abstractmethod
     async def handle_message(self, envelope: dict):

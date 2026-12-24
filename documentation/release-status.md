@@ -99,6 +99,26 @@ Python reads the previous payload marker and writes an explicit list of encoded
 byte fields for payloads and audit proofs. Older readers do not understand that
 new marker; do not assume snapshots written by 0.7.0 can be read after downgrading.
 
+A full activity log no longer stops the Python ACK manager or the Rust agent
+runtime from handling or acknowledging messages. Both drop the oldest finished
+records and keep unfinished ones; dropping a record also forgets its
+idempotency token. If only unfinished records remain, messages are handled
+untracked and a warning is logged. The final ACK now also finishes the received
+message's own record, with a note if the router did not accept the ACK. Buffers
+used directly still reject new records when full unless eviction is enabled.
+
+The Python and Rust SDKs no longer acknowledge ACK envelopes. The Rust runtime
+used to pass them to `Agent::on_message`; it now calls `Agent::on_ack`, which
+does nothing by default. Move any ACK handling there.
+
+JavaScript's in-memory `ACKLifecycleManager` now keeps at most 10,000 messages.
+It drops finished entries first, then the least recently updated ones. Set
+`maxEntries` to change the limit.
+
+Rust agents that share a working directory must each set their own file with
+`AgentRuntime::with_activity_file`; the default is `sw4rm_activity.json` in the
+working directory.
+
 Filesystem durability depends on the selected backend and platform. The local
 file implementations flush a temporary snapshot, atomically replace the target,
 and sync its directory where supported. These are single-writer stores, not a

@@ -196,6 +196,16 @@ export class JSONFilePersistence implements PersistenceBackend {
   }
 }
 
+/** Whether a record needs no further ACK activity. */
+function isFinished(record: EnvelopeRecord): boolean {
+  return (
+    record.ack_stage === AckStage.FULFILLED ||
+    record.ack_stage === AckStage.REJECTED ||
+    record.ack_stage === AckStage.FAILED ||
+    record.ack_stage === AckStage.TIMED_OUT
+  );
+}
+
 /**
  * Persistent Activity Buffer with Three-ID model support.
  *
@@ -205,6 +215,11 @@ export class JSONFilePersistence implements PersistenceBackend {
  *
  * When the buffer is full, new records are REJECTED with BufferFullError
  * per spec compliance (not silently pruned).
+ *
+ * With `evictFinished: true` a full buffer first drops its oldest finished
+ * records (fulfilled, rejected, failed or timed out). Unfinished records are
+ * never dropped. Dropping a record also forgets its idempotency token, so size
+ * the buffer to cover the deduplication window.
  */
 export class PersistentActivityBuffer {
   private byId: Map<string, EnvelopeRecord> = new Map();
@@ -215,13 +230,16 @@ export class PersistentActivityBuffer {
   private dedupWindowS: number;
   private dirty = false;
   private loadFailureMode: 'raise' | 'empty';
+  private evictFinished: boolean;
 
   constructor(opts?: {
     maxItems?: number;
     persistence?: PersistenceBackend;
     dedupWindowS?: number;
     loadFailureMode?: 'raise' | 'empty';
+    evictFinished?: boolean;
   }) {
+    this.evictFinished = opts?.evictFinished ?? false;
     this.maxItems = opts?.maxItems ?? 10000;
     this.persistence = opts?.persistence ?? new JSONFilePersistence();
     this.dedupWindowS = opts?.dedupWindowS ?? 3600;
@@ -245,6 +263,7 @@ export class PersistentActivityBuffer {
           this.byIdempotencyToken.set(token, mid);
         }
       }
+      if (this.evictFinished) this.dropFinishedUntil(this.maxItems);
     } catch (error) {
       // Only a classified corrupt-file error may opt into degraded startup;
       // backend availability/configuration failures must remain visible.
@@ -270,7 +289,26 @@ export class PersistentActivityBuffer {
     this.dirty = false;
   }
 
+  /** Drop the oldest finished records until at most `limit` records remain. */
+  private dropFinishedUntil(limit: number): void {
+    let excess = this.byId.size - limit;
+    if (excess <= 0) return;
+    this.order = this.order.filter((mid) => {
+      const rec = this.byId.get(mid);
+      if (excess <= 0 || !rec || !isFinished(rec)) return true;
+      excess -= 1;
+      this.byId.delete(mid);
+      const token = rec.envelope.idempotency_token;
+      if (typeof token === 'string' && this.byIdempotencyToken.get(token) === mid) {
+        this.byIdempotencyToken.delete(token);
+      }
+      this.dirty = true;
+      return false;
+    });
+  }
+
   private checkCapacity(): void {
+    if (this.evictFinished) this.dropFinishedUntil(this.maxItems - 1);
     if (this.byId.size >= this.maxItems) {
       throw new BufferFullError(
         `Activity buffer is full (max ${this.maxItems} items). Reject per spec.`,
