@@ -36,7 +36,7 @@ Example usage:
 import logging
 import threading
 import time
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 import grpc
 
@@ -67,8 +67,13 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
     - status: Dict[request_id, HandoffStatus] - current status of each handoff
     """
 
-    def __init__(self):
-        """Initialize the handoff service with empty state."""
+    def __init__(self, caller: Callable[[], Optional[str]] = lambda: None):
+        """Initialize the handoff service with empty state.
+
+        `caller` returns the verified ID of the agent that makes the current
+        call, or None if there is nothing to check.
+        """
+        self._caller = caller
         self._lock = threading.RLock()
         self._requests: Dict[str, handoff_pb2.HandoffRequest] = {}
         self._responses: Dict[str, handoff_pb2.HandoffResponse] = {}
@@ -275,7 +280,9 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                 return common_pb2.Empty()
 
             # The contract has no field for who rejects, so it may be unset here.
-            if request.accepting_agent not in ("", self._requests[request_id].to_agent):
+            # The caller's identity, if there is one, is checked in any case.
+            to_agent = self._requests[request_id].to_agent
+            if request.accepting_agent not in ("", to_agent) or self._caller() not in (None, to_agent):
                 context.set_code(grpc.StatusCode.PERMISSION_DENIED)
                 context.set_details(f"Only the target of handoff '{request_id}' can reject it")
                 return common_pb2.Empty()
@@ -360,7 +367,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             CompleteHandoffResponse with success flag and message
 
         Raises:
-            NOT_FOUND: If no request exists with the given request_id
+            PERMISSION_DENIED: If the caller is known and not one of the
+                handoff's two agents
         """
         request_id = request.request_id
         new_status = request.status
@@ -371,6 +379,12 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                     success=False,
                     message=f"Handoff request '{request_id}' not found"
                 )
+
+            handoff = self._requests[request_id]
+            if self._caller() not in (None, handoff.from_agent, handoff.to_agent):
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(f"Only the two agents of handoff '{request_id}' can complete it")
+                return handoff_pb2.CompleteHandoffResponse()
 
             self._expire(request_id)
             current_status = self._status[request_id]

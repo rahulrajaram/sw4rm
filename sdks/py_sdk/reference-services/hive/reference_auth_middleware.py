@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Set, Tuple
 
@@ -192,7 +193,20 @@ def extract_subject_from_metadata(
     return claims.get("sub") if isinstance(claims.get("sub"), str) else None
 
 
-# The coordination server's methods, and where a request names the agent that makes it
+_restricted_caller: ContextVar[Optional[str]] = ContextVar("restricted_caller", default=None)
+
+
+def restricted_caller() -> Optional[str]:
+    """Who makes the current call, for a service that checks this itself.
+
+    None means that there is nothing to check: authentication is off, or the
+    caller is an admin.
+    """
+    return _restricted_caller.get()
+
+
+# The coordination server's methods, and where a request names the agent that makes it.
+# The handoff service itself compares the caller of CompleteHandoff with the handoff.
 _COORDINATION_METHODS: Dict[str, str] = {
     "RequestHandoff": "from_agent",
     "AcceptHandoff": "accepting_agent",
@@ -261,7 +275,11 @@ class ReferenceAuthPolicy:
             "SubmitTask",
             "PollActivityBuffer",
             "PurgeActivity",
-            *(method for method, actor_field in _COORDINATION_METHODS.items() if actor_field),
+            # The agent is optional in RejectHandoff, so the handoff service checks the caller.
+            *(
+                method for method, actor_field in _COORDINATION_METHODS.items()
+                if actor_field and method != "RejectHandoff"
+            ),
         }
 
     @classmethod
@@ -406,7 +424,7 @@ class ReferenceAuthPolicy:
         if not (
             "*" in allowed_actors
             or actor in allowed_actors
-            or method_name in self.agent_permissions.get(actor, set())
+            or not self.agent_permissions.get(actor, set()).isdisjoint({method_name, "*"})
         ):
             return False
 
@@ -750,7 +768,8 @@ class ReferenceAuthInterceptor(grpc.ServerInterceptor):
             )
         return handler
 
-    def _authorize(self, method_name: str, request: Any, context: grpc.ServicerContext) -> None:
+    def _authorize(self, method_name: str, request: Any, context: grpc.ServicerContext) -> str:
+        """The verified caller, if it may call the method. Ends the call otherwise."""
         metadata = getattr(context, "invocation_metadata", lambda: [])()
         actor = extract_subject_from_metadata(metadata, self._policy.secret)
         if not actor:
@@ -760,11 +779,16 @@ class ReferenceAuthInterceptor(grpc.ServerInterceptor):
                 grpc.StatusCode.PERMISSION_DENIED,
                 f"Actor {actor} is not authorized for {method_name}",
             )
+        return actor
 
     def _wrap_unary_unary(self, method_name: str, continuation_fn):
         def handler(request, context):
-            self._authorize(method_name, request, context)
-            return continuation_fn(request, context)
+            actor = self._authorize(method_name, request, context)
+            caller = _restricted_caller.set(None if actor in self._policy.admin_agents else actor)
+            try:
+                return continuation_fn(request, context)
+            finally:
+                _restricted_caller.reset(caller)
         return handler
 
     def _wrap_unary_stream(self, method_name: str, continuation_fn):

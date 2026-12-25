@@ -252,6 +252,39 @@ def test_authentication_covers_every_service(start):
         stub.AcceptHandoff(accept, timeout=TIMEOUT, metadata=bearer("b"))
 
 
+def test_only_the_agents_of_a_handoff_or_an_admin_end_it(start):
+    coordination = start("coordination", REFERENCE_AUTH_ENABLED="1", REFERENCE_AUTH_JWT_SECRET=SECRET)
+    denied = grpc.StatusCode.PERMISSION_DENIED
+    with coordination.channel() as channel:
+        stub = handoff_pb2_grpc.HandoffServiceStub(channel)
+
+        def request(name):
+            stub.RequestHandoff(
+                handoff_pb2.HandoffRequest(request_id=name, from_agent="a", to_agent="b"),
+                timeout=TIMEOUT, metadata=bearer("a"),
+            )
+
+        def ended(name, status):
+            return handoff_pb2.CompleteHandoffRequest(request_id=name, status=status)
+
+        for agent in ("a", "b", "scheduler"):
+            request(agent)
+            expire = ended(agent, handoff_pb2.EXPIRED)
+            assert refusal(stub.CompleteHandoff, expire, bearer("stranger")) == denied
+            accept = handoff_pb2.HandoffResponse(request_id=agent, accepting_agent="b")
+            stub.AcceptHandoff(accept, timeout=TIMEOUT, metadata=bearer("b"))
+            complete = ended(agent, handoff_pb2.COMPLETED)
+            assert refusal(stub.CompleteHandoff, complete, bearer("stranger")) == denied
+            assert stub.CompleteHandoff(complete, timeout=TIMEOUT, metadata=bearer(agent)).success
+
+        request("r")
+        for name in ("", "b"):  # The field is optional, and naming the target does not help.
+            reject = handoff_pb2.HandoffResponse(request_id="r", accepting_agent=name)
+            assert refusal(stub.RejectHandoff, reject, bearer("stranger")) == denied
+        stub.RejectHandoff(
+            handoff_pb2.HandoffResponse(request_id="r"), timeout=TIMEOUT, metadata=bearer("b"))
+
+
 def test_a_silent_agent_stays_registered_and_is_reported(start):
     service = start(
         "registry", REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS="0.2",

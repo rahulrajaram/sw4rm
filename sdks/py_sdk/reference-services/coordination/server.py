@@ -73,7 +73,7 @@ from coordination.negotiation_room_service import (
     NegotiationRoomServiceImpl,
 )
 
-from reference_auth_middleware import build_access_interceptors
+from reference_auth_middleware import build_access_interceptors, restricted_caller
 from service_runtime import SERVER_OPTIONS, listen, run
 
 # Configure logging
@@ -123,7 +123,7 @@ class CoordinationServer:
         self._shutdown_event = threading.Event()
 
         # Initialize services
-        self.handoff_service = HandoffServiceImpl()
+        self.handoff_service = HandoffServiceImpl(caller=restricted_caller)
         self.workflow_service = WorkflowServiceImpl()
         self.negotiation_room_service = NegotiationRoomServiceImpl(max_waiters=max_waiters)
 

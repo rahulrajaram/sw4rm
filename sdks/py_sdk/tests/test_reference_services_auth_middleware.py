@@ -338,12 +338,13 @@ def test_a_bad_policy_file_stops_the_start(monkeypatch, tmp_path, policy, messag
 
 def test_agent_permissions_allow_a_method_for_one_agent(monkeypatch, tmp_path) -> None:
     path = tmp_path / "policy.json"
-    path.write_text('{"agent_permissions": {"operator": ["ShutdownAgent"]}}')
+    path.write_text('{"agent_permissions": {"operator": ["ShutdownAgent"], "root": ["*"]}}')
     monkeypatch.setenv("REFERENCE_AUTH_ENABLED", "1")
     monkeypatch.setenv("REFERENCE_AUTH_JWT_SECRET", "x" * 32)
     monkeypatch.setenv("REFERENCE_AUTH_POLICY_PATH", str(path))
     policy = ReferenceAuthPolicy.from_environment()
     request = scheduler_pb2.ShutdownAgentRequest(agent_id="worker")
     assert policy.authorize("ShutdownAgent", "operator", request)
+    assert policy.authorize("ShutdownAgent", "root", request)
     assert not policy.authorize("ShutdownAgent", "worker", request)
     assert not policy.authorize("RequestPreemption", "operator", request)
