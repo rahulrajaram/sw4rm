@@ -78,6 +78,7 @@ defmodule Sw4rm.SecretsTest do
     test "a damaged secret file is refused and left alone", %{path: path} do
       Process.flag(:trap_exit, true)
       File.write!(path, ~s([{"key":"k","val))
+
       assert {:error, {:unusable_secrets_file, ^path, :corrupted}} =
                FileBackend.start_link(file_path: path)
 
