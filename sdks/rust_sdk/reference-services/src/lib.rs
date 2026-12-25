@@ -39,7 +39,8 @@ pub fn setting<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("{name}={text:?} is not a valid value")),
-        Err(_) => Ok(default),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(anyhow::anyhow!("{name}: {error}")),
     }
 }
 
@@ -54,4 +55,18 @@ pub fn listen_address(
     default_port: u16,
 ) -> anyhow::Result<std::net::SocketAddr> {
     Ok((bind_host()?, setting(port_setting, default_port)?).into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_setting_that_is_not_text_is_an_error() {
+        let name = "SW4RM_TEST_UNREADABLE_SETTING";
+        assert_eq!(super::setting(name, 7).unwrap(), 7);
+        std::env::set_var(name, std::ffi::OsStr::from_bytes(b"\xff"));
+        let error = super::setting(name, 7).unwrap_err().to_string();
+        assert!(error.contains(name), "{error}");
+    }
 }

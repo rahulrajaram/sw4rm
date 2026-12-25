@@ -72,12 +72,17 @@ impl RouterSettings {
     /// Read `REFERENCE_ROUTER_MAX_QUEUE_SIZE` and `SW4RM_DELIVERY_LEASE_SECONDS`.
     pub fn from_environment() -> anyhow::Result<Self> {
         let default = Self::default();
+        let lease = crate::setting("SW4RM_DELIVERY_LEASE_SECONDS", default.lease.as_secs())?;
+        let lease = Duration::from_secs(lease.max(1));
+        anyhow::ensure!(
+            Instant::now().checked_add(lease).is_some(),
+            "SW4RM_DELIVERY_LEASE_SECONDS={} is too large",
+            lease.as_secs()
+        );
         Ok(Self {
             queue_limit: crate::setting("REFERENCE_ROUTER_MAX_QUEUE_SIZE", default.queue_limit)?
                 .max(1),
-            lease: Duration::from_secs(
-                crate::setting("SW4RM_DELIVERY_LEASE_SECONDS", default.lease.as_secs())?.max(1),
-            ),
+            lease,
         })
     }
 }
@@ -385,6 +390,11 @@ impl RouterServiceImpl {
         };
         if recipients.is_empty() {
             return Err("NO_ROUTE: No recipients available".to_string());
+        }
+        // Without an open stream nobody else drops what has expired.
+        let is_full = |id: &String| state.mailboxes.get(id).is_some_and(|m| m.waiting.len() >= limit);
+        if recipients.iter().any(is_full) {
+            state.drop_expired(limit);
         }
         let total = recipients.len();
         match state.queue(envelope, &recipients, limit) {
@@ -725,6 +735,31 @@ mod tests {
         assert_eq!(ack["ack_stage"], AckStage::Failed as i32);
         assert_eq!(ack["error_code"], ErrorCode::TtlExpired as i32);
         assert!(is_empty(&mut sender).await);
+    }
+
+    #[tokio::test]
+    async fn expired_messages_take_no_room_in_a_queue() {
+        let router = RouterServiceImpl::with_settings(RouterSettings {
+            queue_limit: 1,
+            ..Default::default()
+        });
+        drop(subscribe(&router, "away").await);
+        let mut short = message("short");
+        short.ttl_ms = 1;
+        assert!(send(&router, short).await.accepted);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // No stream is open.
+        assert!(send(&router, message("m")).await.accepted);
+        let mut away = subscribe(&router, "away").await;
+        assert_eq!(next(&mut away).await.0, "m");
+    }
+
+    #[test]
+    fn a_lease_that_no_clock_can_hold_is_refused() {
+        std::env::set_var("SW4RM_DELIVERY_LEASE_SECONDS", u64::MAX.to_string());
+        let error = RouterSettings::from_environment().unwrap_err().to_string();
+        std::env::remove_var("SW4RM_DELIVERY_LEASE_SECONDS");
+        assert!(error.contains("SW4RM_DELIVERY_LEASE_SECONDS"), "{error}");
     }
 
     #[tokio::test]
