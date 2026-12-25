@@ -243,6 +243,14 @@ def test_no_failure_is_reported_if_some_consumer_received_the_message(tmp_path):
     assert _expire(store, 101) == (["c"], [])
 
 
+def test_every_expired_message_is_reported_when_the_log_is_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_store, "_LOG_PRUNE_INTERVAL", 1)
+    store = _store(tmp_path, log_limit=1)
+    for n in range(3):
+        store.accept_message(_envelope(f"m-{n}", ttl_ms=1000), 0, ["b"], 10, now=100)
+    assert _expire(store, 101) == (["b"] * 3, ["a"] * 3)
+
+
 def test_an_expired_message_is_not_delivered_even_before_the_sweep(tmp_path):
     store = _store(tmp_path)
     store.accept_message(_envelope("m-1", ttl_ms=1000), 0, ["b"], 10, now=100)

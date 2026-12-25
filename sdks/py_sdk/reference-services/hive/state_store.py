@@ -456,6 +456,7 @@ class RouterStateStore:
                 return [], []  # the usual case: take no write lock
         finally:
             con.close()
+        failed: List[LoggedMessage] = []
         notified: List[str] = []
         with _transaction(self.path) as con:
             dropped = [
@@ -483,6 +484,9 @@ class RouterStateStore:
                 ).fetchone()
                 if known is None or message.message_type == common_pb2.ACKNOWLEDGEMENT:
                     continue
+                failed.append(message)
+            # Only now: queueing a notice can remove old messages from the log.
+            for message in failed:
                 notice = make_notice(message)
                 notified += self._accept(
                     con, notice, len(notice.payload), [message.producer_id], max_pending, ts
