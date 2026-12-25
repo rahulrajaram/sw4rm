@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import {
   TokenBucket,
@@ -251,6 +252,7 @@ describe('createLlmClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -297,7 +299,7 @@ describe('createLlmClient', () => {
 
   it('groq factory throws without API key', () => {
     delete process.env['GROQ_API_KEY'];
-    process.env['HOME'] = '/nonexistent'; // No key file there.
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
     expect(() => createLlmClient({ clientType: 'groq' })).toThrow(
       LlmAuthenticationError,
     );
@@ -305,7 +307,7 @@ describe('createLlmClient', () => {
 
   it('anthropic factory throws without API key', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    process.env['HOME'] = '/nonexistent'; // No key file there.
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
     expect(() => createLlmClient({ clientType: 'anthropic' })).toThrow(
       LlmAuthenticationError,
     );
@@ -321,6 +323,7 @@ describe('GroqClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -343,7 +346,7 @@ describe('GroqClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['GROQ_API_KEY'];
-    process.env['HOME'] = '/nonexistent'; // No key file there.
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
     expect(() => new GroqClient()).toThrow(LlmAuthenticationError);
     expect(() => new GroqClient()).toThrow(/No Groq API key/);
   });
@@ -386,6 +389,7 @@ describe('AnthropicClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -408,7 +412,7 @@ describe('AnthropicClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    process.env['HOME'] = '/nonexistent'; // No key file there.
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
     expect(() => new AnthropicClient()).toThrow(LlmAuthenticationError);
     expect(() => new AnthropicClient()).toThrow(/No Anthropic API key/);
   });
