@@ -43,8 +43,9 @@ on `127.0.0.1`. Connections are not encrypted, and without JWT auth (see below)
 whoever can reach a service can read and send messages as any agent.
 
 `start_services.sh --local` uses the SDK of this checkout with the first Python in
-`PATH`. If that lacks the packages in `requirements.txt`, it installs them into the
-active virtual environment, or into `venv` in the repository root, and says so.
+`PATH`. If that lacks `grpcio`, `protobuf` or `googleapis-common-protos`, it installs
+`requirements.txt` into the active virtual environment, or into `venv` in the
+repository root, and says so.
 `stop_services.sh --local` stops only the processes that the start script recorded in
 this directory for the same ports.
 
@@ -117,8 +118,10 @@ Optional JWT auth for reference services, including the coordination server
 - Minimal policy JSON (optional):
   - `admin_agents`: list of scheduler/admin identities.
   - `method_permissions`: map of method name to allowed actor list (`*` means any authenticated actor).
-  - `agent_permissions`: map of actor to a list of methods it may also call.
-- `self_bound_methods`: methods requiring request-target identity match.
+  - `agent_permissions`: map of actor to a list of methods it may also call (`*` means every method).
+  - `self_bound_methods`: methods requiring request-target identity match.
+- Only the two agents of a handoff, or an admin, can complete it, and only its target,
+  or an admin, can reject it.
 
 Optional per-agent SendMessage rate limiting for the reference services
 - Configure with:
@@ -383,6 +386,9 @@ Changing either needs a restart.
   - `REGISTRY_DB_PATH`
   - `ROUTER_DB_PATH`
   - `SCHEDULER_DB_PATH`
+- Only the service's user can read a new DB file. A file of 0.6.0 keeps its permissions,
+  so other local users may be able to read the messages in it. Stop the service and run
+  `chmod 600` on the file, and on its `-wal` and `-shm` files if there are any.
 
 - The Router keeps each queued message in its database until the consumer
   acknowledges it with `AckDelivery`. A message that is not acknowledged within
@@ -400,11 +406,12 @@ Changing either needs a restart.
   message named in `ack_for_message_id`. The payload is an `Ack` as JSON or
   protobuf. If the Router does not know that message, or its producer never
   opened a stream, `accepted` is false. For this the Router remembers the last
-  100,000 accepted messages, without payloads, and longer those that are still
-  queued.
+  100,000 messages that had a recipient, without payloads, also those that it refused
+  with `BUFFER_FULL`, and longer those that are still queued.
 - A message with `ttl_ms` that is still waiting after that time is dropped, which
   the Router logs. If no consumer ever received it, its producer gets a `FAILED`
-  ACK with the note `ttl_expired`. Without `ttl_ms`, messages do not expire.
+  ACK with the note `ttl_expired`, unless the producer never opened a stream or its
+  own queue is full. Without `ttl_ms`, messages do not expire.
 
 ## Coordination server
 
