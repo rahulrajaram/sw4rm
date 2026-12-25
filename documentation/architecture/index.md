@@ -155,7 +155,7 @@ Explanation
 - Send acceptance: Check `accepted` and `reason`. If the call times out, the server may already have enqueued the message; do not infer non-delivery from a missing response.
 - Delivery: The Python, JavaScript and Rust reference Routers broadcast to every known agent except the producer. The Python one keeps pending deliveries in SQLite, the others in memory. The consumer preserves the delivery sequence and decides whether to handle or filter the payload.
 - Responsibility: Process safely or commit the work to a durable inbox before `AckDelivery`. A crash before this point permits redelivery; a crash after it requires recovery from the consumer's own durable state.
-- Application completion: Send FULFILLED only after the handler's work is complete. The reference Routers send an `ACKNOWLEDGEMENT` envelope to the producer of the message that it names, if that agent has an open stream. It arrives like any other message: call `AckDelivery` for the item, but do not answer an ACK with another application ACK.
+- Application completion: Send FULFILLED only after the handler's work is complete. The reference Routers send an `ACKNOWLEDGEMENT` envelope to the producer of the message that it names, if that agent has opened a stream before. It arrives like any other message: call `AckDelivery` for the item, but do not answer an ACK with another application ACK.
 - Terminal failure: Preserve the error, attempt history, and payload reference for triage. A deployment implementing the RFC's DLQ must supply the storage and operator procedures; the reference Router does not expose a DLQ API.
 
 Notes

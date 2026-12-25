@@ -28,7 +28,7 @@ git checkout py-vX.Y.Z
 Know this before you send anything that matters:
 
 - **Every agent gets every message,** except the one that sent it. There is no
-  private message.
+  private message. Only an ACK goes to one agent: the producer of the message it names.
 - **Nobody checks who an agent is.** Any program that reaches the ports can use
   any agent ID, and read or send messages in its name.
 
@@ -204,6 +204,8 @@ while len(answers) < len(questions) and time.monotonic() < deadline:
     time.sleep(0.1)
 for correlation_id, number in questions.items():
     print(number, answers.get(correlation_id, {"status": "no answer in time"}))
+if len(answers) < len(questions):
+    raise SystemExit("The worker did not answer every question.")
 assert answers[next(iter(questions))]["result"] == 49
 ```
 

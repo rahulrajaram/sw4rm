@@ -447,6 +447,7 @@ from sw4rm.envelope import build_envelope
 
 # Request
 request = build_envelope(
+    producer_id="agent-1",
     message_type=MessageType.DATA,
     correlation_id="e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",
     payload=task_data
@@ -454,6 +455,7 @@ request = build_envelope(
 
 # Response uses same correlation_id
 response = build_envelope(
+    producer_id="agent-2",
     message_type=MessageType.DATA,
     correlation_id="e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",  # Same as request
     payload=result_data
@@ -473,6 +475,7 @@ from sw4rm.envelope import build_envelope
 token = f"{agent_id}:{task_id}:{content_hash}"
 
 envelope = build_envelope(
+    producer_id=agent_id,
     message_type=MessageType.DATA,
     idempotency_token=token,  # Same token on retries
     payload=data

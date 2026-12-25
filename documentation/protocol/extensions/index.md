@@ -27,7 +27,7 @@ The repository distinguishes between tracked extension proposal drafts and shipp
 - `documentation/protocol/spec.md` and `protos/` remain version-gated normative surfaces.
 - `documentation/protocol/extensions/index.md` is catalog and policy documentation; updating it does not change the protocol.
 
-The pre-commit hook is stricter than these categories. It runs `scripts/release_contract.py --staged`, which compares the branch with its base. If anything under `documentation/protocol/`, `protos/`, or `sdks/` changed, including a draft or this index, and the current version already has a release tag, the version must be higher than the base version. One bump covers all the changes on a branch.
+The pre-commit hook checks this. It runs `scripts/release_contract.py --staged`, which compares the branch with its base. If anything under `documentation/protocol/`, `protos/`, or `sdks/` changed, except the drafts and this index, and the current version already has a release tag, the version must be higher than the base version. One bump covers all the changes on a branch.
 
 ## Extension Index
 
@@ -85,7 +85,8 @@ emitting one from a gateway, and cancelling a delegation. The reference services
 do not act on them: the reference handoff service does not implement
 `CancelDelegation`, and no reference gateway sends redirects.
 
-The other extensions add no wire fields. SW4-015 describes the A2A gateway; see
+The fields that other drafts propose, such as those of SW4-001 and SW4-007, are not in the
+protos. SW4-015 describes the A2A gateway; see
 [implementation coverage](../implementation.md) for what the gateway supports.
 
 ## Extension Lifecycle

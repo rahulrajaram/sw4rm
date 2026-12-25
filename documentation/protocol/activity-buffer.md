@@ -360,15 +360,14 @@ deliberate and differs from the SDKs' advisory task-history buffers:
 For Python, a bounded consumer can make the overflow path explicit:
 
 ```python title="Fragment: needs buffer, envelope"
-from sw4rm import constants as C
+from sw4rm.activity_buffer import FINISHED_ACK_STAGES
 from sw4rm.exceptions import BufferFullError
 
 try:
     record = buffer.record_incoming(envelope)
 except BufferFullError:
     # Reconcile completed/terminal records under application policy.
-    terminal_stages = {C.FULFILLED, C.REJECTED, C.FAILED, C.TIMED_OUT}
-    terminal = [r for r in buffer.recent() if r.ack_stage in terminal_stages]
+    terminal = [r for r in buffer.recent() if r.ack_stage in FINISHED_ACK_STAGES]
     raise RuntimeError(
         f"activity buffer full; {len(terminal)} recent terminal records to inspect"
     )
@@ -482,10 +481,15 @@ def startup_reconciliation():
         # A retry is a new message with the same idempotency token.
         retry = {**record.envelope, "message_id": str(uuid.uuid4()),
                  "retry_count": record.envelope.get("retry_count", 0) + 1}
+        # Its ACK will name the new ID. Track that one, and close the old record.
+        buffer.record_outgoing(retry)
+        buffer.ack({"ack_for_message_id": record.message_id, "ack_stage": "FAILED",
+                    "note": f"retried as {retry['message_id']}"})
+        buffer.flush()
         try:
             send_message(retry)
         except Exception as e:
-            # Keep the record open. A FAILED one is never found again.
+            # The new record stays open, so the next start tries again.
             print(f"Retry failed: {e}")
 
     return buffer

@@ -315,7 +315,8 @@ read each other's activity files; other state files are for one SDK. Only one pr
 a time may write a file, so give each agent its own. A second process of the same SDK
 gets an error, except in JavaScript on macOS and in Python on Windows. Agents that use
 different SDKs can run side by side: their default files have different names.
-An unreadable file or line is an error, but no SDK notices a changed byte that still leaves valid JSON.
+An unreadable file or line is an error, except a last line that a crash cut off: that
+unfinished save is dropped. No SDK notices a changed byte that still leaves valid JSON.
 Python reads the previous payload marker and writes an explicit list of encoded
 byte fields for payloads and audit proofs. Older readers do not understand that
 new marker; do not assume snapshots written by 0.7.0 can be read after downgrading.

@@ -11,7 +11,7 @@ wire contract; this page describes what the code does.
 |---|---|---|
 | Registry | `sdks/py_sdk/reference-services/hive/registry_service.py` | Agent registration, heartbeat, SQLite state |
 | Router | `sdks/py_sdk/reference-services/hive/router_service.py` | Per-recipient queues, SQLite pending rows, consumer ACK and lease redelivery |
-| Scheduler | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Records tasks, preemption and shutdown requests in SQLite. It starts and stops nothing and tells no agent; demo orchestration is separate |
+| Scheduler | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Records tasks and preemption requests in SQLite, and only logs shutdown requests. It starts and stops nothing and tells no agent; demo orchestration is separate |
 | NegotiationRoom | `sdks/py_sdk/reference-services/coordination/negotiation_room_service.py` | SQLite/WAL proposal, vote, and decision storage and startup replay. No RPC records a decision: only code in the server's process can |
 | Handoff | `sdks/py_sdk/reference-services/coordination/handoff_service.py` | In-memory handoff requests and status, lost on restart. No RPC gives the outcome to the requesting agent; `CancelDelegation` is not implemented |
 | Workflow | `sdks/py_sdk/reference-services/coordination/workflow_service.py` | In-memory definitions and node state, lost on restart; it does not run nodes |
@@ -75,7 +75,8 @@ operational requirements beyond the reference stack. In particular:
 - Consumer identity fields are not authentication. TLS, access policy,
   isolation, and deployment supervision require application/operator work.
 - Routers do not deduplicate. They drop a message that waits longer than its
-  `ttl_ms`, and send its producer a `FAILED` ACK if nobody received it.
+  `ttl_ms`, and send its producer a `FAILED` ACK if nobody received it. They send none if
+  the message was itself an ACK, or if the producer never opened a stream or its queue is full.
 - An agent never gets its own messages. The router keeps the queue of an agent that has
   gone away, until the queue is full or the messages expire.
 - `AgentDescriptor` has no field for tool descriptors. Agents have to publish them another way.

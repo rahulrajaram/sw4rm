@@ -21,7 +21,7 @@ Install only the toolchains you need. The repo checkout is the source of truth f
 
 | SDK | Minimum | Install |
 |---|---|---|
-| Python | 3.9+ for the package. 3.11 or later for the services and the A2A gateway. Tested with 3.12 and 3.14 | Editable install from the repo root |
+| Python | 3.9+ for the package. 3.11 or later for the services and the A2A gateway. The package is tested with 3.9, 3.12 and 3.14, the rest with 3.12 and 3.14 | Editable install from the repo root |
 | Rust | 1.89 | Cargo install or local cargo run |
 | JavaScript/TypeScript | Node.js 20+ | npm install in `sdks/js_sdk` |
 | Common Lisp | Tested with SBCL 2.2.9 | Load the ASDF system from `sdks/cl_sdk` |
@@ -57,8 +57,8 @@ cd sdks/rust_sdk
 cargo run --example echo_agent
 ```
 
-A Rust agent needs the Registry, the Router and the Scheduler to be running, or it does
-not start.
+This example runs by itself. An agent that uses `AgentRuntime` needs the Registry, the
+Router and the Scheduler to be running, or it does not start.
 
 ## JavaScript / TypeScript
 
@@ -71,7 +71,8 @@ npx tsx examples/echoAgent.ts --agent-id echo-1
 ## Common Lisp
 
 Install [Quicklisp](https://www.quicklisp.org/) first; it fetches the dependencies.
-Network calls also need the libgrpc runtime library.
+The first load builds native bindings, which needs `gcc` and `libffi-dev`. Network calls
+also need the libgrpc runtime library.
 
 ```bash
 cd sdks/cl_sdk

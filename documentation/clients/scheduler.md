@@ -6,10 +6,11 @@ The Scheduler Client talks to the `sw4rm.scheduler.SchedulerService` service. Us
 - Ask for the preemption of a task, or the shutdown of an agent.
 - Inspect and purge the activity buffer for an agent.
 
-**The reference schedulers only record these requests.** They start no task, stop no
-agent, tell no agent about a request, and never learn how a task ended. For a shutdown
-request, the Rust one deletes the agent's recorded tasks. There is no
-RPC to read a task's status either. Your code has to send the work to the agent in a
+**The reference schedulers carry out none of these requests.** They start no task, stop no
+agent, tell no agent about a request, and never learn how a task ended. The Python one
+marks a preempted task and only logs a shutdown request. The JavaScript and Rust ones only
+log a preemption request, and for a shutdown request they delete the agent's recorded tasks
+and activity entries. There is no RPC to read a task's status either. Your code has to send the work to the agent in a
 message through the [Router](router.md), and the agent has to send its result back the
 same way.
 
@@ -34,13 +35,13 @@ The service exposes five RPCs:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `enqueued` | bool | Whether the request was recorded. The agent has not been told |
+| `enqueued` | bool | Whether the request was accepted. The Python reference scheduler answers `False` for a task it does not know; the others always answer `True`. The agent has not been told |
 
 ### ShutdownAgentResponse fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `ok` | bool | Whether the request was recorded. The agent has not been told |
+| `ok` | bool | Whether the request was accepted. The agent has not been told |
 
 ### ActivityEntry fields
 
@@ -117,7 +118,7 @@ The service exposes five RPCs:
 
 **Response fields**
 
-- `enqueued` (bool): Whether the request was recorded. The agent has not been told.
+- `enqueued` (bool): Whether the request was accepted. The agent has not been told.
 
 ### `shutdown_agent` / `shutdownAgent`
 
@@ -132,7 +133,7 @@ The service exposes five RPCs:
 
 **Response fields**
 
-- `ok` (bool): Whether the request was recorded. The agent has not been told.
+- `ok` (bool): Whether the request was accepted. The agent has not been told.
 
 ### `poll_activity_buffer` / `pollActivityBuffer`
 

@@ -85,7 +85,9 @@ except SW4RMError as e:
 ### RPCError
 
 The Python clients raise this when a call to a service fails. The error is a
-`grpc.RpcError` too, so existing handlers and `code()` go on working.
+`grpc.RpcError` too, so existing handlers and `code()` go on working. One case has no
+gRPC error behind it: `ToolClient.call_stream` raises a plain `RPCError`, with
+`status_code` `"UNKNOWN"` and no `code()`, if the stream ends without its final frame.
 
 ```python title="Illustrative: from the SDK source"
 class RPCError(SW4RMError):
@@ -586,8 +588,8 @@ except SW4RMError as e:
 ### Catch Specific Errors
 
 ```python title="Fragment: needs logger, schedule_retry"
-import grpc
 from sw4rm.exceptions import (
+    RPCError,
     SW4RMError,
     ValidationError,
     TimeoutError,
@@ -603,9 +605,9 @@ def handle_message(agent, message):
     except TimeoutError as e:
         logger.warning(f"Timeout: {e.operation} after {e.timeout_ms}ms")
         return {"error": "timeout"}
-    except grpc.RpcError as e:
-        logger.error(f"RPC failed: {e.code()}")
-        if e.code() is grpc.StatusCode.UNAVAILABLE:
+    except RPCError as e:
+        logger.error(f"RPC failed: {e.status_code}")
+        if e.status_code == "UNAVAILABLE":
             schedule_retry(message)
         else:
             return {"error": "service_error"}

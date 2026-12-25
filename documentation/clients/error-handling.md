@@ -67,7 +67,7 @@ def send_with_retry(router, max_retries: int = 3, base_delay: float = 1.0, **mes
     """Send a message; return the router's answer, which may be a refusal."""
     # The first try may have arrived. The token lets the consumer see that a retry
     # is the same request.
-    message.setdefault("idempotency_token", str(uuid.uuid4()))
+    message["idempotency_token"] = message.get("idempotency_token") or str(uuid.uuid4())
     for attempt in range(max_retries + 1):
         try:
             return router.send_message(build_envelope(retry_count=attempt, **message))
@@ -95,7 +95,7 @@ with its own `message_id`, and carries the same `idempotency_token`.
 | `UNAVAILABLE` | Yes | Retry with backoff |
 | `DEADLINE_EXCEEDED` | Yes | Retry, consider longer timeout |
 | `RESOURCE_EXHAUSTED` | Yes | Retry with longer backoff |
-| `ABORTED` | Yes | Retry immediately |
+| `ABORTED` | Yes | Retry with backoff |
 | `PERMISSION_DENIED` | No | Check credentials |
 | `UNAUTHENTICATED` | No | Re-authenticate |
 | `NOT_FOUND` | No | Resource doesn't exist |
@@ -106,7 +106,7 @@ with its own `message_id`, and carries the same `idempotency_token`.
 
 Unary calls of the Python clients end after 30 seconds. Set another limit with
 `timeout=` in the constructor. `HitlClient` has none unless you set one, and streams
-never do. A call that ends this way raises `sw4rm.exceptions.TimeoutError`. The server
+have none, except that the tool policy limits `ToolClient.call_stream`. A call that ends this way raises `sw4rm.exceptions.TimeoutError`. The server
 may still have done the work, so check before you repeat it:
 
 ```python title="Fragment: needs channel, envelope"

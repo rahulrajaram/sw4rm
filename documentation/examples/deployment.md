@@ -1,8 +1,8 @@
 # 4.3 Deployment Patterns
 
-This guide runs the reference services locally, in containers, on one server and in Kubernetes. It lists only settings that the services read.
+This guide runs the reference services locally, in containers, on one server and in Kubernetes. It lists only settings that the services or the Python SDK read.
 
-**The reference services are for development and trusted networks.** They run as single processes with SQLite files, use no TLS, and do not check who an agent is unless you turn on the JWT check. See [implementation coverage](../protocol/implementation.md) and the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
+**The reference services are for development and trusted networks.** They run as single processes, use no TLS, and do not check who an agent is. The Python ones keep their state in SQLite files and have an optional JWT check. The JavaScript and Rust ones keep it in memory and have no such check. See [implementation coverage](../protocol/implementation.md) and the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
 
 Important defaults used by the Python SDK (see `sdks/py_sdk/sw4rm/constants.py`):
 
@@ -101,7 +101,8 @@ Option A — Python SDK only (connect to an existing control plane):
     docker compose up --build -d
     ```
 2. Ask the health service of the Router, the Registry and the Scheduler. Each line must
-   end with `True`. A service that does not answer within 30 seconds is an error.
+   end with `True`. A service that does not answer within 30 seconds is an error. This
+   needs the package `grpcio`, which the virtual environment from Option A has.
     ```bash
     python - <<'PY'
     import grpc

@@ -122,10 +122,10 @@ The SDKs register no schema for `TOOL_ERROR`. Use the fields of `ToolError` in
 
 **Purpose**: commands that drive an agent, usually from a scheduler.
 
-The SDKs register one payload shape, content type
-`application/vnd.sw4rm.scheduler.command+json;v=1`. `to` names the agent that
-should act; every other agent ignores the message. `stage` is `prompt`, `plan`
-or `run`.
+The Python SDK registers this payload shape, content type
+`application/vnd.sw4rm.scheduler.command+json;v=1`, and the reference services send it.
+`to` names the agent that should act; every other agent ignores the message. `stage` is
+`prompt`, `plan` or `run`. The demo agents of the reference services also use `generate`.
 
 ```json
 {
@@ -147,6 +147,11 @@ The answer is an agent report,
   "logs": "42 files processed"
 }
 ```
+
+**The typed helpers use other fields.** `SchedulerCommandV1` has only `stage` (`prompt`,
+`plan` or `run`) and `input`, so it cannot name an agent or carry `params`.
+`AgentReportV1` has `success` in place of `status`, and `logs` is a list. The content
+types are the same, so agree on one of the two shapes before you mix them.
 
 Other commands are up to the application. Use your own content type for them.
 

@@ -261,6 +261,7 @@ class HandoffRequest:
         preserve_history: Whether to preserve conversation history (default: True)
         capabilities_required: List of capabilities the target agent must have
         metadata: Additional metadata for the handoff
+        timeout: Seconds within which the target must accept (default: no limit)
     """
     from_agent: str
     to_agent: str
@@ -269,6 +270,7 @@ class HandoffRequest:
     preserve_history: bool = True
     capabilities_required: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    timeout: Optional[float] = None
 ```
 
 ### Fields
@@ -282,6 +284,7 @@ class HandoffRequest:
 | `preserve_history` | `bool` | `True` | Include conversation history |
 | `capabilities_required` | `list[str]` | `[]` | Required target capabilities |
 | `metadata` | `dict` | `{}` | Additional handoff metadata |
+| `timeout` | `float` | `None` | Seconds within which the target must accept |
 
 ## HandoffResponse
 
@@ -298,6 +301,7 @@ class HandoffStatus(Enum):
     ACCEPTED = "ACCEPTED"
     REJECTED = "REJECTED"
     COMPLETED = "COMPLETED"
+    EXPIRED = "EXPIRED"
 
 @dataclass
 class HandoffResponse:
@@ -335,9 +339,7 @@ class HandoffResponse:
 | `ACCEPTED` | Target agent accepted the handoff |
 | `REJECTED` | Target agent rejected the handoff |
 | `COMPLETED` | Handoff completed successfully |
-
-On the wire, `HandoffStatus` in `handoff.proto` also has `EXPIRED` (5): nobody
-accepted the request in time.
+| `EXPIRED` | Nobody accepted the request in time |
 
 ## Agent Hooks
 

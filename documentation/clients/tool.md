@@ -40,7 +40,7 @@ enforce the rest.
 |---|---|
 | Python | The shorter of `timeout` and `budget_wall_ms` ends the call. It never retries |
 | Rust | `timeout` ends `call_tool`, but not a stream. It never retries |
-| JavaScript/TypeScript | `timeout` ends each attempt. `max_retries` allows more attempts |
+| JavaScript/TypeScript | `timeout` ends each attempt. `max_retries` allows more attempts. With `worktree_required`, a call without a bound worktree is an error |
 | Elixir | Nothing. Pass `:timeout` and `:retry` to the function |
 | Common Lisp | Nothing. Pass `:timeout-ms`; the client's `:retry-max-attempts` counts |
 

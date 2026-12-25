@@ -92,7 +92,8 @@ through your own configuration.
 **Response fields**
 
 - `ok` (bool): Whether the heartbeat was accepted. `False` means that the registry
-  does not know the agent: register again.
+  does not know the agent: register again. The Python reference registry also answers
+  `False` while it shuts down.
 
 In Rust, `AgentRuntime` sends heartbeats for you. In every other SDK, call this
 method from a timer. The Python reference registry logs an agent as unavailable after
