@@ -5,6 +5,9 @@ defmodule Sw4rm.Application do
   @impl true
   def start(_type, _args) do
     children = [
+      # The gRPC library needs it for every connection but does not start it.
+      # An application that also lists it shares this one.
+      GRPC.Client.Supervisor,
       {Registry, keys: :unique, name: Sw4rm.ClientRegistry},
       Sw4rm.LLM.RateLimiter
     ]

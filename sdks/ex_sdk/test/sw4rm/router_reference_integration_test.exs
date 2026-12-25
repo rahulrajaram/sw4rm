@@ -21,7 +21,6 @@ defmodule Sw4rm.RouterReferenceIntegrationTest do
       endpoint = "http://#{grpc_target}"
 
       try do
-        ensure_grpc_supervisor()
         {:ok, channel} = GRPC.Stub.connect(grpc_target)
         request = %Router.StreamRequest{agent_id: "consumer-1"}
 
@@ -81,19 +80,6 @@ defmodule Sw4rm.RouterReferenceIntegrationTest do
   defp start_channel_manager do
     {:ok, pid} = Sw4rm.Transport.ChannelManager.start_link(name: nil)
     pid
-  end
-
-  defp ensure_grpc_supervisor do
-    {:ok, _apps} = Application.ensure_all_started(:gun)
-
-    case Process.whereis(GRPC.Client.Supervisor) do
-      nil ->
-        {:ok, _pid} = GRPC.Client.Supervisor.start_link([])
-        :ok
-
-      pid when is_pid(pid) ->
-        :ok
-    end
   end
 
   defp start_reference_router(db_path) do

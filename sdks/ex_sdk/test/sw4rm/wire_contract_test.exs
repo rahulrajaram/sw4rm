@@ -96,9 +96,6 @@ defmodule Sw4rm.WireContractTest do
     test "every canonical RPC agrees with the Python wire fixture server" do
       {:ok, _} = Application.ensure_all_started(:gun)
 
-      if is_nil(Process.whereis(GRPC.Client.Supervisor)),
-        do: GRPC.Client.Supervisor.start_link([])
-
       {:ok, channel} = GRPC.Stub.connect(System.fetch_env!("SW4RM_WIRE_TARGET"))
       vectors = Map.new(@contract["vectors"], &{&1["id"], &1})
 

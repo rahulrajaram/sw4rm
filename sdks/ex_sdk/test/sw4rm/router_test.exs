@@ -33,9 +33,6 @@ defmodule Sw4rm.RouterTest do
   end
 
   setup do
-    if is_nil(Process.whereis(GRPC.Client.Supervisor)),
-      do: start_supervised!({GRPC.Client.Supervisor, []})
-
     :persistent_term.put(Server, self())
     on_exit(fn -> :persistent_term.erase(Server) end)
 
@@ -44,6 +41,12 @@ defmodule Sw4rm.RouterTest do
 
     manager = start_supervised!({Sw4rm.Transport.ChannelManager, name: nil})
     %{opts: [endpoint: "http://127.0.0.1:#{port}", channel_manager: manager]}
+  end
+
+  test "an application may list the gRPC supervisor that the SDK started" do
+    pid = Process.whereis(GRPC.Client.Supervisor)
+    assert is_pid(pid)
+    assert {:ok, ^pid} = GRPC.Client.Supervisor.start_link([])
   end
 
   test "a stream yields each message with its delivery sequence", %{opts: opts} do
