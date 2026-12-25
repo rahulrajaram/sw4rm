@@ -376,3 +376,18 @@ def test_a_cleared_store_does_not_replace_a_file_made_since(tmp_path):
     path.unlink()
     buffer.flush()
     assert _ids(_buffer(JSONFilePersistence, path)) == ["m1", "m2"]
+
+
+def test_a_failed_record_of_an_older_release_is_finished(backend, tmp_path):
+    """Releases up to 0.6.0 stored FAILED as 10, the number of the agent state."""
+    path = tmp_path / "activity"
+    buffer = _buffer(backend, path)
+    _record(buffer, "old")
+    buffer.get("old").ack_stage = 10
+    buffer._save_all = True
+    buffer.flush()
+    del buffer
+    buffer = _buffer(backend, path, max_items=1, evict_finished=True)
+    assert buffer.get("old").ack_stage == 5
+    _record(buffer, "new")
+    assert _ids(buffer) == ["new"]

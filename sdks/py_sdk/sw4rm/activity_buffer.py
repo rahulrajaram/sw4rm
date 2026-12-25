@@ -381,6 +381,7 @@ class PersistentActivityBuffer:
             try:
                 for message_id, data in records_data.items():
                     rec = PersistentActivityRecord.from_dict(data)
+                    rec.ack_stage = _stage_number(rec.ack_stage)
                     by_id[message_id] = rec
                     token = rec.envelope.get("idempotency_token", "")
                     if token:
