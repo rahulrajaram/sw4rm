@@ -152,7 +152,7 @@ processed it.
 use futures::StreamExt;
 use sw4rm_sdk::ack_integration::AckLifecycleManager;
 use sw4rm_sdk::activity_buffer::PersistentActivityBuffer;
-use sw4rm_sdk::{constants, EnvelopeBuilder, Result, RouterClient};
+use sw4rm_sdk::{constants, EnvelopeBuilder, Error, Result, RouterClient};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -169,10 +169,11 @@ async fn main() -> Result<()> {
 
     while !manager.get_unacked_outgoing()?.is_empty() {
         let wait = tokio::time::timeout(std::time::Duration::from_secs(1), incoming.next());
-        let Ok(Some(message)) = wait.await else {
-            continue;
+        let message = match wait.await {
+            Err(_) => continue, // nothing arrived within the second
+            Ok(None) => return Err(Error::Connection("the stream has ended".to_string())),
+            Ok(Some(message)) => message?,
         };
-        let message = message?;
         if message.envelope.message_type == constants::message_type::ACKNOWLEDGEMENT {
             if let Some(record) = manager.process_incoming_ack(&message.envelope)? {
                 println!("{}: stage {}", record.message_id, record.ack_stage);
@@ -205,10 +206,10 @@ async fn main() -> Result<()> {
 
 ## Call a tool
 
-The policy's timeout is also the deadline of the call. The stream ends after the final
-frame. A stream that breaks off before it gives an error. The client enforces the timeout;
-the tool service receives the other fields of the policy and has to enforce them. Allow
-retries only for a tool that can safely run twice.
+The tool service receives the policy and has to enforce it. For `call_tool`, the policy's
+timeout is also the deadline of the call. The client sets no deadline for a stream, as
+below. The stream ends after the final frame. A stream that breaks off before it gives an
+error. Allow retries only for a tool that can safely run twice.
 
 ```rust,no_run
 use futures::StreamExt;

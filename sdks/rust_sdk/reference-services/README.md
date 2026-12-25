@@ -2,7 +2,7 @@
 
 Minimal Registry, Router, and Scheduler services implemented in Rust using tonic/prost.
 
-**These services check nobody's identity, and every agent receives every message.** Anybody
+**These services check nobody's identity, and every agent can receive every message.** Anybody
 who can reach a port can send, read and register as any agent. They listen on this machine
 only. Set `REFERENCE_BIND_HOST` (for example to `0.0.0.0`) only in a network that you trust.
 
@@ -24,7 +24,8 @@ cd sdks/rust_sdk/reference-services
 ./stop_services.sh
 ```
 
-The start script waits until each service listens, and fails if one does not start. The stop
+With `--local`, the start script waits until each service listens, and fails if one does
+not start. With Docker it does not wait for the scheduler: check `docker compose ps`. The stop
 script stops only what the start script of this directory started. Tested on Linux x86-64.
 
 ## Settings
@@ -36,7 +37,7 @@ script stops only what the start script of this directory started. Tested on Lin
 | `REFERENCE_BIND_HOST` | `127.0.0.1` | IP address to listen on |
 | `REFERENCE_ROUTER_MAX_QUEUE_SIZE` | 100 | Messages that may wait for one agent |
 | `SW4RM_DELIVERY_LEASE_SECONDS` | 30 | Time to acknowledge a delivery before it is repeated |
-| `RUST_LOG` | `info` | Log level |
+| `RUST_LOG` | `info` | Log level. The coordination server ignores it: use its `--verbose` option |
 
 An unusable value is an error. Every service answers the standard gRPC health check.
 

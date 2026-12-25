@@ -131,8 +131,9 @@ does that.
 
 The runtime records messages in `sw4rm_activity_rust.json` in the working directory, with a
 journal and a `.lock` file beside it. One process at a time can use the file, so start each
-agent in its own directory. The files can contain message data and are readable only by
-their owner. A damaged file is an error and stays in place.
+agent in its own directory. The files can contain message data. New ones are readable only
+by their owner; an activity file that exists keeps its permissions. A damaged file is an
+error and stays in place.
 
 ## Architecture
 
@@ -209,7 +210,8 @@ retries a call by itself.
   ACK reports the rest.
 - An envelope can have at most 4 MiB, the gRPC default. A larger one gives
   `Error::OversizePayload` before anything is sent.
-- A tool call without its own policy gets no network, minimal privileges and no retries.
+- `ExecutionPolicyConfig::default()` asks for no network, minimal privileges and no retries.
+  A tool call without a policy asks for nothing. Either way the tool service decides.
 
 ## Links
 
@@ -320,15 +322,15 @@ If none of the three sources yields a key, the client returns
 
 ### Rate limiting
 
-Rate limiting is automatic and process-global. All LLM clients share a single
-token-bucket that refills at 250,000 tokens per minute (Groq free-tier default).
+Rate limiting is automatic and process-global. The Groq and Anthropic clients share a
+single token-bucket that refills at 250,000 tokens per minute (Groq free-tier default).
 When a provider returns HTTP 429 the bucket adaptively reduces its budget; after
 a cooldown period and enough consecutive successes it recovers toward the
 original baseline.
 
 No application code is required -- the rate limiter runs transparently inside
-every `query` and `stream_query` call. A request that is larger than the whole
-budget is refused at once with `LlmError::RateLimit`.
+every `query` and `stream_query` call of these clients. A request that is larger than
+the whole budget is refused at once with `LlmError::RateLimit`.
 
 ### Environment variables
 
