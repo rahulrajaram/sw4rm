@@ -652,6 +652,59 @@
       (is (null (load-records backend :namespace "b")))
       (is (equal '(1) (load-records backend :namespace "my notes"))))))
 
+(defun %native-path (name directory)
+  "Return the path of the file NAME, taken literally, in DIRECTORY."
+  (uiop:parse-native-namestring
+   (concatenate 'string (uiop:native-namestring directory) name)))
+
+(test two-namespaces-never-use-one-file
+  (flet ((refused (backend name file owner)
+           (dolist (use (list (lambda () (load-records backend :namespace name))
+                              (lambda () (save-records backend '(9) :namespace name))
+                              (lambda () (clear-records backend :namespace name))))
+             (let ((text (handler-case (progn (funcall use) "no error")
+                           (persistence-error (e) (princ-to-string e)))))
+               (dolist (part (list file (prin1-to-string name) (prin1-to-string owner)))
+                 (is (search part text) "~A is not in: ~A" part text))))))
+    ;; Two namespaces of this version.
+    (with-state-directory (dir)
+      (let ((backend (make-json-file-persistence dir)))
+        (save-records backend '(1) :namespace "a/b")
+        (refused backend "a%2Fb" "a%2Fb.json" "a/b")
+        (is (equal '(1) (load-records backend :namespace "a/b")))
+        ;; What the error says makes room for both.
+        (%write-text (%native-path "a%252Fb.json" dir) "[]")
+        (save-records backend '(2) :namespace "a%2Fb")
+        (is (equal '(1) (load-records backend :namespace "a/b")))
+        (is (equal '(2) (load-records backend :namespace "a%2Fb")))
+        (is (equal '("a%2Fb" "a/b") (sort (list-namespaces backend) #'string<)))))
+    ;; Another spelling of the same path.
+    (with-state-directory (dir)
+      (let ((backend (make-json-file-persistence dir)))
+        (save-records backend '(1) :namespace "a")
+        (refused backend "./a" "a.json" "a")))
+    ;; A file of 0.6.0.
+    (with-state-directory (dir)
+      (let ((backend (make-json-file-persistence dir))
+            (old (%write-text (%native-path "a%2Fb.json" dir) "[1]")))
+        (refused backend "a%2Fb" "a%252Fb.json" "a/b")
+        (is (string= "[1]" (uiop:read-file-string old)))
+        (rename-file old (%native-path "a%252Fb.json" dir))
+        (is (equal '(1) (load-records backend :namespace "a%2Fb")))
+        (is (null (load-records backend :namespace "a/b")))
+        (is (equal '("a%2Fb") (list-namespaces backend)))))
+    ;; Other files of 0.6.0 stay in use.
+    (with-state-directory (dir)
+      (let ((backend (make-json-file-persistence dir))
+            (nested (merge-pathnames "a/b.json" dir)))
+        (ensure-directories-exist nested)
+        (%write-text nested "[1]")
+        (%write-text (%native-path "50%.json" dir) "[3]")
+        (is (equal '(1) (load-records backend :namespace "a/b")))
+        (save-records backend '(2) :namespace "a/b")
+        (is (string= "[2]" (uiop:read-file-string nested)))
+        (is (equal '(3) (load-records backend :namespace "50%")))))))
+
 (test unknown-fields-are-refused-not-dropped
   "Saving would otherwise lose what a newer version stored."
   (with-state-directory (dir)

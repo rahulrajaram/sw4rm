@@ -66,7 +66,8 @@
   "Get the file path for a namespace.
 
    The name is encoded, so the file is always in the base directory. A file that
-   SDK 0.6.0 made in or below that directory under the plain name stays in use.
+   SDK 0.6.0 made in or below that directory under the plain name stays in use,
+   unless its name is also the encoded name of another namespace.
 
    Args:
      backend: json-file-persistence instance
@@ -76,7 +77,8 @@
      Pathname for the namespace file
 
    Signals:
-     VALIDATION-ERROR: If the name is empty, too long or has control characters"
+     VALIDATION-ERROR: If the name is empty, too long or has control characters
+     PERSISTENCE-ERROR: If the only file for it can belong to another namespace"
   (let ((name (or namespace "default")))
     (unless (and (stringp name) (plusp (length name))
                  (notany (lambda (char) (< (char-code char) 32)) name)
@@ -91,8 +93,29 @@
                             (%encode-file-name name)))))
       (if (string= name (%encode-file-name name))
           encoded
-          (or (and (not (probe-file encoded)) (%legacy-namespace-path backend name))
-              encoded)))))
+          (let ((legacy (and (not (probe-file encoded))
+                             (%legacy-namespace-path backend name))))
+            (when legacy
+              (%check-legacy-owner backend name legacy encoded))
+            (or legacy encoded))))))
+
+(defun %check-legacy-owner (backend name legacy encoded)
+  "Signal an error if the file LEGACY of NAME is also the encoded file of another namespace."
+  (let* ((stem (pathname-name legacy))
+         (owner (%decode-file-name stem)))
+    (when (and (string/= owner name)
+               (string= (%encode-file-name owner) stem)
+               (equal (probe-file (uiop:pathname-directory-pathname legacy))
+                      (probe-file (base-directory backend))))
+      (error 'persistence-error
+             :backend backend
+             :operation :find-file
+             :reason (format nil "The file ~A can belong to namespace ~S (SDK 0.6.0) or ~S. ~
+It was not changed. If it belongs to ~S, rename it to ~A. If it belongs to ~S, it has the ~
+right name: to use ~S too, create ~A with the text []"
+                             (uiop:native-namestring legacy) name owner
+                             name (uiop:native-namestring encoded) owner
+                             name (uiop:native-namestring encoded))))))
 
 (defun %legacy-namespace-path (backend name)
   "Return the file that SDK 0.6.0 used for NAME if it exists below the base directory."
@@ -209,6 +232,9 @@
 
 (defmethod list-namespaces ((backend json-file-persistence))
   "List all namespaces (files) in the persistence backend.
+
+   A file is listed under the namespace that LOAD-RECORDS reads it for. SDK 0.6.0 may
+   have made a file such as a%2Fb.json, listed as \"a/b\", for the namespace \"a%2Fb\".
 
    Args:
      backend: json-file-persistence instance

@@ -124,6 +124,9 @@ without a platform-specific sync API.
   Only SBCL has these locks. On another implementation, use a file from one process.
 - On SBCL, new files can only be read by their owner. Elsewhere, persistence and
   policy files get the default permissions. A damaged file is an error and stays as it is.
+- SDK 0.6.0 used the plain name of a namespace as the file name. Such a file stays in
+  use. If its name can also mean another namespace, as `a%2Fb.json` can mean `a%2Fb` and
+  `a/b`, using `a%2Fb` is a `persistence-error` that says which file to rename.
 - Property lists and structures, such as activity entries, come back as association lists.
 - SDK 0.6.0 wrote characters above U+FFFF, such as emoji, in a form that JSON reads as
   other characters. If such a file has two possible readings, loading it is an error
