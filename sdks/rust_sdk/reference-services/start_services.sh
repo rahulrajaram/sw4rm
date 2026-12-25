@@ -85,6 +85,8 @@ echo "To stop them, run ./stop_services.sh --local"
 while true; do
   for name in registry router scheduler; do
     if ! kill -0 "$(cat ".$name.pid" 2>/dev/null)" 2>/dev/null; then
+      # The stop script removes the file shortly after the process has ended.
+      sleep 1
       if [[ ! -f ".$name.pid" ]]; then
         echo "The services were stopped"
         exit 0
