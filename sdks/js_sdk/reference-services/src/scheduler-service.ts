@@ -1,27 +1,18 @@
 #!/usr/bin/env tsx
 
 import * as grpc from '@grpc/grpc-js';
-import { onShutdown } from './shutdown.ts';
-import { readFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-// Load the scheduler proto definitions  
-import protoLoader from '@grpc/proto-loader';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createClaudeRunner } from '../agents/claude_cli.ts';
-import { dispatchRunCommands } from '../agents/run_policy.ts';
+import { ALLOW_LLM_VARIABLE, dispatchRunCommands, isLlmAllowed } from '../agents/run_policy.ts';
+import { addHealthService, isMain, loadService, numberFromEnv, quoted, runService } from './service.ts';
 
 // SDK clients and helpers
 import {
   RegistryClient, RouterClient, buildEnvelope, createResilientIncomingStream, MessageType, type ResilientStream,
-} from '@sw4rm/js-sdk';
+} from '../../src/index.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const schedulerProtoPath = join(__dirname, '../../../../protos/scheduler.proto');
-const commonProtoPath = join(__dirname, '../../../../protos/common.proto');
+const SERVICE = 'sw4rm.scheduler.SchedulerService';
 
 interface TaskInfo {
   task_id: string;
@@ -55,6 +46,14 @@ class SchedulerServiceImpl {
     const task_id = request.task_id || this.generateUUID();
     const current_time = Date.now();
 
+    if (request.priority < -19 || request.priority > 20) {
+      callback(null, {
+        accepted: false,
+        reason: `VALIDATION_ERROR: priority ${request.priority} is not from -19 (highest) to 20 (lowest)`,
+      });
+      return;
+    }
+
     const taskInfo: TaskInfo = {
       task_id,
       agent_id: request.agent_id || '',
@@ -66,17 +65,17 @@ class SchedulerServiceImpl {
     };
 
     this.tasks.set(task_id, taskInfo);
-    console.log(`Submitted task ${task_id} for agent ${request.agent_id}`);
+    console.log(`Recorded task ${quoted(task_id)} for agent ${quoted(request.agent_id)}`);
 
     callback(null, {
       accepted: true,
-      reason: `Task ${task_id} submitted successfully`
+      reason: `Task ${task_id} recorded`
     });
   }
 
   requestPreemption(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>): void {
     const request = call.request;
-    console.log(`Preemption requested for task ${request.task_id} (agent ${request.agent_id}): ${request.reason}`);
+    console.log(`Preemption requested for task ${quoted(request.task_id)} (agent ${quoted(request.agent_id)}): ${quoted(request.reason)}`);
     
     // For this simple implementation, we'll just acknowledge the preemption
     callback(null, { enqueued: true });
@@ -84,7 +83,7 @@ class SchedulerServiceImpl {
 
   shutdownAgent(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>): void {
     const request = call.request;
-    console.log(`Shutdown requested for agent ${request.agent_id}`);
+    console.log(`Shutdown requested for agent ${quoted(request.agent_id)}`);
     
     // Remove all tasks for this agent
     const tasksToRemove: string[] = [];
@@ -106,7 +105,7 @@ class SchedulerServiceImpl {
 
   pollActivityBuffer(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>): void {
     const request = call.request;
-    console.debug(`Polling activity buffer for agent ${request.agent_id}`);
+    console.debug(`Polling activity buffer for agent ${quoted(request.agent_id)}`);
     
     const entries = this.activityBuffer.get(request.agent_id) || [];
     callback(null, { entries });
@@ -114,7 +113,7 @@ class SchedulerServiceImpl {
 
   purgeActivity(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>): void {
     const request = call.request;
-    console.debug(`Purging activity for agent ${request.agent_id}, tasks:`, request.task_ids);
+    console.debug(`Purging activity for agent ${quoted(request.agent_id)}`);
     
     const currentEntries = this.activityBuffer.get(request.agent_id) || [];
     let purgedCount = 0;
@@ -155,69 +154,30 @@ class SchedulerServiceImpl {
 
 let controlStream: ResilientStream | undefined;
 
-async function serve(): Promise<void> {
-  console.log('🚀 Starting SW4RM Scheduler Service (JavaScript)');
-  console.log('================================================');
-
+if (isMain(import.meta.url)) {
+  const scheduler = new SchedulerServiceImpl();
   const server = new grpc.Server();
-  const schedulerService = new SchedulerServiceImpl();
-
-  try {
-    // Load the proto definition
-    const packageDefinition = protoLoader.loadSync([schedulerProtoPath, commonProtoPath], {
-      keepCase: true,
-      longs: String,
-      enums: String,
-      defaults: true,
-      oneofs: true
-    });
-    
-    const proto = grpc.loadPackageDefinition(packageDefinition) as any;
-    
-    // Add the scheduler service
-    server.addService(proto.sw4rm.scheduler.SchedulerService.service, {
-      SubmitTask: schedulerService.submitTask.bind(schedulerService),
-      RequestPreemption: schedulerService.requestPreemption.bind(schedulerService),
-      ShutdownAgent: schedulerService.shutdownAgent.bind(schedulerService),
-      PollActivityBuffer: schedulerService.pollActivityBuffer.bind(schedulerService),
-      PurgeActivity: schedulerService.purgeActivity.bind(schedulerService)
-    });
-  } catch (error) {
-    console.warn('Could not load scheduler proto, using mock implementation');
-  }
-
-  const port = parseInt(process.env.SCHEDULER_PORT || '50053', 10);
-  const addr = `0.0.0.0:${port}`;
-  
-  server.bindAsync(addr, grpc.ServerCredentials.createInsecure(), (err, port) => {
-    if (err) {
-      console.error('Failed to bind server:', err);
-      return;
-    }
-    
-    console.log(`⏱️  Scheduler service started on ${addr}`);
-    server.start();
+  server.addService(loadService('scheduler.proto', SERVICE), {
+    SubmitTask: scheduler.submitTask.bind(scheduler),
+    RequestPreemption: scheduler.requestPreemption.bind(scheduler),
+    ShutdownAgent: scheduler.shutdownAgent.bind(scheduler),
+    PollActivityBuffer: scheduler.pollActivityBuffer.bind(scheduler),
+    PurgeActivity: scheduler.purgeActivity.bind(scheduler),
   });
-
-  // Handle graceful shutdown
-  onShutdown(() => {
-    const status = schedulerService.getStatus();
-    console.log('Final state:', status);
-    controlStream?.stop();
-    server.forceShutdown();
+  addHealthService(server, [SERVICE]);
+  runService({
+    server, name: 'Scheduler', port: numberFromEnv('SCHEDULER_PORT', 50053, 0, 65535), portSetting: 'SCHEDULER_PORT',
+    stop: () => {
+      console.log('Final state:', scheduler.getStatus());
+      controlStream?.stop();
+    },
   });
-
-  // Kick off CONTROL orchestrator (non-blocking)
   orchestrateControlFlow().catch(err => console.error('scheduler control loop error:', err));
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  serve().catch(console.error);
 }
 
 // ---- CONTROL orchestration below ----
 
-const DEMO_ROOT = path.resolve(path.join(__dirname, '..', 'agents'));
+const DEMO_ROOT = fileURLToPath(new URL('../agents', import.meta.url));
 const SCHED_SESSION_FILE = path.join(DEMO_ROOT, '.scheduler_session_id');
 
 const runClaudeStreamJson = createClaudeRunner({
@@ -236,20 +196,32 @@ async function orchestrateControlFlow(): Promise<void> {
   const registry = new RegistryClient({ address: `${REGISTRY_HOST}:${REGISTRY_PORT}` });
 
   const agentId = 'scheduler';
-  try {
-    await registry.registerAgent({
-      agent_id: agentId,
-      name: 'Scheduler',
-      description: 'CONTROL orchestrator',
-      capabilities: ['scheduler'],
-      communication_class: 'COMMUNICATION_CLASS_UNSPECIFIED',
-      modalities_supported: [],
-      reasoning_connectors: [],
-    });
-  } catch {}
+  const register = () => registry.registerAgent({
+    agent_id: agentId,
+    name: 'Scheduler',
+    description: 'CONTROL orchestrator',
+    capabilities: ['scheduler'],
+    communication_class: 'COMMUNICATION_CLASS_UNSPECIFIED',
+    modalities_supported: [],
+    reasoning_connectors: [],
+  });
+  const warn = (error: Error) => console.warn(`[scheduler] registry: ${error.message}`);
+  // The registry forgets its agents when it restarts.
+  const heartbeat = async () => {
+    const ok = await registry.heartbeat(agentId, 'AGENT_STATE_UNSPECIFIED', { role: 'scheduler' });
+    if (!ok) await register();
+  };
+  await register().catch(warn);
+  setInterval(() => { heartbeat().catch(warn); }, 30_000);
 
-  // Heartbeats
-  setInterval(() => { registry.heartbeat(agentId, 'AGENT_STATE_UNSPECIFIED', { role: 'scheduler' }).catch(()=>{}); }, 30_000);
+  const sendCommand = async (to: string, command: unknown, correlationId: string) => {
+    const { accepted, reason } = await router.sendMessage(buildEnvelope({
+      producer_id: agentId, message_type: MessageType.CONTROL,
+      content_type: 'application/vnd.sw4rm.scheduler.command+json;v=1',
+      payload: Buffer.from(JSON.stringify(command), 'utf-8'), correlation_id: correlationId,
+    }));
+    if (!accepted) throw new Error(`command for ${to} not accepted: ${reason}`);
+  };
 
   console.log('[scheduler] waiting for CONTROL...');
   const stream = createResilientIncomingStream(router, agentId);
@@ -257,11 +229,18 @@ async function orchestrateControlFlow(): Promise<void> {
   stream.on('data', async (item: any) => {
     try {
       const msg = item?.msg; if (!msg) return;
+      // At once, because planning takes longer than the router waits.
+      router.ackStreamItem(agentId, item).catch(e => console.warn('[scheduler] delivery not acknowledged:', e.message));
       if (String(msg.content_type) !== 'application/vnd.sw4rm.scheduler.command+json;v=1') return;
       const body = JSON.parse(Buffer.from(msg.payload || new Uint8Array()).toString('utf8'));
       const stage: string = body?.stage || '';
       const params: any = body?.params || body?.input || {};
       const corr: string = String(msg.correlation_id || '');
+      const needsLlm = stage === 'prompt' || stage === 'plan' || (stage === 'run' && !params?.commands);
+      if (needsLlm && !isLlmAllowed()) {
+        console.warn(`[scheduler] ${stage} refused: set ${ALLOW_LLM_VARIABLE}=1 to let messages start LLM calls`);
+        return;
+      }
 
       if (stage === 'prompt' || stage === 'plan') {
         const userText = String(params?.prompt || '');
@@ -274,16 +253,8 @@ async function orchestrateControlFlow(): Promise<void> {
         }
         // Fan-out generate
         const mk = (to: string, prompt: string) => ({ schema_version: 1, to, stage: 'generate', params: { prompt } });
-        const send = async (to: string, cmd: any) => {
-          const env = buildEnvelope({
-            producer_id: agentId, message_type: MessageType.CONTROL,
-            content_type: 'application/vnd.sw4rm.scheduler.command+json;v=1',
-            payload: Buffer.from(JSON.stringify(cmd), 'utf-8'), correlation_id: corr,
-          });
-          await router.sendMessage(env).catch(()=>{});
-        };
-        if (backendPrompt) await send('backend', mk('backend', backendPrompt));
-        if (frontendPrompt) await send('frontend', mk('frontend', frontendPrompt));
+        if (backendPrompt) await sendCommand('backend', mk('backend', backendPrompt), corr);
+        if (frontendPrompt) await sendCommand('frontend', mk('frontend', frontendPrompt), corr);
         console.log('[scheduler] dispatched generate to agents');
       } else if (stage === 'run') {
         // Campaign R2: commands are validated argv arrays; the caller's
@@ -294,22 +265,14 @@ async function orchestrateControlFlow(): Promise<void> {
           const guidance = params?.prompt || '';
           const runPrompt =
             'Return JSON ONLY as {"commands": { backend: { run_cmd }, frontend: { run_cmd } } }.' +
-            'Execution cwd for agents is ./generated_app. Single program + arguments only (no shell compounds, no cd). ' +
-            'Backend example: "python3 backend/server.py"; Frontend example: "python3 -m http.server 5173 --directory frontend".\n\n' +
+            'Execution cwd for agents is ./generated_app. Each command is python3 or node and a file, or npm start, npm test or npm run <script>; no shell compounds, no cd. ' +
+            'Backend example: "python3 backend/server.py"; Frontend example: "python3 frontend/server.py".\n\n' +
             (guidance ? `Guidance: ${JSON.stringify(guidance)}` : '');
           const runObj = await runClaudeStreamJson(runPrompt);
           commands = runObj?.commands;
         }
         if (!commands) { console.warn('[scheduler] no commands derived for run'); return; }
-        const send = async (to: string, cmd: any) => {
-          const env = buildEnvelope({
-            producer_id: agentId, message_type: MessageType.CONTROL,
-            content_type: 'application/vnd.sw4rm.scheduler.command+json;v=1',
-            payload: Buffer.from(JSON.stringify(cmd), 'utf-8'), correlation_id: corr,
-          });
-          await router.sendMessage(env).catch(()=>{});
-        };
-        const errors = await dispatchRunCommands(commands, send);
+        const errors = await dispatchRunCommands(commands, (to, command) => sendCommand(to, command, corr));
         if (Object.keys(errors).length > 0) {
           console.warn('[scheduler] run command rejected by allowlist:', errors);
           return;

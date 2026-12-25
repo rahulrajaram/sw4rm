@@ -43,6 +43,7 @@ import { Command } from 'commander';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { addHealthService, numberFromEnv } from '../service.ts';
 import { HandoffServiceImpl } from './handoff-service.js';
 import { WorkflowServiceImpl } from './workflow-service.js';
 import { NegotiationRoomServiceImpl } from './negotiation-room-service.js';
@@ -69,7 +70,7 @@ function loadProto(protoName: string): grpc.GrpcObject {
   const packageDefinition = protoLoader.loadSync(protoPath, {
     keepCase: true,
     longs: String,
-    enums: String,
+    enums: Number, // The services compare numbers.
     defaults: true,
     oneofs: true,
     includeDirs: [PROTO_DIR],
@@ -139,6 +140,10 @@ export class CoordinationServer {
     } else {
       console.warn('  - NegotiationRoomService: proto not found, skipping');
     }
+
+    addHealthService(this.server, [
+      'sw4rm.handoff.HandoffService', 'sw4rm.workflow.WorkflowService', 'sw4rm.negotiation_room.NegotiationRoomService',
+    ]);
   }
 
   /**
@@ -146,7 +151,7 @@ export class CoordinationServer {
    */
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const address = `0.0.0.0:${this.port}`;
+      const address = `${process.env.REFERENCE_BIND_HOST || '127.0.0.1'}:${this.port}`;
 
       this.server.bindAsync(
         address,
@@ -157,7 +162,7 @@ export class CoordinationServer {
             return;
           }
 
-          console.log(`Coordination server started on ${address}`);
+          console.log(`Coordination server started on ${address.replace(/\d+$/, String(port))}`);
           resolve();
         }
       );
@@ -170,6 +175,7 @@ export class CoordinationServer {
   stop(): Promise<void> {
     return new Promise((resolve) => {
       console.log('Stopping server...');
+      this.negotiationRoomService.clearAll(); // Answers those who wait for a decision.
       this.server.tryShutdown(() => {
         console.log('Server stopped');
         resolve();
@@ -214,9 +220,10 @@ function parseArgs(): ServerOptions {
     .parse(process.argv);
 
   const opts = program.opts();
+  process.env.COORDINATION_PORT = opts.port;
 
   return {
-    port: parseInt(opts.port, 10),
+    port: numberFromEnv('COORDINATION_PORT', DEFAULT_PORT, 0, 65535),
     verbose: opts.verbose,
   };
 }

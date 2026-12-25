@@ -1,6 +1,8 @@
 import * as grpc from '@grpc/grpc-js';
 import { BaseClient, ClientOptions } from '../internal/baseClient.js';
 import { EnvelopeBuilt } from '../internal/envelope.js';
+import type { Sw4rmError } from '../internal/errorMapping.js';
+import { requireId } from '../internal/requireId.js';
 
 type RouterServiceClient = grpc.Client & {
   SendMessage(req: { msg: EnvelopeBuilt }, meta: grpc.Metadata, opts: grpc.CallOptions, cb: (err: grpc.ServiceError | null, res: { accepted: boolean; reason?: string }) => void): void;
@@ -57,6 +59,7 @@ export type DeliveryAckSeq = string | number | bigint;
 
 export class RouterClient extends BaseClient {
   private client: RouterServiceClient;
+  private warnedOldRouter = false;
 
   constructor(opts: ClientOptions) {
     super(opts);
@@ -77,11 +80,20 @@ export class RouterClient extends BaseClient {
   }
 
   streamIncoming(agentId: string, meta?: grpc.Metadata, options?: grpc.CallOptions): grpc.ClientReadableStream<StreamItem> {
+    requireId('agent_id', agentId);
     const m = this.metadata(meta);
     return this.client.StreamIncoming({ agent_id: agentId }, m, options);
   }
 
-  /** Acknowledge a StreamItem and release its pending router row. */
+  /**
+   * Tell the router that this agent has finished with a delivery, so that it is
+   * not delivered again. This does not tell the sender anything.
+   *
+   * `recorded` is false if the router no longer waits for it: it was
+   * acknowledged before, or its lease ended and it was handed out again. It is
+   * also false with a router up to release 0.6.0, which sends sequence number 0
+   * and never delivers again; the client warns about that once.
+   */
   async ackDelivery(
     agentId: string,
     seq: DeliveryAckSeq,
@@ -92,9 +104,10 @@ export class RouterClient extends BaseClient {
       throw new TypeError('numeric seq must be a safe integer; use a string or bigint for int64 values');
     }
     const seqValue = String(seq);
-    if (!/^\d+$/.test(seqValue) || BigInt(seqValue) <= 0n || BigInt(seqValue) > 9223372036854775807n) {
-      throw new TypeError('seq must be a positive int64');
+    if (!/^\d+$/.test(seqValue) || BigInt(seqValue) > 9223372036854775807n) {
+      throw new TypeError('seq must be an int64 of at least 0');
     }
+    if (BigInt(seqValue) === 0n) return this.oldRouter();
     const meta = this.metadata();
     const request: DeliveryAckRequest = {
       agent_id: agentId,
@@ -110,7 +123,22 @@ export class RouterClient extends BaseClient {
         if (err) return reject(err);
         resolve({ recorded: !!res?.recorded });
       });
-    }), 'sw4rm.router.AckDelivery', meta);
+    }), 'sw4rm.router.AckDelivery', meta).catch((error: Sw4rmError) => {
+      if (error.grpcStatus === grpc.status.UNIMPLEMENTED) return this.oldRouter();
+      throw error;
+    });
+  }
+
+  private oldRouter(): DeliveryAckResponse {
+    if (!this.warnedOldRouter) {
+      this.warnedOldRouter = true;
+      console.warn(
+        `[router] ${this.address} does not support delivery acknowledgements, like routers up to `
+        + 'release 0.6.0. Messages still arrive, but one that is lost is not delivered again. '
+        + 'Upgrade the router.',
+      );
+    }
+    return { recorded: false };
   }
 
   /** Convenience form for acknowledging a streamed item. */

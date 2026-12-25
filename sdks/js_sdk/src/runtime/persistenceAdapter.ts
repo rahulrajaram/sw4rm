@@ -35,7 +35,8 @@ export class RuntimePersistence {
   startAutosave() {
     if (!this.opts?.autosaveMs) return;
     if (this.timer) clearInterval(this.timer);
-    this.timer = setInterval(() => void this.save().catch(() => {}), this.opts.autosaveMs);
+    const report = (error: unknown) => console.error('[persistence] automatic save failed:', error);
+    this.timer = setInterval(() => void this.save().catch(report), this.opts.autosaveMs);
   }
 
   stopAutosave() {

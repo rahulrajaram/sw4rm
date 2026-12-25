@@ -33,6 +33,9 @@ let dir: string;
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-run-'));
   vi.stubEnv('SW4RM_DEMO_ALLOW_RUN', '1');
+  vi.stubEnv('SW4RM_DEMO_ALLOW_LLM', '1');
+  for (const name of ['backend', 'frontend']) fs.mkdirSync(path.join(dir, name));
+  for (const file of ['backend/server.py', 'frontend/server.py', 'server.py', 'x.js']) fs.writeFileSync(path.join(dir, file), '');
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -52,7 +55,7 @@ const baseDeps = (spawnCalls: Array<{ program: string; args: string[]; options: 
 
 describe('run policy: argv allowlist', () => {
   it('accepts allowlisted interpreters with safe arguments', () => {
-    const result = validateRunArgv(['python3', '-m', 'http.server', '5173', '--directory', 'frontend']);
+    const result = validateRunArgv(['python3', 'frontend/server.py', '5173', '--directory', 'frontend']);
     expect(result.ok).toBe(true);
   });
 
@@ -80,7 +83,7 @@ describe('run policy: argv allowlist', () => {
 
   it.each(['/etc', '../secret', 'a/../../secret', '..', 'a/..'])('rejects the path %s inside a flag', (value) => {
     for (const flag of [`--directory=${value}`, `-d=${value}`, `-d${value}`]) {
-      expect(validateRunArgv(['python3', '-m', 'http.server', flag])).toMatchObject({ ok: false });
+      expect(validateRunArgv(['python3', 'server.py', flag])).toMatchObject({ ok: false });
     }
   });
 
@@ -90,14 +93,19 @@ describe('run policy: argv allowlist', () => {
     }
   });
 
-  it.each(['npm start', 'npm test', 'npm run dev', 'npm run dev --port=5173', 'python3 -m http.server 5173'])(
+  it.each(['npm start', 'npm test', 'npm run dev', 'npm run dev -- --port=5173', 'python3 server.py 5173'])(
     'accepts %s', (command) => {
       expect(parseRunCommand(command).ok).toBe(true);
     });
 
   it.each(['npm', 'npm exec pkg', 'npm x pkg', 'npm install pkg', 'npm run', 'npm run --yes dev', 'npm --yes start',
-    'npm --prefix=app run dev'])('rejects %s', (command) => {
+    'npm --prefix=app run dev', 'npm run dev --script-shell=evil', 'npm start --prefix=app'])('rejects %s', (command) => {
     expect(parseRunCommand(command)).toMatchObject({ ok: false, error: expect.stringContaining('npm') });
+  });
+
+  it.each(['python3 -c x', 'python3 -m http.server', 'python3 -', 'python3', 'node -e 1', 'node -p 1', 'node --eval=1',
+    'node --require=./x.js y.js', 'node --import ./x.js'])('rejects %s, which does not name a file', (command) => {
+    expect(parseRunCommand(command)).toMatchObject({ ok: false, error: expect.stringContaining('the file to run') });
   });
 
   it('parses legacy single-string commands only when strict-safe', () => {
@@ -140,6 +148,39 @@ describe('run stage: fail-closed execution', () => {
       expect(spawnCalls).toHaveLength(0);
       expect(deps.runClaude).not.toHaveBeenCalled();
     }
+  });
+
+  it('runs only files that are really in the workspace', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-outside-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'evil.py'), '');
+      fs.symlinkSync(path.join(outside, 'evil.py'), path.join(dir, 'link.py'));
+      fs.symlinkSync(outside, path.join(dir, 'linked'));
+      fs.symlinkSync(path.join(dir, 'server.py'), path.join(dir, 'inside.py'));
+      const run = async (...argv: string[]) => {
+        const calls: any[] = [];
+        const { status } = await executeRunStage({ cmd_argv: argv, confirm: true }, baseDeps(calls));
+        expect(calls).toHaveLength(status === 'ok' ? 1 : 0);
+        return status;
+      };
+      for (const file of ['link.py', 'linked/evil.py', 'missing.py', 'backend']) {
+        expect([file, await run('python3', file)]).toEqual([file, 'error']);
+      }
+      expect(await run('python3', 'inside.py')).toBe('ok');
+      expect(await run('npm', 'start')).toBe('error'); // It would use a parent's package.json.
+      fs.writeFileSync(path.join(dir, 'package.json'), '{}');
+      expect(await run('npm', 'start')).toBe('ok');
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('asks the LLM only if the operator allows it', async () => {
+    vi.stubEnv('SW4RM_DEMO_ALLOW_LLM', '');
+    const deps = baseDeps();
+    const result = await executeRunStage({ cmd: 'python3 server.py', confirm: true }, deps);
+    expect(result).toMatchObject({ status: 'error', info: { error: 'llm_disabled' } });
+    expect(deps.runClaude).not.toHaveBeenCalled();
   });
 
   it('runs a real command, logs its output and leaves no file open', async () => {

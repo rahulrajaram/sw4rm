@@ -18,6 +18,9 @@ Default: --docker
 --local   Start Registry, Router, Scheduler as local Node processes
 --docker  Start services via docker compose
 --no-wait Do not wait in foreground (local mode only)
+
+Local mode reads REGISTRY_PORT, ROUTER_PORT, SCHEDULER_PORT and
+REFERENCE_BIND_HOST (default 127.0.0.1).
 EOF
       exit 0
       ;;
@@ -25,75 +28,74 @@ EOF
 done
 
 if [[ "$MODE" == "docker" ]]; then
-  echo "🚀 Starting JS reference services (Docker)"
+  echo "Starting JS reference services (Docker)"
   # shellcheck disable=SC1091
   source ../scripts/lib.sh
   detect_compose || exit 1
   $COMPOSE_CMD -f docker/docker-compose.yml up --build -d
-  echo "✅ Started. Registry: 50052, Router: 50051, Scheduler: 50053"
+  echo "Started. Registry: 50052, Router: 50051, Scheduler: 50053"
   exit 0
 fi
 
-echo "🚀 Starting JS reference services (Local Node)"
+echo "Starting JS reference services (Local Node)"
 
-# Configurable ports (for future support); defaults used by code
 REGISTRY_PORT="${REGISTRY_PORT:-50052}"
 ROUTER_PORT="${ROUTER_PORT:-50051}"
 SCHEDULER_PORT="${SCHEDULER_PORT:-50053}"
+export REGISTRY_PORT ROUTER_PORT SCHEDULER_PORT
 
-# Preflight: ensure ports are available (shared helper)
 # shellcheck disable=SC1091
 source ../scripts/lib.sh
 
-if ! check_port_free "$REGISTRY_PORT"; then
-  echo "❌ Port $REGISTRY_PORT busy. Set REGISTRY_PORT to override or stop the process using it."
-  exit 1
-fi
-if ! check_port_free "$ROUTER_PORT"; then
-  echo "❌ Port $ROUTER_PORT busy. Set ROUTER_PORT to override or stop the process using it."
-  exit 1
-fi
-if ! check_port_free "$SCHEDULER_PORT"; then
-  echo "❌ Port $SCHEDULER_PORT busy. Set SCHEDULER_PORT to override or stop the process using it."
-  exit 1
-fi
+for name in REGISTRY_PORT ROUTER_PORT SCHEDULER_PORT; do
+  if ! check_port_free "${!name}"; then
+    echo "Port ${!name} is busy. Stop the process that uses it, or set $name to another port." >&2
+    exit 1
+  fi
+done
 
-# Install deps if needed
 if [ ! -d node_modules ]; then
   npm ci
 fi
 
-echo "🔧 Starting services in background... (REGISTRY_PORT=$REGISTRY_PORT, ROUTER_PORT=$ROUTER_PORT, SCHEDULER_PORT=$SCHEDULER_PORT)"
+# The ports are in the names, so that two stacks do not share a file.
+PIDFILES=(".registry-$REGISTRY_PORT.pid" ".router-$ROUTER_PORT.pid" ".scheduler-$SCHEDULER_PORT.pid")
+PIDS=()
 
-REGISTRY_PORT="$REGISTRY_PORT" npx tsx src/registry-service-proper.ts &
-# Resolve actual Node/tsx PID for the service
-sleep 0.5
-REGISTRY_PID=$(pgrep -f -n "src/registry-service-proper.ts" || true)
-if [[ -z "$REGISTRY_PID" ]]; then REGISTRY_PID=$!; fi
+stop_all() {
+  local pidfile
+  for pidfile in "${PIDFILES[@]}"; do stop_from_pidfile "$pidfile" || true; done
+}
 
-sleep 2
+# start_service NAME SOURCE PORT PIDFILE: start a service and wait until it listens
+start_service() {
+  local name="$1" port="$3" pid host="${REFERENCE_BIND_HOST:-127.0.0.1}" _attempt
+  case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::|'[::]') host=::1 ;; esac
+  # Not through npx: a signal to npx does not reach the service.
+  node --import tsx "$2" &
+  pid=$!
+  PIDS+=("$pid")
+  write_pidfile "$pid" "$4"
+  for _attempt in {1..300}; do
+    kill -0 "$pid" 2>/dev/null || break
+    if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then return 0; fi
+    sleep 0.2
+  done
+  echo "The $name did not start; see its message above." >&2
+  stop_all
+  exit 1
+}
 
-ROUTER_PORT="$ROUTER_PORT" npx tsx src/router-service-proper.ts &
-sleep 0.5
-ROUTER_PID=$(pgrep -f -n "src/router-service-proper.ts" || true)
-if [[ -z "$ROUTER_PID" ]]; then ROUTER_PID=$!; fi
+trap 'echo; echo "Stopping services..."; stop_all; exit 0' INT TERM
+start_service registry src/registry-service-proper.ts "$REGISTRY_PORT" "${PIDFILES[0]}"
+start_service router src/router-service-proper.ts "$ROUTER_PORT" "${PIDFILES[1]}"
+start_service scheduler src/scheduler-service.ts "$SCHEDULER_PORT" "${PIDFILES[2]}"
 
-sleep 2
-
-SCHEDULER_PORT="$SCHEDULER_PORT" npx tsx src/scheduler-service.ts &
-sleep 0.5
-SCHEDULER_PID=$(pgrep -f -n "src/scheduler-service.ts" || true)
-if [[ -z "$SCHEDULER_PID" ]]; then SCHEDULER_PID=$!; fi
-
-echo "$REGISTRY_PID" > .registry.pid
-echo "$ROUTER_PID" > .router.pid
-echo "$SCHEDULER_PID" > .scheduler.pid
-
-echo "✅ Started. Registry PID: $REGISTRY_PID, Router PID: $ROUTER_PID, Scheduler PID: $SCHEDULER_PID"
-echo "Press Ctrl+C to stop or run ./stop_services.sh --local"
+echo "Started. Registry: $REGISTRY_PORT, Router: $ROUTER_PORT, Scheduler: $SCHEDULER_PORT"
 echo "Agents: npx tsx agents/backend_agent.ts | npx tsx agents/frontend_agent.ts"
+echo "Stop with ./stop_services.sh --local, with the same *_PORT settings."
 
 if [[ $NO_WAIT -eq 0 ]]; then
-  trap 'echo; echo "🛑 Stopping services..."; kill $REGISTRY_PID $ROUTER_PID $SCHEDULER_PID 2>/dev/null; rm -f .registry.pid .router.pid .scheduler.pid; echo "✅ Stopped"; exit 0' INT TERM
-  wait
+  echo "Press Ctrl+C to stop."
+  wait "${PIDS[@]}" || true
 fi

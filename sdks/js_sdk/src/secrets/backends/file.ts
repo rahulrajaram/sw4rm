@@ -16,16 +16,34 @@ function defaultPath(): string {
   return join(base, 'sw4rm', 'secrets.json')
 }
 
+type Buckets = Record<string, Record<string, string>>
+
+/** A copy without a prototype, so that no key has a built-in meaning. */
+function plain<T>(value: unknown): Record<string, T> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('expected an object')
+  }
+  return Object.assign(Object.create(null), value)
+}
+
+function parseBuckets(text: string): Buckets {
+  const buckets = plain<Record<string, string>>(JSON.parse(text))
+  for (const scope of Object.keys(buckets)) {
+    buckets[scope] = plain<string>(buckets[scope])
+    if (!Object.values(buckets[scope]).every((secret) => typeof secret === 'string')) {
+      throw new Error('expected string values')
+    }
+  }
+  return buckets
+}
+
+/** Stores secrets as plain text in a file that only its owner can read. */
 export class FileBackend implements SecretsBackend {
   private path: string
   constructor(path?: string) {
     this.path = path ?? defaultPath()
-    mkdirSync(dirname(this.path), { recursive: true })
-    try {
-      chmodSync(dirname(this.path), 0o700)
-    } catch {
-      // Ignore permission errors on some platforms
-    }
+    // The mode applies only to directories that this call creates.
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
     if (!existsSync(this.path)) {
       this.safeWrite({})
       this.enforceFilePerms()
@@ -40,7 +58,7 @@ export class FileBackend implements SecretsBackend {
     }
   }
 
-  private safeWrite(obj: Record<string, Record<string, string>>) {
+  private safeWrite(obj: Buckets) {
     try {
       replaceFileSync(this.path, JSON.stringify(obj, null, 2), 0o600)
       this.enforceFilePerms()
@@ -49,19 +67,25 @@ export class FileBackend implements SecretsBackend {
     }
   }
 
-  private load(): Record<string, Record<string, string>> {
+  private load(): Buckets {
+    let text: string
     try {
-      const s = readFileSync(this.path, { encoding: 'utf8' })
-      return JSON.parse(s)
+      text = readFileSync(this.path, { encoding: 'utf8' })
     } catch (e: any) {
-      if ((e as any).code === 'ENOENT') return {}
-      throw new SecretBackendError('secrets file is corrupted or unreadable')
+      if (e.code === 'ENOENT') return Object.create(null)
+      throw new SecretBackendError(`cannot read the secrets file ${this.path}: ${e.code}`)
+    }
+    try {
+      return parseBuckets(text)
+    } catch {
+      // The parser's message could quote a secret.
+      throw new SecretBackendError(`the secrets file ${this.path} is damaged`)
     }
   }
 
   async set(scope: Scope, key: SecretKey, value: SecretValue): Promise<void> {
     const data = this.load()
-    const bucket = (data[scope.label()] = data[scope.label()] || {})
+    const bucket = (data[scope.label()] ??= Object.create(null))
     bucket[key.key] = value.value
     this.safeWrite(data)
   }

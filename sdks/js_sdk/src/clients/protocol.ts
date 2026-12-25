@@ -154,8 +154,8 @@ export class ProtocolClient extends BaseClient {
     const invoke = (client as unknown as Record<string, (
       request: ProtocolMessage, metadata: grpc.Metadata, options: grpc.CallOptions,
     ) => grpc.ClientReadableStream<Response>>)[method];
-    return invoke.call(client, request, this.metadata(metadata),
-      { deadline: this.deadlineFromNow(), ...options });
+    // A stream lasts as long as its caller wants, so it has no default deadline.
+    return invoke.call(client, request, this.metadata(metadata), options);
   }
 
   close(): void {

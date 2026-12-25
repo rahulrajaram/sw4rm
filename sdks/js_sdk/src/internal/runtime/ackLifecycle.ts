@@ -30,6 +30,11 @@ const FINISHED_STAGES: ReadonlySet<AckStage> = new Set([
   AckStage.TIMED_OUT,
 ]);
 
+/** Whether a message's outcome is known. */
+export function isFinished(state: AckState): boolean {
+  return FINISHED_STAGES.has(state.stage);
+}
+
 /**
  * In-memory ACK history.
  *
@@ -86,7 +91,24 @@ export class ACKLifecycleManager {
     if (!oldest.done) this.acks.delete(oldest.value);
   }
 
+  /**
+   * Set a message's stage. The first final stage stays and a stage never goes
+   * back; anything else, or an unknown stage, is logged and ignored.
+   */
   mark(messageId: string, stage: AckStage, note?: string, errorCode?: number) {
+    const before = this.acks.get(messageId);
+    const current = before?.stage;
+    const known = AckStage[stage] !== undefined;
+    if (!known || (current !== undefined && (FINISHED_STAGES.has(current) || stage < current))) {
+      if (stage !== current) {
+        console.warn(
+          `[ack] ignored stage ${AckStage[stage] ?? String(stage)} for ${JSON.stringify(messageId)}`
+          + (before === undefined ? '' : `, which is ${AckStage[before.stage]} since ${before.lastUpdateIso}`)
+          + `; received at ${new Date().toISOString()}`,
+        );
+      }
+      return;
+    }
     const st: AckState = {
       messageId,
       stage,
@@ -109,7 +131,6 @@ export class ACKLifecycleManager {
   reconcileLateAck(messageId: string, stage: AckStage) {
     const curr = this.acks.get(messageId);
     if (!curr || curr.stage === stage) return;
-    // Update to reflect late ACK arrival
     this.mark(messageId, stage, 'late_ack_reconciled');
   }
 

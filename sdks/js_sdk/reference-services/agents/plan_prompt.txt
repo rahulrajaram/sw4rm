@@ -13,7 +13,7 @@ STRICT OUTPUT RULES (read carefully):
 Constraints:
 - Backend owns the API; frontend only consumes it.
 - Backend must implement a minimal HTTP server with:
-  - Bind host 0.0.0.0 and port 8000 (fixed).
+  - Bind host 127.0.0.1 and port 8000 (fixed).
   - GET /hello returns JSON {"message":"hello"}.
   - CORS on all responses: Access-Control-Allow-Origin: *,
     Access-Control-Allow-Methods: GET,POST,OPTIONS,
@@ -22,7 +22,7 @@ Constraints:
   - Write files under ./generated_app/backend: at minimum
     "requirements.txt" and "server.py" (and optionally "run.sh").
 - Frontend (vanilla JS, no bundler):
-  - Serve static files on port 5173.
+  - Static files only; a server on port 5173 is added to them.
   - Write files under ./generated_app/frontend: "index.html" and
     "client.js".
   - Do NOT hardcode the backend URL; read it from a query param

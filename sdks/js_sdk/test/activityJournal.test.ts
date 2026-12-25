@@ -46,6 +46,20 @@ function ack(buffer: PersistentActivityBuffer, id: string, stage = FULFILLED): v
 const ids = (buffer: PersistentActivityBuffer) => buffer.recent(10_000).map((r) => r.message_id);
 const stages = (buffer: PersistentActivityBuffer) => buffer.recent(10_000).map((r) => r.ack_stage);
 
+/** Run Python on a copy of the files, because this process has locked the originals. */
+function runPython(code: string): void {
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-journal-py-'));
+  try {
+    fs.cpSync(dir, copy, { recursive: true });
+    execFileSync(python, ['-c', code, path.join(copy, 'activity.json')], {
+      env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, '../../py_sdk') }, stdio: 'pipe',
+    });
+    fs.cpSync(copy, dir, { recursive: true });
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+}
+
 describe('activity log', () => {
   it('writes only the acknowledged record', () => {
     const buffer = filled(1000);
@@ -62,10 +76,10 @@ describe('activity log', () => {
     const size = fs.statSync(file).size;
     const snapshots = vi.spyOn(persistence, 'save');
     for (let i = 0; i < 900; i += 1) {
-      ack(buffer, `m${i % 300}`);
+      ack(buffer, `m${i % 300}`, RECEIVED + Math.floor(i / 300));
       if (fs.existsSync(journal)) expect(fs.statSync(journal).size).toBeLessThan(2 * size);
     }
-    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).records.m0.ack_stage).toBe(FULFILLED);
+    expect(JSON.parse(fs.readFileSync(file, 'utf-8')).records.m0.ack_stage).toBeGreaterThan(0);
     expect(snapshots.mock.calls.length).toBeGreaterThanOrEqual(1);
     expect(snapshots.mock.calls.length).toBeLessThanOrEqual(5);
     expect(new Set(stages(open()))).toEqual(new Set([FULFILLED]));
@@ -144,6 +158,35 @@ describe('activity log', () => {
     expect(stages(open())).toEqual([FULFILLED, FULFILLED]);
   });
 
+  it.each([
+    ['of another full save', (snapshot: string) => snapshot],
+    ['from release 0.6.0', (snapshot: string) => {
+      const { records, order, version } = JSON.parse(snapshot);
+      return JSON.stringify({ records, order, version });
+    }],
+  ])('refuses a snapshot %s beside a log with changes, and keeps both', (_name, change) => {
+    const older = filled(2);
+    const snapshot = change(fs.readFileSync(file, 'utf-8'));
+    ack(older, 'm0');
+    for (let i = 0; i < 2; i += 1) {
+      const { records, order } = new JSONFilePersistence(file).load();
+      new JSONFilePersistence(file).save(records, order);
+    }
+    ack(open(), 'm1');
+    fs.writeFileSync(file, snapshot);
+    const log = fs.readFileSync(journal, 'utf-8');
+
+    expect(() => open()).toThrow(/holds changes to another snapshot/);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(snapshot);
+    expect(fs.readFileSync(journal, 'utf-8')).toBe(log);
+    if (hasPython) {
+      expect(() => runPython([
+        'import sys', 'from sw4rm.persistence import JSONFilePersistence',
+        'JSONFilePersistence(sys.argv[1]).load_records()',
+      ].join('\n'))).toThrow(/holds changes to another snapshot/);
+    }
+  });
+
   it('keeps a message called __proto__', () => {
     const buffer = filled(1);
     buffer.recordIncoming({ message_id: '__proto__' });
@@ -159,6 +202,12 @@ describe('activity log', () => {
     fs.rmSync(lost === 'snapshot' ? file : journal);
     ack(buffer, 'm1');
     expect(stages(open())).toEqual([FULFILLED, FULFILLED]);
+  });
+
+  it('refuses a log without its snapshot', () => {
+    ack(filled(2), 'm0');
+    fs.rmSync(file);
+    expect(() => open()).toThrow(/activity\.json is missing, but its log/);
   });
 
   it('gives a backend without saveChanges everything', () => {
@@ -188,8 +237,31 @@ describe('activity log', () => {
       `b.ack({"ack_for_message_id": "m1", "ack_stage": ${REJECTED}})`,
       'b.flush()',
     ].join('\n');
-    const sdk = path.resolve(import.meta.dirname, '../../py_sdk');
-    execFileSync(python, ['-c', script, file], { env: { ...process.env, PYTHONPATH: sdk } });
+    runPython(script);
     expect(stages(open())).toEqual([FULFILLED, REJECTED]);
+
+    // Python writes the snapshot too.
+    fs.rmSync(file);
+    fs.rmSync(`${file}.journal`);
+    runPython([
+      ...script.split('\n').slice(0, 4),
+      ...['m0', 'm1'].map((id) => `b.record_incoming({"message_id": "${id}"})`),
+      'b.flush()',
+      `b.ack({"ack_for_message_id": "m1", "ack_stage": ${REJECTED}})`,
+      'b.flush()',
+    ].join('\n'));
+    expect(stages(open())).toEqual([0, REJECTED]);
+  });
+
+  (hasPython && process.platform === 'linux' ? it : it.skip)('is refused to Python while this process uses it', () => {
+    const buffer = filled(1);
+    expect(() => execFileSync(python, ['-c', [
+      'import sys', 'from sw4rm.persistence import JSONFilePersistence',
+      'JSONFilePersistence(sys.argv[1]).load_records()',
+    ].join('\n'), file], {
+      env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, '../../py_sdk') }, stdio: 'pipe',
+    })).toThrow(/Another process is using this file/);
+    ack(buffer, 'm0');
+    expect(stages(open())).toEqual([FULFILLED]);
   });
 });

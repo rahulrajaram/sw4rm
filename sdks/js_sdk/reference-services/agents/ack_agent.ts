@@ -50,6 +50,7 @@ async function main() {
 
   stream.on('data', async (item: any) => {
     const msg = item?.msg || {};
+    router.ackStreamItem(AGENT_ID, item).catch(e => console.warn('[ack] delivery not acknowledged:', e.message));
     const mt = msg.message_type;
     const mid = msg.message_id;
     try { console.log(`[ack] recv mt=${mt} id=${mid}`); } catch {}
@@ -68,8 +69,8 @@ async function main() {
         correlation_id: msg.correlation_id || undefined,
       });
       try {
-        await router.sendMessage(ack);
-        console.log(`[ack] sent ACK for ${targetId}`);
+        const sent = await router.sendMessage(ack);
+        console.log(`[ack] ACK for ${targetId}: accepted=${sent.accepted} ${sent.reason ?? ''}`);
       } catch (e) {
         console.warn('[ack] failed to send ACK:', e);
       }

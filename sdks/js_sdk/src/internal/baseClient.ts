@@ -19,21 +19,44 @@ export interface RetryPolicy {
 
 export interface ClientOptions {
   address: string; // host:port; an http:// prefix is removed and https:// is refused
-  deadlineMs?: number; // per-call deadline
+  deadlineMs?: number; // for a whole call with its retries; default 30000
+  /**
+   * Retry unary calls that failed for a passing reason. Without it nothing is
+   * retried. Tool calls ignore it: their own policy has `max_retries`.
+   */
   retry?: RetryPolicy;
+  /**
+   * How often to check, while a call or stream is open, that the server still
+   * answers; default 310000. Without an answer within 20 seconds, open streams
+   * fail. gRPC servers by default close connections that check more often than
+   * every five minutes. 0 turns the check off.
+   */
+  streamKeepaliveMs?: number;
   userAgent?: string;
   interceptors?: (chain: InterceptorChain) => void;
   errorMapper?: (m: ErrorCodeMapper) => void;
 }
 
-// gRPC would wait up to two minutes before it tries a restarted server again.
-const channelOptions: grpc.ChannelOptions = { 'grpc.max_reconnect_backoff_ms': 8000 };
+/** Failures that may pass, as listed in sdks/docs/OPERATIONAL_CONTRACTS.md, section 3.2. */
+const RETRYABLE: ReadonlySet<unknown> = new Set([
+  grpc.status.UNAVAILABLE, grpc.status.DEADLINE_EXCEEDED, grpc.status.RESOURCE_EXHAUSTED, grpc.status.ABORTED,
+]);
+
+const channelOptions: grpc.ChannelOptions = {
+  // gRPC would wait up to two minutes before it tries a restarted server again.
+  'grpc.max_reconnect_backoff_ms': 8000,
+  // Servers refuse larger messages by default. Sending one anyway can fill the
+  // connection's memory, and then every later call to that server fails too.
+  'grpc.max_send_message_length': 4 * 1024 * 1024,
+  'grpc.keepalive_timeout_ms': 20_000,
+};
 
 export class BaseClient {
   protected readonly address: string;
   protected readonly deadlineMs: number;
   protected readonly retry: RetryPolicy;
   protected readonly userAgent: string;
+  private readonly streamKeepaliveMs: number;
   private readonly pkgDef: protoLoader.PackageDefinition;
   private readonly root: any;
   protected readonly interceptors = new InterceptorChain();
@@ -42,7 +65,8 @@ export class BaseClient {
   constructor(opts: ClientOptions) {
     this.address = clientTarget(opts.address);
     this.deadlineMs = opts.deadlineMs ?? 30000;
-    this.retry = opts.retry ?? { maxAttempts: 3, initialBackoffMs: 200, maxBackoffMs: 2000, multiplier: 2 };
+    this.retry = opts.retry ?? { maxAttempts: 1, initialBackoffMs: 200, maxBackoffMs: 2000, multiplier: 2 };
+    this.streamKeepaliveMs = opts.streamKeepaliveMs ?? 310_000;
     this.userAgent = opts.userAgent ?? 'sw4rm-js-sdk/0.1';
 
     const __filename = fileURLToPath(import.meta.url);
@@ -137,10 +161,16 @@ export class BaseClient {
       if (!ns) throw new Error(`Service not found: ${fqn}`);
     }
     const ServiceCtor = ns as unknown as grpc.ServiceClientConstructor;
-    return new ServiceCtor(this.address, this.channelCredentials(), channelOptions) as unknown as T;
+    return new ServiceCtor(this.address, this.channelCredentials(), {
+      ...channelOptions, 'grpc.keepalive_time_ms': this.streamKeepaliveMs,
+    }) as unknown as T;
   }
 
-  protected async withRetryUnary<Res>(fn: () => Promise<Res>, methodName = 'unknown', mdForCtx?: grpc.Metadata): Promise<Res> {
+  protected async withRetryUnary<Res>(
+    fn: () => Promise<Res>, methodName = 'unknown', mdForCtx?: grpc.Metadata, maxAttempts = this.retry.maxAttempts,
+  ): Promise<Res> {
+    // Callers pass the same deadline to every attempt.
+    const deadline = Date.now() + this.deadlineMs;
     let attempt = 0;
     let backoff = this.retry.initialBackoffMs;
     for (;;) {
@@ -160,7 +190,7 @@ export class BaseClient {
       } catch (e: any) {
         attempt++;
         const status = typeof e?.code === 'number' ? e.code : undefined;
-        if (attempt >= this.retry.maxAttempts) {
+        if (attempt >= maxAttempts || !RETRYABLE.has(status) || Date.now() + backoff >= deadline) {
           const info: GrpcErrorInfo = { status, message: e?.message, details: e?.details };
           const mapped = this.errorMapper.map(info, (s?: number) => mapGrpcStatusToErrorCode(s ?? -1));
           const err = new Sw4rmError(

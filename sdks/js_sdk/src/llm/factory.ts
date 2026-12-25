@@ -39,6 +39,18 @@ export interface CreateLlmClientOptions {
   timeoutMs?: number;
 }
 
+let warned = false;
+
+/** Say once that the answers will be canned text. */
+function warnAboutMock(): void {
+  if (warned) return;
+  warned = true;
+  console.warn(
+    '[llm] no client type is configured, so createLlmClient() returns a mock that '
+    + 'never contacts a model. Set LLM_CLIENT_TYPE to "anthropic", "groq" or "mock".',
+  );
+}
+
 /**
  * Create an LLM client based on environment or explicit type.
  *
@@ -71,18 +83,16 @@ export interface CreateLlmClientOptions {
  * // Anthropic client with model override
  * const claude = createLlmClient({
  *   clientType: 'anthropic',
- *   model: 'claude-sonnet-4-20250514',
+ *   model: 'claude-sonnet-5-6',
  * });
  * ```
  */
 export function createLlmClient(opts?: CreateLlmClientOptions): LlmClient {
-  const clientType = (
-    opts?.clientType ??
-    process.env['LLM_CLIENT_TYPE'] ??
-    'mock'
-  ).toLowerCase();
+  const configured = opts?.clientType ?? process.env['LLM_CLIENT_TYPE'];
+  if (!configured) warnAboutMock();
+  const clientType = (configured || 'mock').toLowerCase();
 
-  const model = opts?.model ?? process.env['LLM_DEFAULT_MODEL'];
+  const model = opts?.model ?? (process.env['LLM_DEFAULT_MODEL'] || undefined);
 
   if (clientType === 'mock') {
     return new MockLlmClient({

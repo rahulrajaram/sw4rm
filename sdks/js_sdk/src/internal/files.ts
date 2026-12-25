@@ -46,7 +46,7 @@ export function appendFileDurablySync(file: string, data: string, create: boolea
     ? constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC
     : constants.O_WRONLY | constants.O_APPEND;
   const mode = create ? permissionsOf(like) : undefined;
-  const fd = openSync(file, flags, mode ?? 0o666);
+  const fd = openSync(file, flags, mode ?? 0o600);
   try {
     if (mode !== undefined) fchmodSync(fd, mode);
     writeFileSync(fd, data);
@@ -72,13 +72,14 @@ function temporaryName(file: string): string {
  * Replace `file` so that a crash leaves either the old or the new contents.
  *
  * The new file gets the permissions `mode` or, without it, those of the file it
- * replaces, before anything is written to it. Everything is on disk before this
- * returns, and a failure leaves no temporary file behind.
+ * replaces, before anything is written to it. Without either, only its owner can
+ * read it. Everything is on disk before this returns, and a failure leaves no
+ * temporary file behind.
  */
 export function replaceFileSync(file: string, data: string, mode = permissionsOf(file)): void {
   const temp = temporaryName(file);
   // 'wx' fails if the name exists, so this never writes through a planted link.
-  const fd = openSync(temp, 'wx', mode ?? 0o666);
+  const fd = openSync(temp, 'wx', mode ?? 0o600);
   try {
     try {
       if (mode !== undefined) fchmodSync(fd, mode);
@@ -99,7 +100,7 @@ export function replaceFileSync(file: string, data: string, mode = permissionsOf
 export async function replaceFile(file: string, data: string): Promise<void> {
   const mode = permissionsOf(file);
   const temp = temporaryName(file);
-  const handle = await fsp.open(temp, 'wx', mode ?? 0o666);
+  const handle = await fsp.open(temp, 'wx', mode ?? 0o600);
   try {
     try {
       if (mode !== undefined) await handle.chmod(mode);

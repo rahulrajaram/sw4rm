@@ -9,7 +9,7 @@ and 57 RPCs. Use proto field names, byte arrays, and decimal strings for full-ra
 64-bit integers. The client rejects unsafe integer inputs before serialization.
 The local handoff, workflow and negotiation-room helpers retain their local APIs.
 
-See the [SDK parity contract](../../documentation/sdk-parity.md) for message
+See the [SDK parity contract](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/documentation/sdk-parity.md) for message
 representations, portable idempotency, local-only helpers and verification.
 
 
@@ -21,10 +21,21 @@ npm install @sw4rm/js-sdk
 
 ## Running services
 
-SDKs connect to separately running services. Follow the [Python reference service
-setup](../py_sdk/reference-services/README.md) for the services implemented in this repository, and
-use the [SDK parity examples](../../documentation/sdk-parity.md) for the complete
-wire interface. A generated client does not imply that its server is implemented.
+The clients connect to services that run separately. The repository has reference services for
+development. This starts a registry, a router and a scheduler on this machine:
+
+```bash
+git clone --depth 1 --branch npm-v0.7.0 https://github.com/rahulrajaram/sw4rm.git
+cd sw4rm/sdks/js_sdk
+npm ci
+cd reference-services
+./start_services.sh --local --no-wait
+./stop_services.sh --local   # when you are done
+```
+
+They do not check who a caller is. Read [what to know before you use
+them](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/js_sdk/reference-services/README.md) first. The other
+services of the protocol have a client here but no reference server.
 
 ## Quick Start
 
@@ -37,7 +48,7 @@ import { RegistryClient } from '@sw4rm/js-sdk';
 const client = new RegistryClient({ address: 'localhost:50052' });
 
 // Register agent
-await client.registerAgent({
+const answer = await client.registerAgent({
   agent_id: 'my-agent',
   name: 'My Agent',
   description: 'Example agent implementation',
@@ -46,6 +57,7 @@ await client.registerAgent({
   modalities_supported: ['application/json'],
   reasoning_connectors: ['http://localhost:8080'],
 });
+if (!answer.accepted) throw new Error(`The registry refused the agent: ${answer.reason}`);
 
 // Send heartbeat
 await client.heartbeat('my-agent', 'RUNNING');
@@ -65,7 +77,8 @@ await client.deregisterAgent('my-agent', 'Done');
 
 ## License
 
-MIT
+[Apache-2.0](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/LICENSE)
+
 ## Builds
 
 This package ships dual builds for maximum compatibility:
@@ -73,6 +86,10 @@ This package ships dual builds for maximum compatibility:
 - ESM: `dist/esm` (modern Node, bundlers)
 - CommonJS: `dist/cjs` (require)
 - Types: `dist/types` for TypeScript and editors
+
+A bundler must leave this package out of the bundle, because it reads its `.proto` files from
+its own directory. For example, `esbuild app.ts --bundle --platform=node --external:@sw4rm/js-sdk`.
+Install the package where the bundle runs.
 
 ## Usage
 
@@ -90,42 +107,104 @@ import { RouterClient, buildEnvelope, MessageType } from '@sw4rm/js-sdk';
 
 ## Quick example: route + ACK
 
+The router gives each message to every agent that has opened a stream, except its producer.
+Say who a message is for in the `to` field of a JSON payload, and ignore messages for others.
+
 ```ts
-import { RouterClient, buildEnvelope, MessageType, ACKLifecycleManager, createResilientIncomingStream, sendMessageWithAck } from '@sw4rm/js-sdk';
+import { once } from 'node:events';
+import {
+  AckStage, ACKLifecycleManager, MessageType, RouterClient, buildAckEnvelope, buildEnvelope,
+  sendMessageWithAck, type StreamItem,
+} from '@sw4rm/js-sdk';
 
 const router = new RouterClient({ address: 'localhost:50051' });
-const stream = createResilientIncomingStream(router, 'agent-123');
-const ack = new ACKLifecycleManager();
 
-const env = buildEnvelope({
-  producer_id: 'agent-123',
-  message_type: MessageType.DATA,
-  payload: new TextEncoder().encode(JSON.stringify({ hello: 'world' })),
-  content_type: 'application/json',
+// The receiving agent. It may get a message twice, so it remembers what it has done.
+const incoming = router.streamIncoming('agent-b');
+const done = new Set<string>();
+
+async function receive(item: StreamItem) {
+  const { msg } = item;
+  const isMine = msg.message_type === 'DATA'
+    && JSON.parse(Buffer.from(msg.payload ?? []).toString()).to === 'agent-b';
+  if (isMine && !done.has(msg.message_id)) {
+    console.log(`agent-b works on ${msg.message_id}`);
+    done.add(msg.message_id);
+  }
+  if (isMine) {
+    const answer = await router.sendMessage(buildAckEnvelope({
+      producer_id: 'agent-b',
+      correlation_id: msg.correlation_id,
+      ack: { ack_for_message_id: msg.message_id, ack_stage: AckStage.FULFILLED },
+    }));
+    if (!answer.accepted) console.error('agent-a gets no ACK:', answer.reason);
+  }
+  await router.ackStreamItem('agent-b', item); // Last, so that a failure above means a new delivery.
+}
+incoming.on('data', (item: StreamItem) => {
+  receive(item).catch((error) => console.error('will be delivered again:', error.message));
 });
 
-// Example ACK extractor if server sends acknowledgements as envelopes
-const extractor = (item: { msg: any }) => ({ ackFor: item.msg?.ack_for_message_id, stage: item.msg?.ack_stage });
-await sendMessageWithAck(router, stream as any, env, ack, extractor, { receivedTimeoutMs: 10000 });
+// The sending agent. ACKs arrive on its own stream.
+const replies = router.streamIncoming('agent-a');
+replies.on('data', (item: StreamItem) => {
+  router.ackStreamItem('agent-a', item).catch((error) => console.error(error.message));
+});
+await Promise.all([once(incoming, 'metadata'), once(replies, 'metadata')]); // The router knows both.
+
+const message = buildEnvelope({
+  producer_id: 'agent-a',
+  message_type: MessageType.DATA,
+  content_type: 'application/json',
+  payload: Buffer.from(JSON.stringify({ to: 'agent-b', hello: 'world' })),
+});
+const state = await sendMessageWithAck(router, replies, message, new ACKLifecycleManager());
+console.log(AckStage[state.stage], state.note ?? '');
+
+for (const stream of [incoming, replies]) stream.on('error', () => {}).cancel();
 ```
 
-`streamIncoming` yields `StreamItem` objects with the envelope in `msg` and a
-lossless router delivery sequence in `seq` (represented as a string for int64
-compatibility). A consumer should acknowledge the item after its side effect:
+There are two kinds of acknowledgement:
+
+- **An ACK is a message** that tells the producer what became of its message.
+  `sendMessageWithAck` returns the first one. Its stage can be `REJECTED` or `FAILED`, so check
+  it. After 10 seconds without an ACK it throws a `TimeoutError`; `receivedTimeoutMs` changes
+  that. `accepted: true` from `sendMessage` means only that the router queued the message.
+- **A delivery acknowledgement** (`ackStreamItem`) tells the router that it can forget the
+  message. Do this for every message, also for those you ignore, or your queue fills up.
+  The router delivers an unacknowledged message again after 30 seconds, and when you open a new
+  stream. The setting is `SW4RM_DELIVERY_LEASE_SECONDS`. If work takes longer, first store the
+  message durably, acknowledge it, and then do the work.
+
+When handling fails for a reason that may pass, do not acknowledge the delivery. When it can
+never succeed, send an ACK with `AckStage.FAILED` or `REJECTED` and pass `true` as the third
+argument of `ackStreamItem`.
+
+A stream ends when the router stops. `createResilientIncomingStream(router, agentId)` opens a new
+one each time and emits `data` in the same way. Call its `stop()` when you are done.
+[echoAgent.ts](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/js_sdk/examples/echoAgent.ts) is a
+complete agent.
+
+A router from release 0.6 does not support delivery acknowledgements. The client then warns once
+and `ackStreamItem` returns `{ recorded: false }`.
+
+## Deadlines and retries
+
+- A call has 30 seconds unless you set `deadlineMs`. Raise it for `HITLClient.decide`, which waits
+  for a person. Streams have no deadline.
+- No call is repeated by default, because the first attempt may have done its work. The `retry`
+  option of a client allows it for all calls except tool calls. A tool call is repeated only as
+  often as `max_retries` in its `policy` says.
 
 ```ts
-stream.on('data', async (item) => {
-  try {
-    await processMessage(item.msg);
-    await router.ackStreamItem('agent-123', item);
-  } catch {
-    await router.ackStreamItem('agent-123', item, true); // permanent failure
-  }
+import { RegistryClient } from '@sw4rm/js-sdk';
+
+const registry = new RegistryClient({
+  address: 'localhost:50052',
+  deadlineMs: 5_000, // for all attempts together
+  retry: { maxAttempts: 3, initialBackoffMs: 200, maxBackoffMs: 2_000, multiplier: 2 },
 });
 ```
-
-Unacknowledged rows can be redelivered by the router after its lease expires;
-use the envelope's `idempotency_token` to make consumer-side processing safe.
 
 ## Quorum policy
 
@@ -139,6 +218,8 @@ failure action is unknown:
 ```ts
 import { MinimumFraction, QuorumPolicy, evaluateQuorum } from '@sw4rm/js-sdk';
 
+const votes = [{ criticId: 'critic-1', score: 8 }];
+const requestedCritics = ['critic-1', 'critic-2'];
 const outcome = evaluateQuorum(votes, requestedCritics,
   new QuorumPolicy(new MinimumFraction(0.5), 'fail_closed'));
 if (!outcome.met) console.log(outcome.action);
@@ -173,29 +254,26 @@ await persist.load();
 persist.startAutosave();
 ```
 
+`PersistentActivityBuffer` stores whole messages. It uses a file of its own and does not take the
+`JSONFilePersistence` that this package exports, which stores what `RuntimePersistence` saves.
+
+`HandoffClient`, `WorkflowClient` and `NegotiationRoomClient` contact no server. They keep their
+state in memory until they are discarded.
+
 ## LLM Client
 
 The SDK includes a provider-agnostic LLM client abstraction. Agents can query
 language models through a unified interface without coupling to a specific vendor.
 
-### Import
-
-```ts
-import {
-  createLlmClient,
-  GroqClient,
-  AnthropicClient,
-  MockLlmClient,
-} from '@sw4rm/js-sdk';
-```
-
 ### Factory
 
 The `createLlmClient` factory selects a provider based on explicit options or
-environment variables. When nothing is specified it defaults to the mock client,
+environment variables. When nothing is specified it warns once and uses the mock client,
 so tests never hit a real API.
 
 ```ts
+import { createLlmClient } from '@sw4rm/js-sdk';
+
 // Auto-detect from LLM_CLIENT_TYPE env var (default: "mock")
 const client = createLlmClient();
 
@@ -203,7 +281,7 @@ const client = createLlmClient();
 const groq = createLlmClient({ clientType: 'groq' });
 const claude = createLlmClient({
   clientType: 'anthropic',
-  model: 'claude-sonnet-4-20250514',
+  model: 'claude-sonnet-5-6',
 });
 
 // Override API key and timeout
@@ -220,7 +298,7 @@ Each provider resolves its API key in this order:
 
 1. `apiKey` constructor / factory parameter
 2. Environment variable (`GROQ_API_KEY` or `ANTHROPIC_API_KEY`)
-3. Dotfile in the home directory (`~/.groq` or `~/.anthropic`, plain text, one line)
+3. Dotfile in the home directory (`~/.groq` or `~/.anthropic`, plain text, first line)
 
 If none of these are set the constructor throws `LlmAuthenticationError`.
 
@@ -241,7 +319,7 @@ const response = await client.query(
 );
 
 console.log(response.content);       // generated text
-console.log(response.model);         // e.g. "llama-3.3-70b-versatile"
+console.log(response.model);         // e.g. "openai/gpt-oss-120b"
 console.log(response.usage);         // { input_tokens, output_tokens }
 ```
 
@@ -251,6 +329,8 @@ console.log(response.usage);         // { input_tokens, output_tokens }
 they arrive over SSE.
 
 ```ts
+import { createLlmClient } from '@sw4rm/js-sdk';
+
 const client = createLlmClient({ clientType: 'anthropic' });
 
 for await (const chunk of client.streamQuery('Write a status report.', {
@@ -307,7 +387,9 @@ All LLM errors extend `LlmError`:
 | `LlmContextLengthError` | Prompt exceeds model context window |
 
 ```ts
-import { LlmRateLimitError } from '@sw4rm/js-sdk';
+import { LlmRateLimitError, createLlmClient } from '@sw4rm/js-sdk';
+
+const client = createLlmClient();
 
 try {
   await client.query('...');
@@ -325,9 +407,9 @@ try {
 | `LLM_CLIENT_TYPE` | `mock` | Provider for the factory: `groq`, `anthropic`, or `mock` |
 | `LLM_DEFAULT_MODEL` | per-provider | Override the default model for any provider |
 | `GROQ_API_KEY` | -- | Groq API key |
-| `GROQ_DEFAULT_MODEL` | `llama-3.3-70b-versatile` | Default model for the Groq client |
+| `GROQ_DEFAULT_MODEL` | `openai/gpt-oss-120b` | Default model for the Groq client |
 | `ANTHROPIC_API_KEY` | -- | Anthropic API key |
-| `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-4-20250514` | Default model for the Anthropic client |
+| `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-5-6` | Default model for the Anthropic client |
 | `LLM_RATE_LIMIT_ENABLED` | `1` | Set to `0` to disable the rate limiter |
 | `LLM_RATE_LIMIT_TOKENS_PER_MIN` | `250000` | Token budget per minute |
 | `LLM_RATE_LIMIT_ADAPTIVE` | `1` | Enable adaptive throttling on 429 |
@@ -344,7 +426,7 @@ try {
 
 ## Operational Contracts
 
-For production deployments, see the **[Operational Contracts](../docs/OPERATIONAL_CONTRACTS.md)** documentation, which defines:
+For production deployments, see the **[Operational Contracts](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/docs/OPERATIONAL_CONTRACTS.md)** documentation, which defines:
 
 - Connection timeouts and keep-alive settings
 - Retry policies and error handling
@@ -356,8 +438,7 @@ These are protocol-level contracts that all SW4RM SDKs honor.
 
 ## Links
 
-- Top-level README (overview and API): `../../README.md`
-- Quickstart for running local services: `../../QUICKSTART.md`
-- Operational Contracts: `../docs/OPERATIONAL_CONTRACTS.md`
-- Python SDK: `../py_sdk/README.md`
-- Rust SDK: `../rust_sdk/README.md`
+- [Top-level README](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/README.md)
+- [Operational Contracts](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/docs/OPERATIONAL_CONTRACTS.md)
+- [Python SDK](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/py_sdk/README.md)
+- [Rust SDK](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/rust_sdk/README.md)

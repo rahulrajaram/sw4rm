@@ -22,6 +22,7 @@
  */
 
 import * as grpc from '@grpc/grpc-js';
+import { quoted } from '../service.ts';
 
 // Handoff status enum values (from proto)
 export enum HandoffStatus {
@@ -81,13 +82,26 @@ export class HandoffServiceImpl {
   private responses: Map<string, HandoffResponse> = new Map();
   private pendingByAgent: Map<string, Set<string>> = new Map();
   private status: Map<string, number> = new Map();
+  /** When a request that has a timeout stops waiting for an answer. */
+  private deadlines: Map<string, number> = new Map();
 
   constructor() {
     console.log('HandoffService initialized');
   }
 
+  /** Mark a request that nobody answered within its timeout as EXPIRED. */
+  private expire(requestId: string): void {
+    const deadline = this.deadlines.get(requestId);
+    if (deadline === undefined || performance.now() < deadline) return;
+    if (this.status.get(requestId) !== HandoffStatus.PENDING) return;
+    this.status.set(requestId, HandoffStatus.EXPIRED);
+    this.pendingByAgent.get(this.requests.get(requestId)!.to_agent)!.delete(requestId);
+    console.log(`Handoff expired: ${quoted(requestId)}`);
+  }
+
   /**
-   * Request a handoff to another agent.
+   * Request a handoff to another agent. With a timeout, it is EXPIRED unless
+   * the target answers in time.
    */
   requestHandoff(
     call: grpc.ServerUnaryCall<HandoffRequest, any>,
@@ -135,6 +149,8 @@ export class HandoffServiceImpl {
     // Store the request
     this.requests.set(requestId, request);
     this.status.set(requestId, HandoffStatus.PENDING);
+    const timeoutMs = Number(request.timeout?.seconds ?? 0) * 1000 + (request.timeout?.nanos ?? 0) / 1e6;
+    if (timeoutMs > 0) this.deadlines.set(requestId, performance.now() + timeoutMs);
 
     // Add to pending queue for target agent
     if (!this.pendingByAgent.has(toAgent)) {
@@ -142,7 +158,7 @@ export class HandoffServiceImpl {
     }
     this.pendingByAgent.get(toAgent)!.add(requestId);
 
-    console.log(`Handoff requested: ${requestId} from ${fromAgent} to ${toAgent}`);
+    console.log(`Handoff requested: ${quoted(requestId)} from ${quoted(fromAgent)} to ${quoted(toAgent)}`);
 
     callback(null, {});
   }
@@ -167,10 +183,21 @@ export class HandoffServiceImpl {
     }
 
     // Check current status
+    this.expire(requestId);
     if (this.status.get(requestId) !== HandoffStatus.PENDING) {
       callback({
         code: grpc.status.FAILED_PRECONDITION,
         message: `Handoff '${requestId}' is not in PENDING status`,
+      });
+      return;
+    }
+
+    // Only the target may accept (spec 17.6).
+    const target = this.requests.get(requestId)!.to_agent;
+    if (request.accepting_agent !== target) {
+      callback({
+        code: grpc.status.PERMISSION_DENIED,
+        message: `Only the target of handoff '${requestId}' can accept it`,
       });
       return;
     }
@@ -194,7 +221,7 @@ export class HandoffServiceImpl {
       this.pendingByAgent.get(toAgent)!.delete(requestId);
     }
 
-    console.log(`Handoff accepted: ${requestId} by ${request.accepting_agent}`);
+    console.log(`Handoff accepted: ${quoted(requestId)} by ${quoted(request.accepting_agent)}`);
 
     callback(null, {});
   }
@@ -219,10 +246,21 @@ export class HandoffServiceImpl {
     }
 
     // Check current status
+    this.expire(requestId);
     if (this.status.get(requestId) !== HandoffStatus.PENDING) {
       callback({
         code: grpc.status.FAILED_PRECONDITION,
         message: `Handoff '${requestId}' is not in PENDING status`,
+      });
+      return;
+    }
+
+    // Only the target may reject (spec 17.6). A rejection need not say who sent it.
+    const target = this.requests.get(requestId)!.to_agent;
+    if (request.accepting_agent && request.accepting_agent !== target) {
+      callback({
+        code: grpc.status.PERMISSION_DENIED,
+        message: `Only the target of handoff '${requestId}' can reject it`,
       });
       return;
     }
@@ -246,7 +284,7 @@ export class HandoffServiceImpl {
       this.pendingByAgent.get(toAgent)!.delete(requestId);
     }
 
-    console.log(`Handoff rejected: ${requestId}, reason: ${request.rejection_reason}`);
+    console.log(`Handoff rejected: ${quoted(requestId)}, reason: ${quoted(request.rejection_reason)}`);
 
     callback(null, {});
   }
@@ -259,10 +297,11 @@ export class HandoffServiceImpl {
     callback: grpc.sendUnaryData<GetPendingHandoffsResponse>
   ): void {
     const agentId = call.request.agent_id;
-    const pendingIds = this.pendingByAgent.get(agentId) || new Set();
+    const pendingIds = [...(this.pendingByAgent.get(agentId) ?? [])];
     const pendingRequests: HandoffRequest[] = [];
 
     for (const requestId of pendingIds) {
+      this.expire(requestId);
       const request = this.requests.get(requestId);
       const status = this.status.get(requestId);
       if (request && status === HandoffStatus.PENDING) {
@@ -270,7 +309,7 @@ export class HandoffServiceImpl {
       }
     }
 
-    console.log(`GetPendingHandoffs for ${agentId}: ${pendingRequests.length} pending`);
+    console.log(`GetPendingHandoffs for ${quoted(agentId)}: ${pendingRequests.length} pending`);
 
     callback(null, { pending_requests: pendingRequests });
   }
@@ -295,6 +334,11 @@ export class HandoffServiceImpl {
       return;
     }
 
+    if (newStatus !== HandoffStatus.COMPLETED && newStatus !== HandoffStatus.EXPIRED) {
+      callback(null, { success: false, message: 'status must be COMPLETED or EXPIRED' });
+      return;
+    }
+
     // Update status
     this.status.set(requestId, newStatus);
 
@@ -306,7 +350,7 @@ export class HandoffServiceImpl {
     }
 
     const statusName = newStatus === HandoffStatus.COMPLETED ? 'COMPLETED' : 'EXPIRED';
-    console.log(`Handoff completed: ${requestId} with status ${statusName}`);
+    console.log(`Handoff completed: ${quoted(requestId)} with status ${statusName}`);
 
     callback(null, {
       success: true,
@@ -329,6 +373,7 @@ export class HandoffServiceImpl {
     this.responses.clear();
     this.pendingByAgent.clear();
     this.status.clear();
+    this.deadlines.clear();
     console.log('HandoffService state cleared');
   }
 

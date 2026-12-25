@@ -13,10 +13,6 @@
  * @module llm/groq
  */
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
 import type { LlmClient, LlmResponse, QueryOptions } from './client.js';
 import {
   LlmAuthenticationError,
@@ -25,11 +21,11 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
-import { parseSseObject, postJson, readSseData, type JsonObject } from './http.js';
+import { parseObject, postForSse, postJson, readKeyFile, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
-const DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+const DEFAULT_MODEL = 'openai/gpt-oss-120b';
 const BASE_URL = 'https://api.groq.com/openai/v1/chat/completions';
 
 /** Options for constructing a GroqClient. */
@@ -38,7 +34,10 @@ export interface GroqClientOptions {
   apiKey?: string;
   /** Default model to use for queries. */
   defaultModel?: string;
-  /** Request timeout in milliseconds. */
+  /**
+   * How long to wait for a complete answer or, when streaming, for each part
+   * of it, in milliseconds.
+   */
   timeoutMs?: number;
 }
 
@@ -55,8 +54,8 @@ export interface GroqClientOptions {
  *   - `GROQ_DEFAULT_MODEL`: Default model override
  */
 export class GroqClient implements LlmClient {
-  /** The resolved API key. */
-  readonly apiKey: string;
+  // Private, so that printing or serializing a client never shows the key.
+  readonly #apiKey: string;
   /** The default model used when none is specified per-call. */
   readonly defaultModel: string;
 
@@ -65,38 +64,20 @@ export class GroqClient implements LlmClient {
 
   constructor(opts?: GroqClientOptions) {
     this.defaultModel =
-      opts?.defaultModel ??
-      process.env['GROQ_DEFAULT_MODEL'] ??
-      DEFAULT_MODEL;
-
-    const envKey = process.env['GROQ_API_KEY']?.trim();
-    const resolved = opts?.apiKey ?? envKey ?? GroqClient.loadKeyFile();
-
-    if (!resolved) {
-      throw new LlmAuthenticationError(
-        'No Groq API key. Set GROQ_API_KEY, pass apiKey, or create ~/.groq',
-      );
-    }
-    this.apiKey = resolved;
+      opts?.defaultModel || process.env['GROQ_DEFAULT_MODEL'] || DEFAULT_MODEL;
+    this.#apiKey = resolveApiKey('Groq', opts?.apiKey, 'GROQ_API_KEY', '.groq');
     this.timeoutMs = opts?.timeoutMs ?? 120_000;
     this.rateLimiter = getGlobalRateLimiter();
   }
 
-  /**
-   * Load API key from ~/.groq file.
-   *
-   * @returns The key string, or null if the file does not exist.
-   */
+  /** The resolved API key. */
+  get apiKey(): string {
+    return this.#apiKey;
+  }
+
+  /** The key in `~/.groq`, or null if there is none. */
   static loadKeyFile(): string | null {
-    try {
-      const keyPath = path.join(os.homedir(), '.groq');
-      if (fs.existsSync(keyPath)) {
-        return fs.readFileSync(keyPath, 'utf-8').trim();
-      }
-    } catch {
-      // Silently ignore filesystem errors
-    }
-    return null;
+    return readKeyFile('.groq');
   }
 
   // -- Helpers -------------------------------------------------------------
@@ -134,7 +115,7 @@ export class GroqClient implements LlmClient {
     body: Record<string, unknown> | null,
     message: string,
   ): LlmError {
-    if (status === 401 || status === 403) {
+    if (status === 401 || status === 402 || status === 403) {
       return new LlmAuthenticationError(`Groq auth failed (${status}): ${message}`);
     }
     if (status === 429) {
@@ -147,7 +128,7 @@ export class GroqClient implements LlmClient {
     // Groq uses OpenAI error codes -- check for context_length_exceeded
     const errorObj = body?.['error'] as Record<string, unknown> | undefined;
     const code = errorObj?.['code'];
-    if (code === 'context_length_exceeded') {
+    if (code === 'context_length_exceeded' || message.toLowerCase().includes('context length')) {
       return new LlmContextLengthError(`Groq context length exceeded: ${message}`);
     }
     return new LlmError(`Groq API error (${status}): ${message}`);
@@ -163,8 +144,7 @@ export class GroqClient implements LlmClient {
    * @returns LlmResponse with generated content and metadata.
    */
   async query(prompt: string, opts?: QueryOptions): Promise<LlmResponse> {
-    const response = await this.send(prompt, opts);
-    const data = (await response.json()) as JsonObject;
+    const data = await postJson(await this.request(prompt, opts));
     this.rateLimiter.recordSuccess();
 
     // Parse OpenAI-compatible response
@@ -192,39 +172,45 @@ export class GroqClient implements LlmClient {
    * @yields Text chunks as they arrive from the API.
    */
   async *streamQuery(prompt: string, opts?: QueryOptions): AsyncGenerator<string> {
-    const response = await this.send(prompt, opts, { stream: true });
-    for await (const payload of readSseData(response, 'Groq')) {
-      if (payload === '[DONE]') break;
-      const chunk = parseSseObject(payload);
+    const request = await this.request(prompt, opts, { stream: true });
+    for await (const payload of postForSse(request)) {
+      if (payload === '[DONE]') {
+        this.rateLimiter.recordSuccess();
+        return;
+      }
+      const chunk = parseObject(payload);
+      const error = chunk?.['error'] as JsonObject | undefined;
+      if (error) {
+        throw this.mapError(200, chunk, String(error['message'] ?? 'the stream reported an error'));
+      }
       const delta = chunk && (firstChoice(chunk)?.['delta'] as JsonObject | undefined);
       const content = delta?.['content'] as string | undefined;
       if (content) yield content;
     }
-    this.rateLimiter.recordSuccess();
   }
 
-  /** Wait for rate-limit budget, then send one chat completion request. */
-  private async send(
+  /** Wait for rate-limit budget, then describe one chat completion request. */
+  private async request(
     prompt: string,
     opts?: QueryOptions,
     extra: JsonObject = {},
-  ): Promise<Response> {
+  ): Promise<LlmHttpRequest> {
     const systemPrompt = opts?.systemPrompt;
     await this.rateLimiter.acquire(this.estimateTokens(prompt, systemPrompt));
-    return postJson({
+    return {
       provider: 'Groq',
       url: BASE_URL,
-      headers: { Authorization: `Bearer ${this.apiKey}` },
+      headers: { Authorization: `Bearer ${this.#apiKey}` },
       body: {
         model: opts?.model ?? this.defaultModel,
         messages: this.buildMessages(prompt, systemPrompt),
         max_tokens: opts?.maxTokens ?? 4096,
-        temperature: opts?.temperature ?? 1.0,
+        ...(opts?.temperature === undefined ? {} : { temperature: opts.temperature }),
         ...extra,
       },
       timeoutMs: this.timeoutMs,
       mapError: (status, body, message) => this.mapError(status, body, message),
-    });
+    };
   }
 }
 

@@ -1,11 +1,15 @@
 # In-memory services: registrations and messages are lost on restart.
+# Without a name, this stack would share the name "docker" with others, and
+# stopping it would stop them too.
+name: sw4rm-js-reference
 services:
   registry:
     build:
       context: ../../../..
       dockerfile: sdks/js_sdk/reference-services/docker/Dockerfile.registry
     ports:
-      - "50052:50052"
+      - "127.0.0.1:50052:50052"
+    restart: unless-stopped
     networks:
       - sw4rm-js
     healthcheck:
@@ -19,7 +23,8 @@ services:
       context: ../../../..
       dockerfile: sdks/js_sdk/reference-services/docker/Dockerfile.router
     ports:
-      - "50051:50051"
+      - "127.0.0.1:50051:50051"
+    restart: unless-stopped
     networks:
       - sw4rm-js
     healthcheck:
@@ -43,7 +48,8 @@ services:
         # The scheduler does not reopen its router stream by itself.
         restart: true
     ports:
-      - "50053:50053"
+      - "127.0.0.1:50053:50053"
+    restart: unless-stopped
     networks:
       - sw4rm-js
     healthcheck:

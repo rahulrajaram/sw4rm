@@ -60,10 +60,16 @@ export class PersistentWorktreeState {
     this.state = newState;
   }
 
+  /** Throw unless this operation starts from one of `states`; several lead to the same one. */
+  private requireState(states: WorktreeState[], to: WorktreeState): void {
+    if (!states.includes(this.state)) throw new WorktreeTransitionError(this.state, to);
+  }
+
   /**
    * Bind to a home worktree (UNBOUND -> BOUND_HOME or BIND_FAILED -> BOUND_HOME).
    */
   bind(repoId: string, worktreeId: string): void {
+    this.requireState(['UNBOUND', 'BIND_FAILED'], 'BOUND_HOME');
     this.transitionTo('BOUND_HOME');
     this.repoId = repoId;
     this.worktreeId = worktreeId;
@@ -111,15 +117,23 @@ export class PersistentWorktreeState {
 
     // Set up TTL auto-revert
     this.clearSwitchTimer();
+    this.revertAfter(ttlMs);
+  }
+
+  private revertAfter(ms: number): void {
+    // A timer with a longer delay would fire at once.
+    const delay = Math.min(ms, 0x7fffffff);
     this.switchTimer = setTimeout(() => {
-      this.revertToHome();
-    }, ttlMs);
+      if (ms > delay) this.revertAfter(ms - delay);
+      else this.revertToHome();
+    }, delay);
   }
 
   /**
    * Reject a pending switch (SWITCH_PENDING -> BOUND_HOME).
    */
   rejectSwitch(): void {
+    this.requireState(['SWITCH_PENDING'], 'BOUND_HOME');
     this.transitionTo('BOUND_HOME');
     this.repoId = this.homeRepoId;
     this.worktreeId = this.homeWorktreeId;

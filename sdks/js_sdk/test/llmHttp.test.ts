@@ -73,8 +73,8 @@ describe.each(providers)('$name HTTP behaviour', ({ create, chunk, end, reply })
     expect(await collect()).toEqual(['a', 'b']);
   });
 
-  it('keeps the last chunk when the stream ends without a newline', async () => {
-    const text = `data: ${JSON.stringify(chunk('a'))}\n\ndata: ${JSON.stringify(chunk('\u00e9'))}`;
+  it('reads characters split across parts, and an end marker without a newline', async () => {
+    const text = `data: ${JSON.stringify(chunk('a'))}\n\ndata: ${JSON.stringify(chunk('\u00e9'))}\n\ndata: ${end}`;
     const bytes = new TextEncoder().encode(text);
     const body = new ReadableStream({
       start(controller) {

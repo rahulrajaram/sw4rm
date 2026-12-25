@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { ACKLifecycleManager, AckStage } from '../src/internal/runtime/ackLifecycle.js';
 
 describe('ACK lifecycle', () => {
@@ -54,6 +54,17 @@ describe('ACK lifecycle', () => {
     stopSecond();
     m.mark('mid', AckStage.FULFILLED);
     expect(calls).toBe(2);
+  });
+
+  it('keeps the first final stage, never goes back and ignores unknown stages', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const m = new ACKLifecycleManager();
+    for (const [stage, expected] of [[99, undefined], [2, 2], [1, 2], [6, 6], [3, 6]]) {
+      m.mark('mid', stage as AckStage);
+      expect(m.get('mid')?.stage).toBe(expected);
+    }
+    expect(warn).toHaveBeenCalledTimes(3);
+    warn.mockRestore();
   });
 
   it('rejects a limit that could not hold an entry', () => {

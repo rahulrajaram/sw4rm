@@ -29,60 +29,32 @@ check_port_free() {
   fi
 }
 
-# Whether a process is running and its command line matches one of the patterns.
-# A PID read from a file may since have been given to an unrelated process.
-is_service_process() {
-  local pid="$1" command_line pattern
-  shift
-  command_line="$(ps -ww -o args= -p "$pid" 2>/dev/null)" || return 1
-  for pattern in "$@"; do
-    [[ "$command_line" =~ $pattern ]] && return 0
-  done
-  return 1
+# When a process started. A PID may later be given to another process, but not
+# with the same start time.
+process_start_time() {
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null
 }
 
-# Kill local service processes: first via the given PIDFILES (TERM, then KILL
-# if still alive) when the PID still belongs to a matching process, then via pattern-matched process kills for stale or missing
-# pidfiles. Arguments before `--` are pidfiles; arguments after are `pkill -f`
-# patterns. Never fails the caller under `set -e` when no process matches.
-kill_from_pidfiles_then_patterns() {
-  local -a pidfiles=() patterns=()
-  local arg seen_separator=0
-  for arg in "$@"; do
-    if [[ "$arg" == "--" ]]; then
-      seen_separator=1
-    elif [[ "$seen_separator" == 0 ]]; then
-      pidfiles+=("$arg")
-    else
-      patterns+=("$arg")
-    fi
-  done
+# Record a process in a pidfile, for stop_from_pidfile
+write_pidfile() {
+  printf '%s\n%s\n' "$1" "$(process_start_time "$1")" > "$2"
+}
 
-  local pidfile pid
-  for pidfile in "${pidfiles[@]}"; do
-    if [[ -f "$pidfile" ]]; then
-      pid="$(cat "$pidfile" 2>/dev/null)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && is_service_process "$pid" "${patterns[@]}"; then
-        kill "$pid" 2>/dev/null || true
-        for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-          is_service_process "$pid" "${patterns[@]}" || break
-          sleep 0.2
-        done
-        if is_service_process "$pid" "${patterns[@]}"; then
-          kill -9 "$pid" 2>/dev/null || true
-        fi
-      fi
-      rm -f "$pidfile"
-    fi
+# Stop the process that a pidfile names, by force if it is still there after
+# 10 s, and remove the file. Fails if there was nothing to stop. Processes that
+# no pidfile names are never touched.
+stop_from_pidfile() {
+  local pidfile="$1" pid started
+  [[ -f "$pidfile" ]] || return 1
+  { read -r pid; read -r started; } < "$pidfile" || true
+  rm -f "$pidfile"
+  is_recorded() { [[ -n "$started" && "$(process_start_time "$pid")" == "$started" ]]; }
+  [[ "$pid" =~ ^[0-9]+$ ]] && is_recorded || return 1
+  kill "$pid" 2>/dev/null || true
+  local _attempt
+  for _attempt in {1..50}; do
+    is_recorded || return 0
+    sleep 0.2
   done
-
-  local pattern
-  for pattern in "${patterns[@]}"; do
-    pkill -f "$pattern" 2>/dev/null || true
-  done
-  sleep 0.2
-  for pattern in "${patterns[@]}"; do
-    pkill -9 -f "$pattern" 2>/dev/null || true
-  done
-  return 0
+  kill -9 "$pid" 2>/dev/null || true
 }

@@ -13,12 +13,16 @@ export class Resolver<B extends SecretsBackend> {
     try {
       const v = await this.backend.get(scope, key)
       return [v, scope.isGlobal ? SecretSource.GLOBAL : SecretSource.SCOPED]
-    } catch {
-      // Fall through to try global scope
+    } catch (error) {
+      // Only a missing secret may fall back to the global scope.
+      if (!(error instanceof SecretNotFound)) throw error
     }
     if (!scope.isGlobal) {
-      const v = await this.backend.get(new Scope(null), key)
-      return [v, SecretSource.GLOBAL]
+      try {
+        return [await this.backend.get(new Scope(null), key), SecretSource.GLOBAL]
+      } catch (error) {
+        if (!(error instanceof SecretNotFound)) throw error
+      }
     }
     throw new SecretNotFound(scope.label(), key.key)
   }

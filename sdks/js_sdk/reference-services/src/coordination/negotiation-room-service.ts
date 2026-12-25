@@ -22,6 +22,7 @@
  */
 
 import * as grpc from '@grpc/grpc-js';
+import { quoted } from '../service.ts';
 import { EventEmitter } from 'events';
 
 // Artifact type enum values (from proto)
@@ -213,7 +214,7 @@ export class NegotiationRoomServiceImpl {
     this.decisionEmitters.set(artifactId, new EventEmitter());
 
     console.log(
-      `Proposal submitted: ${artifactId} by ${proposal.producer_id} in room ${negotiationRoomId}`
+      `Proposal submitted: ${quoted(artifactId)} by ${quoted(proposal.producer_id)} in room ${quoted(negotiationRoomId)}`
     );
 
     callback(null, {
@@ -260,7 +261,7 @@ export class NegotiationRoomServiceImpl {
     }
 
     // Validate score range [0, 10]
-    if (vote.score < 0 || vote.score > 10) {
+    if (!(vote.score >= 0 && vote.score <= 10)) { // Also refuses NaN.
       callback({
         code: grpc.status.INVALID_ARGUMENT,
         message: `score must be in range [0, 10], got ${vote.score}`,
@@ -269,7 +270,7 @@ export class NegotiationRoomServiceImpl {
     }
 
     // Validate confidence range [0, 1]
-    if (vote.confidence < 0 || vote.confidence > 1) {
+    if (!(vote.confidence >= 0 && vote.confidence <= 1)) {
       callback({
         code: grpc.status.INVALID_ARGUMENT,
         message: `confidence must be in range [0, 1], got ${vote.confidence}`,
@@ -307,7 +308,7 @@ export class NegotiationRoomServiceImpl {
     this.votes.set(artifactId, existingVotes);
 
     console.log(
-      `Vote submitted: ${criticId} for ${artifactId} (score=${vote.score}, confidence=${vote.confidence})`
+      `Vote submitted: ${quoted(criticId)} for ${quoted(artifactId)} (score=${vote.score}, confidence=${vote.confidence})`
     );
 
     callback(null, {
@@ -335,7 +336,7 @@ export class NegotiationRoomServiceImpl {
     }
 
     const votes = this.votes.get(artifactId) || [];
-    console.log(`GetVotes: ${artifactId} has ${votes.length} votes`);
+    console.log(`GetVotes: ${quoted(artifactId)} has ${votes.length} votes`);
 
     callback(null, {
       votes,
@@ -363,9 +364,9 @@ export class NegotiationRoomServiceImpl {
 
     const decision = this.decisions.get(artifactId);
     if (decision) {
-      console.log(`GetDecision: ${artifactId} -> ${decision.outcome}`);
+      console.log(`GetDecision: ${quoted(artifactId)} -> ${decision.outcome}`);
     } else {
-      console.log(`GetDecision: ${artifactId} -> no decision yet`);
+      console.log(`GetDecision: ${quoted(artifactId)} -> no decision yet`);
     }
 
     callback(null, { decision });
@@ -407,18 +408,22 @@ export class NegotiationRoomServiceImpl {
       return;
     }
 
-    const timeout = setTimeout(() => {
+    let timeout: NodeJS.Timeout;
+    const onDecision = () => {
+      clearTimeout(timeout);
+      const decision = this.decisions.get(artifactId);
+      if (decision) callback(null, { decision });
+      else callback({ code: grpc.status.UNAVAILABLE, message: 'The service is shutting down' });
+    };
+    timeout = setTimeout(() => {
+      emitter.removeListener('decision', onDecision);
       callback({
         code: grpc.status.DEADLINE_EXCEEDED,
         message: `No decision made for artifact '${artifactId}' within ${timeoutSeconds} seconds`,
       });
     }, timeoutSeconds * 1000);
 
-    emitter.once('decision', () => {
-      clearTimeout(timeout);
-      const decision = this.decisions.get(artifactId);
-      callback(null, { decision });
-    });
+    emitter.once('decision', onDecision);
   }
 
   // Helper methods
@@ -449,7 +454,7 @@ export class NegotiationRoomServiceImpl {
       emitter.emit('decision');
     }
 
-    console.log(`Decision stored for artifact: ${artifactId}`);
+    console.log(`Decision stored for artifact: ${quoted(artifactId)}`);
     return true;
   }
 

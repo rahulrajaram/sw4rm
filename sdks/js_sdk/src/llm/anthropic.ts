@@ -13,10 +13,6 @@
  * @module llm/anthropic
  */
 
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
 import type { LlmClient, LlmResponse, QueryOptions } from './client.js';
 import {
   LlmAuthenticationError,
@@ -25,11 +21,11 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
-import { parseSseObject, postJson, readSseData, type JsonObject } from './http.js';
+import { parseObject, postForSse, postJson, readKeyFile, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
-const DEFAULT_MODEL = 'claude-sonnet-4-20250514';
+const DEFAULT_MODEL = 'claude-sonnet-5-6';
 const BASE_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_VERSION = '2023-06-01';
 
@@ -39,7 +35,10 @@ export interface AnthropicClientOptions {
   apiKey?: string;
   /** Default model to use for queries. */
   defaultModel?: string;
-  /** Request timeout in milliseconds. */
+  /**
+   * How long to wait for a complete answer or, when streaming, for each part
+   * of it, in milliseconds.
+   */
   timeoutMs?: number;
 }
 
@@ -56,8 +55,8 @@ export interface AnthropicClientOptions {
  *   - `ANTHROPIC_DEFAULT_MODEL`: Default model override
  */
 export class AnthropicClient implements LlmClient {
-  /** The resolved API key. */
-  readonly apiKey: string;
+  // Private, so that printing or serializing a client never shows the key.
+  readonly #apiKey: string;
   /** The default model used when none is specified per-call. */
   readonly defaultModel: string;
 
@@ -66,38 +65,20 @@ export class AnthropicClient implements LlmClient {
 
   constructor(opts?: AnthropicClientOptions) {
     this.defaultModel =
-      opts?.defaultModel ??
-      process.env['ANTHROPIC_DEFAULT_MODEL'] ??
-      DEFAULT_MODEL;
-
-    const envKey = process.env['ANTHROPIC_API_KEY']?.trim();
-    const resolved = opts?.apiKey ?? envKey ?? AnthropicClient.loadKeyFile();
-
-    if (!resolved) {
-      throw new LlmAuthenticationError(
-        'No Anthropic API key. Set ANTHROPIC_API_KEY, pass apiKey, or create ~/.anthropic',
-      );
-    }
-    this.apiKey = resolved;
+      opts?.defaultModel || process.env['ANTHROPIC_DEFAULT_MODEL'] || DEFAULT_MODEL;
+    this.#apiKey = resolveApiKey('Anthropic', opts?.apiKey, 'ANTHROPIC_API_KEY', '.anthropic');
     this.timeoutMs = opts?.timeoutMs ?? 300_000;
     this.rateLimiter = getGlobalRateLimiter();
   }
 
-  /**
-   * Load API key from ~/.anthropic file.
-   *
-   * @returns The key string, or null if the file does not exist.
-   */
+  /** The resolved API key. */
+  get apiKey(): string {
+    return this.#apiKey;
+  }
+
+  /** The key in `~/.anthropic`, or null if there is none. */
   static loadKeyFile(): string | null {
-    try {
-      const keyPath = path.join(os.homedir(), '.anthropic');
-      if (fs.existsSync(keyPath)) {
-        return fs.readFileSync(keyPath, 'utf-8').trim();
-      }
-    } catch {
-      // Silently ignore filesystem errors
-    }
-    return null;
+    return readKeyFile('.anthropic');
   }
 
   // -- Helpers -------------------------------------------------------------
@@ -123,7 +104,7 @@ export class AnthropicClient implements LlmClient {
     body: Record<string, unknown> | null,
     message: string,
   ): LlmError {
-    if (status === 401 || status === 403) {
+    if (status === 401 || status === 402 || status === 403) {
       return new LlmAuthenticationError(
         `Anthropic auth failed (${status}): ${message}`,
       );
@@ -144,7 +125,7 @@ export class AnthropicClient implements LlmClient {
     const errType = errorType?.['type'] as string | undefined;
     if (errType === 'invalid_request_error') {
       const msg = message.toLowerCase();
-      if (msg.includes('context') || msg.includes('token')) {
+      if (msg.includes('context') || msg.includes('prompt is too long')) {
         return new LlmContextLengthError(
           `Anthropic context length exceeded: ${message}`,
         );
@@ -174,8 +155,7 @@ export class AnthropicClient implements LlmClient {
    * @returns LlmResponse with generated content and metadata.
    */
   async query(prompt: string, opts?: QueryOptions): Promise<LlmResponse> {
-    const response = await this.send(prompt, opts);
-    const data = (await response.json()) as JsonObject;
+    const data = await postJson(await this.request(prompt, opts));
     this.rateLimiter.recordSuccess();
 
     const usage = data['usage'] as JsonObject | undefined;
@@ -203,42 +183,50 @@ export class AnthropicClient implements LlmClient {
     prompt: string,
     opts?: QueryOptions,
   ): AsyncGenerator<string> {
-    const response = await this.send(prompt, opts, { stream: true });
-    for await (const payload of readSseData(response, 'Anthropic')) {
-      const event = parseSseObject(payload);
-      if (event?.['type'] === 'message_stop') break;
+    const request = await this.request(prompt, opts, { stream: true });
+    for await (const payload of postForSse(request)) {
+      const event = parseObject(payload);
+      if (event?.['type'] === 'message_stop') {
+        this.rateLimiter.recordSuccess();
+        return;
+      }
+      if (event?.['type'] === 'error') {
+        const message = (event['error'] as JsonObject | undefined)?.['message'];
+        throw this.mapError(200, event, String(message ?? 'the stream reported an error'));
+      }
       const text = event && textFromDelta(event);
       if (text) yield text;
     }
-    this.rateLimiter.recordSuccess();
   }
 
-  /** Wait for rate-limit budget, then send one Messages API request. */
-  private async send(
+  /** Wait for rate-limit budget, then describe one Messages API request. */
+  private async request(
     prompt: string,
     opts?: QueryOptions,
     extra: JsonObject = {},
-  ): Promise<Response> {
+  ): Promise<LlmHttpRequest> {
     const systemPrompt = opts?.systemPrompt;
     await this.rateLimiter.acquire(this.estimateTokens(prompt, systemPrompt));
-    return postJson({
+    return {
       provider: 'Anthropic',
       url: BASE_URL,
       headers: {
-        'x-api-key': this.apiKey,
+        'x-api-key': this.#apiKey,
         'anthropic-version': ANTHROPIC_VERSION,
       },
       body: {
         model: opts?.model ?? this.defaultModel,
         messages: [{ role: 'user', content: prompt }],
-        max_tokens: opts?.maxTokens ?? 4096,
-        temperature: opts?.temperature ?? 1.0,
+        // Thinking counts toward this limit.
+        max_tokens: opts?.maxTokens ?? 16000,
+        // Current models refuse this parameter, so there is no default.
+        ...(opts?.temperature === undefined ? {} : { temperature: opts.temperature }),
         ...extra,
         ...(systemPrompt ? { system: systemPrompt } : {}),
       },
       timeoutMs: this.timeoutMs,
       mapError: (status, body, message) => this.mapError(status, body, message),
-    });
+    };
   }
 }
 

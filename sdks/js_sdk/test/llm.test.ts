@@ -366,7 +366,7 @@ describe('GroqClient', () => {
 
   it('uses default model when none specified', () => {
     const client = new GroqClient({ apiKey: 'key' });
-    expect(client.defaultModel).toBe('llama-3.3-70b-versatile');
+    expect(client.defaultModel).toBe('openai/gpt-oss-120b');
   });
 
   it('respects GROQ_DEFAULT_MODEL env var', () => {
@@ -436,7 +436,7 @@ describe('AnthropicClient', () => {
 
   it('uses default model when none specified', () => {
     const client = new AnthropicClient({ apiKey: 'key' });
-    expect(client.defaultModel).toBe('claude-sonnet-4-20250514');
+    expect(client.defaultModel).toBe('claude-sonnet-5-6');
   });
 
   it('respects ANTHROPIC_DEFAULT_MODEL env var', () => {

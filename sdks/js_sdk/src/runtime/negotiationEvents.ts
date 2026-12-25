@@ -1,3 +1,4 @@
+import { ValidationError } from '../internal/errorMapping.js';
 export type NegotiationEventKind = 'open' | 'policy' | 'propose' | 'counter' | 'evaluate' | 'decide' | 'abort' | { unknown: string };
 
 export interface NegotiationEventBase { kind: string; ts?: string }
@@ -23,8 +24,13 @@ export function parseNegotiationEvent(json: string): NegotiationEvent {
   }
 }
 
+/** Decode base64. Throws a ValidationError for text that is not base64. */
 export function decodeBase64(b64?: string): Uint8Array | undefined {
   if (!b64) return undefined;
+  // Node skips characters that are not base64, which would lose data in silence.
+  if (!/^[\w+/-]*={0,2}$/.test(b64) || b64.replace(/=+$/, '').length % 4 === 1) {
+    throw new ValidationError('invalid base64');
+  }
   return new Uint8Array(Buffer.from(b64, 'base64'));
 }
 

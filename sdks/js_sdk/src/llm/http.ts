@@ -14,7 +14,11 @@
 
 /** HTTP plumbing shared by the LLM provider clients. */
 
-import { LlmError, LlmTimeoutError } from './client.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { LlmAuthenticationError, LlmError, LlmTimeoutError } from './client.js';
 
 export type JsonObject = Record<string, unknown>;
 
@@ -24,76 +28,141 @@ export interface LlmHttpRequest {
   url: string;
   headers: Record<string, string>;
   body: JsonObject;
-  /** How long to wait for the response headers. */
+  /** How long to wait for the whole reply or, when streaming, for each part. */
   timeoutMs: number;
   /** Turn an HTTP error status into the provider's error type. */
   mapError: (status: number, body: JsonObject | null, message: string) => LlmError;
 }
 
-/** POST a JSON body and return the response, or throw an LlmError. */
-export async function postJson(request: LlmHttpRequest): Promise<Response> {
-  const { provider, timeoutMs } = request;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let response: Response;
+/** The first line of `file` in the home directory, or null if it has none. */
+export function readKeyFile(file: string): string | null {
   try {
-    response = await fetch(request.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...request.headers },
-      body: JSON.stringify(request.body),
-      signal: controller.signal,
-    });
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new LlmTimeoutError(`${provider} request timed out after ${timeoutMs}ms`);
-    }
-    throw new LlmError(`${provider} network error: ${String(err)}`);
-  } finally {
-    // A pending timer would keep the process alive after a failed request.
-    clearTimeout(timer);
+    const text = fs.readFileSync(path.join(os.homedir(), file), 'utf-8');
+    return text.split(/\r?\n/)[0].trim() || null;
+  } catch {
+    return null; // no readable key file
+  }
+}
+
+/** The first usable key: the option, then the variable, then the file. */
+export function resolveApiKey(
+  provider: string,
+  option: string | undefined,
+  variable: string,
+  file: string,
+): string {
+  const key = option?.trim() || process.env[variable]?.trim() || readKeyFile(file);
+  if (!key) {
+    throw new LlmAuthenticationError(
+      `No ${provider} API key. Set ${variable}, pass apiKey, or create ~/${file}`,
+    );
+  }
+  return key;
+}
+
+/** Limits every wait of one request, and turns failures into LlmErrors. */
+class Exchange {
+  private readonly controller = new AbortController();
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(private readonly provider: string, private readonly timeoutMs: number) {
+    this.restart();
   }
 
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  /** Allow another full timeout from now. */
+  restart(): void {
+    this.stop();
+    this.timer = setTimeout(() => this.controller.abort(), this.timeoutMs);
+  }
+
+  /** A pending timer would keep the process alive. */
+  stop(): void {
+    clearTimeout(this.timer);
+  }
+
+  async run<T>(step: () => Promise<T>): Promise<T> {
+    try {
+      return await step();
+    } catch (error) {
+      if (error instanceof LlmError) throw error;
+      if (this.controller.signal.aborted) {
+        throw new LlmTimeoutError(`${this.provider} request timed out after ${this.timeoutMs}ms`);
+      }
+      throw new LlmError(`${this.provider} network error: ${String(error)}`);
+    }
+  }
+}
+
+async function open(request: LlmHttpRequest, exchange: Exchange): Promise<Response> {
+  const { provider } = request;
+  const response = await fetch(request.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...request.headers },
+    body: JSON.stringify(request.body),
+    signal: exchange.signal,
+    // Following a redirect would hand the key and the prompt to another server.
+    redirect: 'manual',
+  });
+  if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel();
+    throw new LlmError(
+      `${provider} answered with a redirect (${response.status}), which this client does not follow`,
+    );
+  }
   if (!response.ok) {
-    const { body, message } = await readError(response);
+    const { body, message } = parseError(await response.text(), response.statusText);
     throw request.mapError(response.status, body, message);
   }
   return response;
 }
 
-async function readError(
-  response: Response,
-): Promise<{ body: JsonObject | null; message: string }> {
-  let body: JsonObject | null = null;
-  let message = response.statusText;
+/** POST a JSON body and return the JSON reply, or throw an LlmError. */
+export async function postJson(request: LlmHttpRequest): Promise<JsonObject> {
+  const exchange = new Exchange(request.provider, request.timeoutMs);
   try {
-    body = (await response.json()) as JsonObject;
-    const error = body?.['error'] as JsonObject | undefined;
-    message = (error?.['message'] as string) ?? message;
-  } catch {
-    // Could not parse error body
+    const text = await exchange.run(async () => (await open(request, exchange)).text());
+    const reply = parseObject(text);
+    if (reply === null) throw new LlmError(`${request.provider} sent a reply that is not a JSON object`);
+    return reply;
+  } finally {
+    exchange.stop();
   }
-  return { body, message };
+}
+
+function parseError(text: string, fallback: string): { body: JsonObject | null; message: string } {
+  const body = parseObject(text);
+  const error = body?.['error'] as JsonObject | undefined;
+  return { body, message: (error?.['message'] as string) ?? fallback };
 }
 
 /**
- * Yield the payload of each `data:` line in a Server-Sent Events response.
+ * POST a JSON body and yield the payload of each `data:` line of the
+ * Server-Sent Events reply.
  *
- * Closes the response when the caller stops reading early.
+ * Throws if the reply ends before the caller has seen its end marker and
+ * stopped reading. Stopping closes the connection.
  */
-export async function* readSseData(
-  response: Response,
-  provider: string,
-): AsyncGenerator<string> {
-  if (!response.body) {
-    throw new LlmError(`${provider} streaming response has no body`);
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
+export async function* postForSse(request: LlmHttpRequest): AsyncGenerator<string> {
+  const { provider, timeoutMs } = request;
+  const exchange = new Exchange(provider, timeoutMs);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let exhausted = false;
   try {
+    const response = await exchange.run(() => open(request, exchange));
+    if (!response.body) throw new LlmError(`${provider} streaming response has no body`);
+    reader = response.body.getReader();
+    const source = reader;
+    const decoder = new TextDecoder();
+    let buffer = '';
     while (!exhausted) {
-      const { done, value } = await reader.read();
+      exchange.restart();
+      const { done, value } = await exchange.run(() => source.read());
+      // The time that the caller spends on a chunk does not count.
+      exchange.stop();
       exhausted = done;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
@@ -101,21 +170,25 @@ export async function* readSseData(
       buffer = done ? '' : lines.pop() ?? '';
       for (const line of lines) {
         const trimmed = line.trim();
-        if (trimmed.startsWith('data: ')) yield trimmed.slice(6);
+        if (trimmed.startsWith('data:')) yield trimmed.slice(5).trim();
       }
     }
+    throw new LlmError(`${provider} stream ended before the answer was complete`);
   } finally {
+    exchange.stop();
     // Without this, an abandoned stream keeps its connection open.
-    if (!exhausted) await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+    if (!exhausted) await reader?.cancel().catch(() => undefined);
+    reader?.releaseLock();
   }
 }
 
-/** Parse an SSE payload, or return null when it is not a JSON object. */
-export function parseSseObject(payload: string): JsonObject | null {
+/** Parse JSON text, or return null when it is not a JSON object. */
+export function parseObject(text: string): JsonObject | null {
   try {
-    const value: unknown = JSON.parse(payload);
-    return value !== null && typeof value === 'object' ? (value as JsonObject) : null;
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? (value as JsonObject)
+      : null;
   } catch {
     return null;
   }

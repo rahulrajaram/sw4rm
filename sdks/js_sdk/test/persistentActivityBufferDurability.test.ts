@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +9,7 @@ import {
   JSONFilePersistence,
   PersistentActivityBuffer,
 } from '../src/persistentActivityBuffer.js';
+import { JSONFilePersistence as RuntimeFiles } from '../src/persistence/persistence.js';
 
 const tempDirs: string[] = [];
 function tempFile(): string {
@@ -177,7 +180,7 @@ describe('PersistentActivityBuffer durability', () => {
 
   it('drops the oldest finished record when full and never an unfinished one', () => {
     const persistence = new JSONFilePersistence(tempFile());
-    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 2 });
     buffer.recordIncoming({ message_id: 'a' });
     buffer.recordIncoming({ message_id: 'b', idempotency_token: 'token-b' });
     buffer.ack({ ack_for_message_id: 'b', ack_stage: FULFILLED });
@@ -206,21 +209,174 @@ describe('PersistentActivityBuffer durability', () => {
     expect(buffer.getByIdempotencyToken('t1')).toBeUndefined();
   });
 
-  it('keeps rejecting when full unless eviction is enabled', () => {
+  it('keeps rejecting when full if eviction is off', () => {
     const persistence = new JSONFilePersistence(tempFile());
-    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 1 });
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 1, evictFinished: false });
     buffer.recordIncoming({ message_id: 'a' });
     buffer.ack({ ack_for_message_id: 'a', ack_stage: FULFILLED });
     expect(() => buffer.recordIncoming({ message_id: 'b' })).toThrow('full');
   });
 
-  it('keeps unfinished records when loading into a smaller evicting buffer', () => {
+  it('loads everything into a smaller buffer and then keeps the unfinished records', () => {
     const persistence = new JSONFilePersistence(tempFile());
     const buffer = new PersistentActivityBuffer({ persistence });
     for (const id of ['a', 'b', 'c', 'd']) buffer.recordIncoming({ message_id: id });
     buffer.ack({ ack_for_message_id: 'c', ack_stage: FULFILLED });
     buffer.flush();
-    const smaller = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
+    const smaller = new PersistentActivityBuffer({ persistence, maxItems: 2 });
+    expect(ids(smaller)).toEqual(['a', 'b', 'c', 'd']);
+    expect(() => smaller.recordIncoming({ message_id: 'e' })).toThrow('full');
     expect(ids(smaller)).toEqual(['a', 'b', 'd']);
   });
+
+  const open = (file: string, loadFailureMode?: 'empty') =>
+    new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file), loadFailureMode });
+  const stored = (record: object, more: object = {}) => JSON.stringify({
+    records: { m1: { message_id: 'm1', direction: 'out', envelope: {}, ...record } }, order: ['m1'], ...more,
+  });
+
+  it('restores the bytes that release 0.6.0 stored as numbered fields', () => {
+    const file = tempFile();
+    const envelope = {
+      payload: { 0: 104, 1: 0, 2: 255 }, audit_proof: { type: 'Buffer', data: [1, 2] }, note: { 0: 1 },
+    };
+    fs.writeFileSync(file, stored({ envelope }, { version: '1.0' }));
+    const buffer = open(file);
+    const restored = {
+      payload: Uint8Array.of(104, 0, 255), audit_proof: Uint8Array.of(1, 2), note: { 0: 1 },
+    };
+    expect(buffer.get('m1')?.envelope).toEqual(restored);
+    buffer.recordIncoming({ message_id: 'm2' });
+    buffer.flush();
+    expect(open(file).get('m1')?.envelope).toEqual(restored);
+  });
+
+  it('round-trips any Unicode text', () => {
+    const file = tempFile();
+    const text = 'e\u0301 \u{1F600}\u2028\nline "two"\u0000';
+    const buffer = open(file);
+    buffer.recordOutgoing({ message_id: text, note: text });
+    buffer.ack({ ack_for_message_id: text, ack_stage: 1, note: text });
+    buffer.flush();
+    expect(open(file).get(text)).toEqual(buffer.get(text));
+  });
+
+  it.each([
+    ['a newer version', stored({}, { version: '9.0' })],
+    ['an unknown field', stored({}, { extra: 1 })],
+    ['an unknown record field', stored({ ack_stagf: 3 })],
+    ['a stage that is text', stored({ ack_stage: 'zz' })],
+    ['a note that is a number', stored({ ack_note: 1 })],
+  ])('refuses a file with %s', (_name, text) => {
+    const file = tempFile();
+    fs.writeFileSync(file, text);
+    expect(() => open(file)).toThrow(ActivityBufferLoadError);
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
+  });
+
+  it('keeps the damaged file when it starts empty, and says where', () => {
+    const file = tempFile();
+    fs.writeFileSync(file, '{"records":');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    open(file, 'empty').flush();
+    const kept = fs.readdirSync(path.dirname(file)).filter((name) => name.includes('.damaged-'));
+    expect(kept).toHaveLength(1);
+    expect(fs.readFileSync(path.join(path.dirname(file), kept[0]), 'utf8')).toBe('{"records":');
+    expect(error.mock.calls[0][0]).toContain(kept[0]);
+    error.mockRestore();
+  });
+
+  it('creates files only the owner can read', () => {
+    const file = tempFile();
+    const buffer = open(file);
+    buffer.recordIncoming({ message_id: 'a' });
+    buffer.flush();
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('keeps the first final stage, never goes back and ignores unknown stages', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const buffer = open(tempFile());
+    const ack = (ack_stage: number) => {
+      buffer.ack({ ack_for_message_id: 'a', ack_stage, note: String(ack_stage) });
+      const { envelope, ...record } = buffer.get('a')!;
+      return [record.ack_stage, record.ack_note, envelope.state];
+    };
+    buffer.recordOutgoing({ message_id: 'a' });
+    ack(99);
+    expect(buffer.unacked()).toHaveLength(1);
+    expect(ack(2)).toEqual([2, '2', 3]);
+    expect(ack(1)).toEqual([2, '2', 3]);
+    expect(ack(5)).toEqual([5, '5', 6]);
+    expect(ack(3)).toEqual([5, '5', 6]);
+    expect(warn).toHaveBeenCalledTimes(3);
+    warn.mockRestore();
+
+    buffer.recordOutgoing({ message_id: 'b' });
+    buffer.updateState('b', 4);
+    expect(buffer.get('b')?.ack_stage).toBe(FULFILLED);
+    expect(buffer.unacked()).toEqual([]);
+  });
+
+  it('remembers the successful attempt of a token, whatever comes later', () => {
+    const file = tempFile();
+    const buffer = open(file);
+    const attempt = (message_id: string, ack_stage?: number) => {
+      buffer.recordIncoming({ message_id, idempotency_token: 't' });
+      if (ack_stage) buffer.ack({ ack_for_message_id: message_id, ack_stage });
+      return buffer.getByIdempotencyToken('t')?.message_id;
+    };
+    expect(attempt('failed', 5)).toBe('failed');
+    expect(attempt('done', FULFILLED)).toBe('done');
+    expect(attempt('late', 5)).toBe('done');
+    expect(attempt('done')).toBe('done'); // delivered again
+    expect(buffer.get('done')?.ack_stage).toBe(FULFILLED);
+    buffer.flush();
+    expect(open(file).getByIdempotencyToken('t')?.message_id).toBe('done');
+  });
+
+  it('says what a persistence backend needs', () => {
+    const persistence = new RuntimeFiles(path.dirname(tempFile()));
+    expect(() => new PersistentActivityBuffer({ persistence: persistence as never }))
+      .toThrow(/synchronous load/);
+  });
+});
+
+describe('one writer per activity file', () => {
+  const open = (file: string) => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
+
+  it('lets a newer buffer in the process take over', () => {
+    const file = tempFile();
+    const older = open(file);
+    older.recordIncoming({ message_id: 'a' });
+    older.flush();
+    const newer = open(path.join(path.dirname(file), '.', path.basename(file)));
+    older.recordIncoming({ message_id: 'b' });
+    expect(() => older.flush()).toThrow('is in use');
+    newer.recordIncoming({ message_id: 'c' });
+    newer.flush();
+    expect(open(file).size).toBe(2);
+  });
+
+  it.runIf(process.platform === 'linux')('refuses another process until the first ends', async () => {
+    const file = tempFile();
+    const source = path.resolve(import.meta.dirname, '../src/persistentActivityBuffer.ts');
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      const { PersistentActivityBuffer, JSONFilePersistence } = await import(${JSON.stringify(source)});
+      const persistence = new JSONFilePersistence(${JSON.stringify(file)});
+      const buffer = new PersistentActivityBuffer({ persistence });
+      buffer.recordIncoming({ message_id: 'a' });
+      buffer.flush();
+      console.log('ready');
+      setInterval(() => buffer.size, 1000);
+    `], { stdio: ['ignore', 'pipe', 'inherit'] });
+    try {
+      await once(child.stdout, 'data');
+      expect(() => open(file)).toThrow('is in use');
+    } finally {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+    }
+    expect(open(file).size).toBe(1);
+  }, 60_000);
 });

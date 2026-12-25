@@ -38,6 +38,7 @@ import {
   AckStage,
   ACKLifecycleManager,
   ActivityBuffer,
+  createResilientIncomingStream,
 } from '../src/index.js';
 import type { AgentDescriptor } from '../src/clients/registry.js';
 import type { EnvelopeWire, StreamItem } from '../src/clients/router.js';
@@ -81,6 +82,16 @@ function parseCliArgs(): CliArgs {
     worktreeAddr: values.worktree as string,
     dataDir: values['data-dir'] as string,
   };
+}
+
+/** Whether a JSON payload names another agent in `to`: the router sends every message to every agent. */
+function isForAnother(payload: Uint8Array | undefined, agentId: string): boolean {
+  try {
+    const { to } = JSON.parse(Buffer.from(payload ?? []).toString());
+    return typeof to === 'string' && to !== agentId;
+  } catch {
+    return false; // Not JSON, so it names nobody.
+  }
 }
 
 /**
@@ -454,7 +465,8 @@ class AdvancedAgent {
       console.log(`[Register] Accepted: ${result.accepted}, Reason: ${result.reason ?? 'none'}`);
       return result.accepted;
     } catch (err) {
-      console.error('[Register] Failed:', err);
+      console.error(`[Register] No registry: ${(err as Error).message}`);
+      console.error('[Register] Start the services first; see reference-services/README.md');
       return false;
     }
   }
@@ -497,19 +509,18 @@ class AdvancedAgent {
   async run(): Promise<void> {
     console.log(`[Run] Starting message loop for ${this.agentId}`);
 
-    const stream = this.router.streamIncoming(this.agentId);
+    const stream = createResilientIncomingStream(this.router, this.agentId);
 
     stream.on('data', async (item: StreamItem) => {
       if (this.stopRequested) return;
-      await this.processMessage(item.msg);
+      if (!isForAnother(item.msg.payload, this.agentId)) await this.processMessage(item.msg);
+      // After the work: until then the router would deliver it again.
+      await this.router.ackStreamItem(this.agentId, item)
+        .catch((err) => console.error(`[Run] Will be delivered again: ${err.message}`));
     });
 
-    stream.on('error', (err: Error) => {
-      console.error('[Run] Stream error:', err.message);
-    });
-
-    stream.on('end', () => {
-      console.log('[Run] Stream ended');
+    stream.on('reconnecting', (_delay: number, err?: Error) => {
+      console.error(`[Run] Reconnecting: ${err?.message ?? 'stream ended'}`);
     });
 
     // Keep running
@@ -586,7 +597,7 @@ async function main(): Promise<number> {
 }
 
 // Entry point
-main().catch((err) => {
+main().then((code) => process.exit(code)).catch((err) => {
   console.error('[Fatal] Unhandled error:', err);
   process.exit(1);
 });

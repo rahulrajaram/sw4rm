@@ -19,6 +19,7 @@ import path from 'node:path';
 import {
   InMemoryPolicyStore,
   JsonFilePolicyStore,
+  PolicyStoreError,
   HitlMode,
   DEFAULT_NEGOTIATION_POLICY,
   DEFAULT_EXECUTION_POLICY,
@@ -535,7 +536,42 @@ describe('PolicyStore', () => {
     });
 
     describe('sanitize policy ID', () => {
-      it('should sanitize policy IDs with slashes', async () => {
+      const policy = (policyId: string, version = '1') => ({
+        policyId,
+        version,
+        negotiation: DEFAULT_NEGOTIATION_POLICY,
+        execution: DEFAULT_EXECUTION_POLICY,
+        escalation: DEFAULT_ESCALATION_POLICY,
+      });
+
+      it('keeps every ID apart, whatever is in it', async () => {
+        const ids = ['a/b', 'a_b', 'a\\b', 'a%2Fb', '..', 'x*?', 'e\u0301 \u{1F600}\n', 'nul\0'];
+        for (const id of ids) await store.savePolicy(policy(id));
+        expect((await store.listPolicies()).sort()).toEqual([...ids].sort());
+        for (const id of ids) expect((await store.getHistory(id)).map((p) => p.policyId)).toEqual([id]);
+        for (const id of ids) expect(await store.deletePolicy(id)).toBe(true);
+        expect(await fs.readdir(tmpDir)).toEqual([]);
+        await expect(store.savePolicy(policy('x'.repeat(300)))).rejects.toBeInstanceOf(PolicyStoreError);
+      });
+
+      it('reads, extends and deletes a file in which an older release mixed two IDs', async () => {
+        const file = path.join(tmpDir, 'a_b.json');
+        await fs.writeFile(file, JSON.stringify([policy('a/b'), policy('a_b'), policy('a/b', '2')]));
+        await store.savePolicy(policy('a_b', '3'));
+        await store.savePolicy(policy('a/b', '4'));
+        expect((await store.getHistory('a/b')).map((p) => p.version)).toEqual(['1', '2', '4']);
+        expect((await store.getHistory('a_b')).map((p) => p.version)).toEqual(['1', '3']);
+        await store.deletePolicy('a/b');
+        expect(await store.getPolicy('a/b')).toBeNull();
+        expect(await store.listPolicies()).toEqual(['a_b']);
+      });
+
+      it('loses no version when saves overlap', async () => {
+        await Promise.all([1, 2, 3, 4, 5].map((n) => store.savePolicy(policy('p', String(n)))));
+        expect(await store.getHistory('p')).toHaveLength(5);
+      });
+
+      it('should encode policy IDs with slashes', async () => {
         await store.savePolicy({
           policyId: 'org/team/policy',
           version: '1.0',
@@ -544,9 +580,8 @@ describe('PolicyStore', () => {
           escalation: DEFAULT_ESCALATION_POLICY,
         });
 
-        // File should be created with sanitized name
         const files = await fs.readdir(tmpDir);
-        expect(files).toContain('org_team_policy.json');
+        expect(files).toContain('org%2Fteam%2Fpolicy.json');
       });
     });
   });
@@ -589,6 +624,20 @@ describe('PolicyStore', () => {
 
         const retrieved = await store.getPolicy('consistent-policy');
         expect(retrieved?.negotiation.maxRounds).toBe(8);
+      }
+    });
+
+    it('never changes a stored version', async () => {
+      for (const store of [memoryStore, fileStore]) {
+        const policy = {
+          policyId: 'fixed', version: '1', negotiation: { ...DEFAULT_NEGOTIATION_POLICY },
+          execution: DEFAULT_EXECUTION_POLICY, escalation: DEFAULT_ESCALATION_POLICY,
+        };
+        await store.savePolicy(policy);
+        policy.negotiation.maxRounds = 99;
+        (await store.getPolicy('fixed'))!.negotiation.maxRounds = 99;
+        expect((await store.getPolicy('fixed'))!.negotiation).toEqual(DEFAULT_NEGOTIATION_POLICY);
+        await expect(store.savePolicy(policy)).rejects.toThrow(/already has a version/);
       }
     });
 

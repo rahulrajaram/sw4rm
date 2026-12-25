@@ -16,6 +16,8 @@
  * @module llm/rateLimiter
  */
 
+import { LlmError, LlmTimeoutError } from './client.js';
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -50,24 +52,32 @@ function envBool(name: string, defaultVal: string): boolean {
   return !['0', 'false', 'no'].includes(raw);
 }
 
+/** Parse an env var as a positive number; anything else is a clear error. */
+function envNumber(name: string, defaultVal: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return defaultVal;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new LlmError(`${name} must be a number of at least 0, not "${raw}"`);
+  }
+  return value;
+}
+
 /** Build a RateLimiterConfig from environment variables and optional overrides. */
 export function buildRateLimiterConfig(
   overrides?: Partial<RateLimiterConfig>,
 ): RateLimiterConfig {
   const defaults: RateLimiterConfig = {
-    tokensPerMinute: parseInt(process.env['LLM_RATE_LIMIT_TOKENS_PER_MIN'] ?? '250000', 10),
+    tokensPerMinute: envNumber('LLM_RATE_LIMIT_TOKENS_PER_MIN', 250000),
     burstAllowance: 1.0,
     minTokensPerRequest: 100,
     maxWaitSeconds: 120.0,
     enabled: envBool('LLM_RATE_LIMIT_ENABLED', '1'),
     adaptiveEnabled: envBool('LLM_RATE_LIMIT_ADAPTIVE', '1'),
-    reductionFactor: parseFloat(process.env['LLM_RATE_LIMIT_REDUCTION_FACTOR'] ?? '0.7'),
-    recoveryFactor: parseFloat(process.env['LLM_RATE_LIMIT_RECOVERY_FACTOR'] ?? '1.1'),
-    cooldownSeconds: parseFloat(process.env['LLM_RATE_LIMIT_COOLDOWN_SECONDS'] ?? '30'),
-    successesForRecovery: parseInt(
-      process.env['LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD'] ?? '20',
-      10,
-    ),
+    reductionFactor: envNumber('LLM_RATE_LIMIT_REDUCTION_FACTOR', 0.7),
+    recoveryFactor: envNumber('LLM_RATE_LIMIT_RECOVERY_FACTOR', 1.1),
+    cooldownSeconds: envNumber('LLM_RATE_LIMIT_COOLDOWN_SECONDS', 30),
+    successesForRecovery: envNumber('LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD', 20),
   };
   // An override set to undefined or null means "use the default".
   const given = Object.entries(overrides ?? {}).filter(([, value]) => value != null);
@@ -142,12 +152,19 @@ export class TokenBucket {
    *
    * @param estimatedTokens - Estimated token count for the request.
    * @returns Time spent waiting in milliseconds (0 if immediate).
-   * @throws Error if waiting exceeds {@link RateLimiterConfig.maxWaitSeconds}.
+   * @throws LlmError if the request is larger than the budget can ever hold,
+   *   and LlmTimeoutError if waiting exceeds {@link RateLimiterConfig.maxWaitSeconds}.
    */
   async acquire(estimatedTokens: number): Promise<number> {
     if (!this.config.enabled) return 0;
 
     estimatedTokens = Math.max(estimatedTokens, this.config.minTokensPerRequest);
+    const capacity = this.baseTpm * this.config.burstAllowance;
+    if (estimatedTokens > capacity) {
+      throw new LlmError(
+        `Rate limiter: a request of about ${estimatedTokens} tokens can never fit a budget of ${capacity} per minute`,
+      );
+    }
     const waitStart = performance.now();
 
     for (;;) {
@@ -159,7 +176,7 @@ export class TokenBucket {
 
       const elapsed = (performance.now() - waitStart) / 1000;
       if (elapsed >= this.config.maxWaitSeconds) {
-        throw new Error(
+        throw new LlmTimeoutError(
           `Rate limiter: waited ${elapsed.toFixed(1)}s for ${estimatedTokens} tokens`,
         );
       }

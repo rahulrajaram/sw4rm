@@ -33,6 +33,8 @@
  * - RECOVERING: Agent recovering from failure
  */
 
+import { StateTransitionError as BaseStateTransitionError } from '../internal/errorMapping.js';
+
 /**
  * Agent lifecycle states as defined in spec section 8.
  */
@@ -68,7 +70,7 @@ export enum AgentState {
 /**
  * Error thrown when an invalid state transition is attempted.
  */
-export class StateTransitionError extends Error {
+export class StateTransitionError extends BaseStateTransitionError {
   readonly fromState: AgentState;
   readonly toState: AgentState;
 

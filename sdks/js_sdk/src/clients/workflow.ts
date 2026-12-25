@@ -192,9 +192,13 @@ export class WorkflowCycleError extends Error {
  */
 function validateWorkflowDefinition(definition: WorkflowDefinition): void {
   const nodeIds = new Set(Object.keys(definition.nodes));
+  if (nodeIds.size === 0) throw new WorkflowValidationError('workflow must contain at least one node');
 
   // Check that all dependencies reference existing nodes
   for (const [nodeId, node] of Object.entries(definition.nodes)) {
+    if (node.nodeId !== nodeId) {
+      throw new WorkflowValidationError(`Node '${nodeId}' has the different nodeId '${node.nodeId}'`);
+    }
     for (const dep of node.dependencies) {
       if (!nodeIds.has(dep)) {
         throw new WorkflowValidationError(
@@ -209,39 +213,41 @@ function validateWorkflowDefinition(definition: WorkflowDefinition): void {
     }
   }
 
-  // Check for cycles using DFS
-  const visited = new Set<string>();
-  const recursionStack = new Set<string>();
-
-  function hasCycle(nodeId: string): boolean {
-    if (recursionStack.has(nodeId)) {
-      return true;
-    }
-    if (visited.has(nodeId)) {
-      return false;
-    }
-
-    visited.add(nodeId);
-    recursionStack.add(nodeId);
-
-    const node = definition.nodes[nodeId];
-    for (const dep of node.dependencies) {
-      if (hasCycle(dep)) {
-        return true;
-      }
-    }
-
-    recursionStack.delete(nodeId);
-    return false;
-  }
-
-  for (const nodeId of nodeIds) {
-    if (hasCycle(nodeId)) {
-      throw new WorkflowCycleError(
-        `Workflow contains a cycle involving node '${nodeId}'`
-      );
+  // Take away nodes whose dependencies are all gone. What is left is on a cycle
+  // or depends on one. No recursion, so a long chain is no problem.
+  const open = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const [nodeId, node] of Object.entries(definition.nodes)) {
+    const dependencies = new Set(node.dependencies);
+    open.set(nodeId, dependencies.size);
+    for (const dep of dependencies) {
+      const list = dependents.get(dep);
+      if (list) list.push(nodeId);
+      else dependents.set(dep, [nodeId]);
     }
   }
+  const free = [...open.keys()].filter((nodeId) => open.get(nodeId) === 0);
+  for (const nodeId of free) { // Grows while it is read.
+    open.delete(nodeId);
+    for (const dependent of dependents.get(nodeId) ?? []) {
+      const left = open.get(dependent)! - 1;
+      open.set(dependent, left);
+      if (left === 0) free.push(dependent);
+    }
+  }
+  let [nodeId] = open.keys();
+  if (nodeId === undefined) return;
+  // Every node that is left depends on another one, so this path must repeat.
+  const path = new Set<string>();
+  while (!path.has(nodeId)) {
+    path.add(nodeId);
+    nodeId = definition.nodes[nodeId].dependencies.find((dep) => open.has(dep))!;
+  }
+  const cycle = [...path].slice([...path].indexOf(nodeId));
+  const shown = cycle.length > 10 ? [...cycle.slice(0, 9), '...'] : cycle;
+  throw new WorkflowCycleError(
+    `Workflow contains a cycle involving node '${nodeId}': ${[...shown, nodeId].join(' -> ')}`
+  );
 }
 
 /**
@@ -531,6 +537,17 @@ export class WorkflowClient {
       throw new WorkflowValidationError(
         `Node '${nodeId}' does not exist in workflow instance '${instanceId}'`
       );
+    }
+
+    // Spec 17.7: a node must not run before its dependencies are COMPLETED.
+    if (status === NodeStatus.READY || status === NodeStatus.RUNNING || status === NodeStatus.COMPLETED) {
+      const unfinished = this.definitions.get(instance.workflowId)!.nodes[nodeId].dependencies.filter(
+        (dep) => instance.nodeStates[dep].status !== NodeStatus.COMPLETED);
+      if (unfinished.length > 0) {
+        throw new WorkflowValidationError(
+          `Node '${nodeId}' cannot be ${NodeStatus[status]}: it waits for ${unfinished.slice(0, 5).join(', ')}`
+        );
+      }
     }
 
     const now = new Date().toISOString();

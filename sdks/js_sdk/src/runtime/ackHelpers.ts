@@ -1,74 +1,95 @@
-import type * as grpc from '@grpc/grpc-js';
-import { RouterClient } from '../clients/router.js';
-import { ACKLifecycleManager, AckStage } from '../internal/runtime/ackLifecycle.js';
-import { EnvelopeBuilt } from '../internal/envelope.js';
+import type { EventEmitter } from 'node:events';
+import type { RouterClient, StreamItem } from '../clients/router.js';
+import { readAck } from '../internal/readAck.js';
+import type { EnvelopeBuilt } from '../internal/envelope.js';
+import { ErrorCode, TimeoutError, type Sw4rmError } from '../internal/errorMapping.js';
+import { ACKLifecycleManager, AckStage, type AckState } from '../internal/runtime/ackLifecycle.js';
 
 export interface SendWithAckOptions {
-  receivedTimeoutMs?: number; // default 10000 per spec
+  /** How long to wait for the first ACK. Default 10000, per spec. */
+  receivedTimeoutMs?: number;
   correlationIdHeader?: string; // default 'x-correlation-id'
 }
 
 export type AckExtractor = (env: { msg: EnvelopeBuilt }) => { ackFor?: string; stage?: AckStage } | undefined;
 
+const fromPayload = ({ msg }: Pick<StreamItem, 'msg'>) => {
+  const ack = msg && readAck(msg);
+  return ack && {
+    ackFor: ack.ack_for_message_id, stage: ack.ack_stage, note: ack.note, errorCode: ack.error_code,
+  };
+};
+
+/**
+ * Send a message and wait for the receiving agent's first ACK on
+ * `inboundStream`, the sender's own stream of incoming messages.
+ *
+ * Returns the state reached. It can be REJECTED or FAILED, so check its `stage`,
+ * `note` and `errorCode`; RECEIVED does not mean that the work is done. Later
+ * ACKs are recorded only if something else passes them on. The stage is REJECTED
+ * at once if the router accepted the message for nobody. Throws a TimeoutError if no ACK came
+ * in time, and the call's error if sending failed. After an error the message
+ * may still have arrived.
+ *
+ * `ackExtractor` is needed only for ACKs in a format of your own.
+ */
 export async function sendMessageWithAck(
   router: RouterClient,
-  inboundStream: grpc.ClientReadableStream<{ msg: EnvelopeBuilt }>,
+  inboundStream: Pick<EventEmitter, 'on' | 'removeListener'>,
   envelope: EnvelopeBuilt,
   ackLifecycle: ACKLifecycleManager,
-  ackExtractor: AckExtractor,
+  ackExtractor?: AckExtractor,
   opts?: SendWithAckOptions,
-): Promise<void> {
+): Promise<AckState> {
+  const id = envelope.message_id;
   const receivedTimeoutMs = opts?.receivedTimeoutMs ?? 10000;
 
-  // Do not prematurely mark RECEIVED; wait for actual ACK or timeout
-
-  const onData = (item: { msg: EnvelopeBuilt }) => {
-    const info = ackExtractor(item);
-    if (!info) return;
-    if (info.ackFor === envelope.message_id) {
-      if (info.stage !== undefined) {
-        ackLifecycle.mark(envelope.message_id, info.stage);
-      } else {
-        ackLifecycle.mark(envelope.message_id, AckStage.RECEIVED);
-      }
-    }
+  const onData = (item: { msg: any }) => {
+    const info: ReturnType<typeof fromPayload> | ReturnType<AckExtractor> =
+      ackExtractor ? ackExtractor(item) : fromPayload(item);
+    if (info?.ackFor !== id) return;
+    const { note, errorCode } = { note: undefined, errorCode: undefined, ...info };
+    ackLifecycle.mark(id, info.stage ?? AckStage.RECEIVED, note, errorCode);
   };
 
-  let resolve!: () => void;
+  let resolve!: (state: AckState) => void;
   let reject!: (error: unknown) => void;
-  const received = new Promise<void>((onResolve, onReject) => {
+  const outcome = new Promise<AckState>((onResolve, onReject) => {
     resolve = onResolve;
     reject = onReject;
   });
   // The stream can fail while the message is still being sent.
-  received.catch(() => undefined);
+  outcome.catch(() => undefined);
 
-  // Resolve when stage advances to at least RECEIVED; caller may await further stages separately
+  let timer: NodeJS.Timeout | undefined;
   const checkStage = () => {
-    const stage = ackLifecycle.get(envelope.message_id)?.stage;
-    if (stage === AckStage.RECEIVED || stage === AckStage.READ || stage === AckStage.FULFILLED) {
-      resolve();
-    }
+    const state = ackLifecycle.get(id);
+    if (state && state.stage !== AckStage.ACK_STAGE_UNSPECIFIED) resolve(state);
   };
 
   // Listen before sending: the ACK can arrive before the router's own reply.
-  const unsubscribe = ackLifecycle.onUpdate(envelope.message_id, checkStage);
+  const unsubscribe = ackLifecycle.onUpdate(id, checkStage);
   inboundStream.on('data', onData);
   inboundStream.on('error', reject);
-  let timeout: NodeJS.Timeout | undefined;
   try {
-    const sent = router.sendMessage(envelope);
+    const sending = router.sendMessage(envelope);
+    sending.catch((error: Error) => {
+      ackLifecycle.mark(id, AckStage.FAILED, error?.message, (error as Partial<Sw4rmError>)?.code);
+    });
     // A stream failure ends the wait even if the send is still pending.
-    await Promise.race([sent, received]);
-    await sent;
+    const result = await Promise.race([sending, outcome.then(() => sending)]);
+    if (result?.accepted === false) {
+      ackLifecycle.mark(id, AckStage.REJECTED, result.reason, ErrorCode.NO_ROUTE);
+    }
     checkStage();
-    timeout = setTimeout(() => {
-      reject(new Error('ACK RECEIVED timeout exceeded'));
-      ackLifecycle.mark(envelope.message_id, AckStage.TIMED_OUT, 'received_timeout');
+    timer = setTimeout(() => {
+      const note = `the router accepted the message, but no ACK arrived within ${receivedTimeoutMs} ms`;
+      reject(new TimeoutError(`message ${id}: ${note}`));
+      ackLifecycle.mark(id, AckStage.TIMED_OUT, note, ErrorCode.ACK_TIMEOUT);
     }, receivedTimeoutMs);
-    await received;
+    return await outcome;
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
     unsubscribe();
     inboundStream.removeListener('data', onData);
     inboundStream.removeListener('error', reject);
