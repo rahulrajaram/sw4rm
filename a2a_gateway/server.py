@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import queue
 import signal
 import socket
 import threading
@@ -723,10 +724,12 @@ def main():
     )
 
     # Before the first request, so that an early signal also ends cleanly.
-    stop = threading.Event()
+    # A handler may use this queue at any moment. An Event can block itself: the
+    # handler interrupts the wait for it, perhaps while that holds the lock.
+    stop: queue.SimpleQueue = queue.SimpleQueue()
 
     def handle_signal(signum, frame):
-        stop.set()
+        stop.put(signum)
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
@@ -745,7 +748,7 @@ def main():
     except ValueError as error:  # A setting is wrong; a traceback would not help.
         raise SystemExit(f"Error: {error}") from None
 
-    stop.wait()
+    stop.get()
     logger.info("Shutting down A2A gateway...")
     http_server.shutdown()
     http_server.server_close()

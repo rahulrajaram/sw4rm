@@ -330,6 +330,26 @@ def test_sigterm_ends_the_process_cleanly(router):
     assert "Traceback" not in rest
 
 
+def test_a_signal_at_the_start_of_the_wait_ends_the_process():
+    script = """
+import os, signal, sys, threading
+from types import SimpleNamespace
+from a2a_gateway import server
+nothing = SimpleNamespace(shutdown=lambda: None, server_close=lambda: None)
+server.serve = lambda **settings: (None, nothing)
+def trace(frame, event, value):
+    if frame.f_code is threading.Condition.wait.__code__:  # It holds a lock here.
+        sys.settrace(None)
+        signal.raise_signal(signal.SIGTERM)
+    return trace
+threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()
+sys.argv[1:] = []
+sys.settrace(trace)
+server.main()
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, timeout=20)
+
+
 def test_a_full_store_answers_try_again_and_expired_tasks_make_room(start, router):
     gateway = start(task_store=TaskStore(max_tasks=1), ack_timeout=0.5)
     Agent(router)
