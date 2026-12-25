@@ -16,14 +16,20 @@ from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional,
 import grpc
 from sw4rm import tracing
 
+from service_runtime import ServiceStartError
+
 
 logger = logging.getLogger(__name__)
 
 
-def _env_bool(value: Optional[str], default: bool = False) -> bool:
-    if value is None:
-        return default
-    return value.lower() in {"1", "true", "yes", "on"}
+def _env_bool(name: str) -> bool:
+    """A security switch. An unknown word stops the start: it must not leave the check off."""
+    value = os.getenv(name, "").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"", "0", "false", "no", "off"}:
+        return False
+    raise ServiceStartError(f"{name} must be 1 or 0, not {value!r}")
 
 
 def _env_list(value: Optional[str]) -> List[str]:
@@ -132,8 +138,8 @@ def decode_reference_token(token: str, secret: str, now_fn: Any = None) -> Mappi
     payload_bytes = _b64url_decode(raw_payload)
     signature = _b64url_decode(raw_signature)
 
-    header: Dict[str, Any] = json.loads(header_bytes.decode("utf-8"))
-    if header.get("alg") != "HS256":
+    header = json.loads(header_bytes.decode("utf-8"))
+    if not isinstance(header, dict) or header.get("alg") != "HS256":
         raise ValueError("unsupported signing algorithm")
 
     signing_input = f"{raw_header}.{raw_payload}".encode("ascii")
@@ -146,18 +152,20 @@ def decode_reference_token(token: str, secret: str, now_fn: Any = None) -> Mappi
         raise ValueError("invalid token signature")
 
     claims = json.loads(payload_bytes.decode("utf-8"))
+    if not isinstance(claims, dict):
+        raise ValueError("invalid token claims")
     subject = claims.get("sub")
     if not subject or not isinstance(subject, str):
         raise ValueError("token missing subject")
 
-    expires_at = claims.get("exp")
-    if expires_at is not None:
-        try:
-            expiration_time = int(expires_at)
-        except (TypeError, ValueError):
-            raise ValueError("invalid token expiration")
-        if int(now_fn()) > expiration_time:
-            raise ValueError("token expired")
+    try:
+        expiration_time = int(claims["exp"])
+    except KeyError:
+        raise ValueError("token without expiration")
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("invalid token expiration")
+    if int(now_fn()) > expiration_time:
+        raise ValueError("token expired")
 
     return claims
 
@@ -179,14 +187,37 @@ def extract_subject_from_metadata(
         return None
     try:
         claims = decode_reference_token(raw_token, secret, now_fn=now_fn)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return claims.get("sub") if isinstance(claims.get("sub"), str) else None
 
 
+# The coordination server's methods, and where a request names the agent that makes it
+_COORDINATION_METHODS: Dict[str, str] = {
+    "RequestHandoff": "from_agent",
+    "AcceptHandoff": "accepting_agent",
+    "RejectHandoff": "accepting_agent",
+    "GetPendingHandoffs": "agent_id",
+    "CompleteHandoff": "",
+    "CancelDelegation": "",
+    "SubmitProposal": "proposal.producer_id",
+    "SubmitVote": "vote.critic_id",
+    "GetVotes": "",
+    "GetDecision": "",
+    "WaitForDecision": "",
+    "CreateWorkflow": "",
+    "StartWorkflow": "",
+    "GetWorkflowState": "",
+    "ResumeWorkflow": "",
+}
+
+# HS256 needs a key of at least 256 bits (RFC 7518, section 3.2).
+_MIN_SECRET_BYTES = 32
+
+
 @dataclass
 class ReferenceAuthPolicy:
-    secret: str
+    secret: str = field(repr=False)
     enabled: bool = False
     admin_agents: Set[str] = field(default_factory=set)
     method_permissions: Mapping[str, Set[str]] = field(default_factory=dict)
@@ -211,6 +242,7 @@ class ReferenceAuthPolicy:
             "ShutdownAgent": {"scheduler"},
             "PollActivityBuffer": {"*"},
             "PurgeActivity": {"*"},
+            **{method: {"*"} for method in _COORDINATION_METHODS},
         }
 
     @staticmethod
@@ -229,6 +261,7 @@ class ReferenceAuthPolicy:
             "SubmitTask",
             "PollActivityBuffer",
             "PurgeActivity",
+            *(method for method, actor_field in _COORDINATION_METHODS.items() if actor_field),
         }
 
     @classmethod
@@ -236,17 +269,34 @@ class ReferenceAuthPolicy:
         policy_path = os.getenv("REFERENCE_AUTH_POLICY_PATH")
         if not policy_path:
             return {}
+        where = f"REFERENCE_AUTH_POLICY_PATH {policy_path}"
         try:
             with open(policy_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-            if isinstance(payload, dict):
-                return payload
-            logger.warning("Ignoring non-dict policy payload from %s", policy_path)
-        except FileNotFoundError:
-            logger.warning("Auth policy file not found: %s", policy_path)
-        except Exception:
-            logger.exception("Failed to load reference auth policy from %s", policy_path)
-        return {}
+        except (OSError, ValueError, RecursionError) as error:
+            raise ServiceStartError(f"cannot read {where}: {error}") from error
+
+        def is_names(value: Any) -> bool:
+            return isinstance(value, list) and all(isinstance(name, str) for name in value)
+
+        def is_map(value: Any) -> bool:
+            return isinstance(value, dict) and all(is_names(names) for names in value.values())
+
+        checks = {
+            "admin_agents": (is_names, "a list of names"),
+            "self_bound_methods": (is_names, "a list of names"),
+            "method_permissions": (is_map, "an object of lists of names"),
+            "agent_permissions": (is_map, "an object of lists of names"),
+        }
+        if not isinstance(payload, dict):
+            raise ServiceStartError(f"{where} must contain a JSON object")
+        for key, value in payload.items():
+            if key not in checks:
+                raise ServiceStartError(f"{where}: unknown setting {key!r}")
+            is_valid, expected = checks[key]
+            if not is_valid(value):
+                raise ServiceStartError(f"{where}: {key!r} must be {expected}")
+        return payload
 
     @classmethod
     def _coerce_set(cls, value: Any) -> Set[str]:
@@ -260,12 +310,17 @@ class ReferenceAuthPolicy:
 
     @classmethod
     def from_environment(cls) -> "ReferenceAuthPolicy":
-        enabled = _env_bool(os.getenv("REFERENCE_AUTH_ENABLED"), default=False)
+        enabled = _env_bool("REFERENCE_AUTH_ENABLED")
         secret = os.getenv("REFERENCE_AUTH_JWT_SECRET", "")
         if not enabled:
             return cls(secret=secret, enabled=False)
         if not secret:
-            raise ValueError("REFERENCE_AUTH_ENABLED is true but REFERENCE_AUTH_JWT_SECRET is not set")
+            raise ServiceStartError("REFERENCE_AUTH_ENABLED is true but REFERENCE_AUTH_JWT_SECRET is not set")
+        if len(secret.encode("utf-8")) < _MIN_SECRET_BYTES:
+            raise ServiceStartError(
+                f"REFERENCE_AUTH_JWT_SECRET is shorter than {_MIN_SECRET_BYTES} bytes and can be "
+                "guessed. Create one with: openssl rand -hex 32"
+            )
 
         payload = cls._load_json_from_env()
         admin_agents = cls._coerce_set(_env_list(os.getenv("REFERENCE_AUTH_ADMIN_AGENTS")))
@@ -329,6 +384,11 @@ class ReferenceAuthPolicy:
             return getattr(envelope, "producer_id", None)
         if method_name in {"StreamIncoming", "AckDelivery", "SubmitTask", "PollActivityBuffer", "PurgeActivity", "RequestPreemption", "ShutdownAgent"}:
             return getattr(request, "agent_id", None)
+        actor_field = _COORDINATION_METHODS.get(method_name)
+        if actor_field:
+            for name in actor_field.split("."):
+                request = getattr(request, name, None)
+            return request
         return None
 
     def authorize(self, method_name: str, actor: str, request: Any) -> bool:
@@ -337,17 +397,17 @@ class ReferenceAuthPolicy:
         if not actor:
             return False
 
-        allowed_methods = set(self.method_permissions.get(method_name, set()))
-        allowed_methods.update(self.agent_permissions.get(actor, set()))
+        allowed_actors = self.method_permissions.get(method_name, set())
 
         # Admin agents are trusted to act on behalf of any agent and for service admin RPCs.
         if actor in self.admin_agents:
             return self._self_match_if_required(method_name, actor, request)
 
-        if "*" in allowed_methods:
-            return self._self_match_if_required(method_name, actor, request)
-
-        if actor not in allowed_methods:
+        if not (
+            "*" in allowed_actors
+            or actor in allowed_actors
+            or method_name in self.agent_permissions.get(actor, set())
+        ):
             return False
 
         return self._self_match_if_required(method_name, actor, request)
@@ -380,7 +440,7 @@ class ReferenceRateLimitPolicy:
 
     @classmethod
     def from_environment(cls) -> "ReferenceRateLimitPolicy":
-        enabled = _env_bool(os.getenv("REFERENCE_RATE_LIMIT_ENABLED"), default=False)
+        enabled = _env_bool("REFERENCE_RATE_LIMIT_ENABLED")
         if not enabled:
             return cls(enabled=False)
 
@@ -658,8 +718,10 @@ class ReferenceAuthInterceptor(grpc.ServerInterceptor):
         if handler is None:
             return None
 
-        method_name = _method_name(getattr(handler_call_details, "method", ""))
-        if not method_name:
+        method = getattr(handler_call_details, "method", "")
+        method_name = _method_name(method)
+        # Health probes, such as those of Kubernetes, have no token.
+        if not method_name or method.startswith("/grpc.health.v1.Health/"):
             return handler
 
         if handler.unary_unary is not None:
@@ -724,6 +786,22 @@ class ReferenceAuthInterceptor(grpc.ServerInterceptor):
         return handler
 
 
+def build_access_interceptors() -> List[grpc.ServerInterceptor]:
+    """Authentication and rate limits, as the environment asks for them."""
+    interceptors: List[grpc.ServerInterceptor] = []
+    auth_policy = ReferenceAuthPolicy.from_environment()
+    if auth_policy.enabled:
+        interceptors.append(ReferenceAuthInterceptor(policy=auth_policy))
+
+    rate_limit_policy = ReferenceRateLimitPolicy.from_environment()
+    if rate_limit_policy.enabled:
+        interceptors.append(ReferenceRateLimitInterceptor(
+            policy=rate_limit_policy,
+            auth_enabled=auth_policy.enabled,
+        ))
+    return interceptors
+
+
 def build_auth_interceptors(service_name: Optional[str] = None) -> Sequence[grpc.ServerInterceptor]:
     interceptors: List[grpc.ServerInterceptor] = []
 
@@ -736,7 +814,7 @@ def build_auth_interceptors(service_name: Optional[str] = None) -> Sequence[grpc
         if metrics_interceptor is not None:
             interceptors.append(metrics_interceptor)
     except Exception as exc:  # pragma: no cover - defensive import fallback
-        logger.debug("Reference metrics interceptor unavailable: %s", exc)
+        logger.warning("No metrics: %s", exc)
 
     try:
         from reference_logging import ReferenceLoggingInterceptor
@@ -748,15 +826,5 @@ def build_auth_interceptors(service_name: Optional[str] = None) -> Sequence[grpc
 
     interceptors.append(ReferenceTracingInterceptor(service_name=service_name or "reference-service"))
 
-    auth_policy = ReferenceAuthPolicy.from_environment()
-    if auth_policy.enabled:
-        interceptors.append(ReferenceAuthInterceptor(policy=auth_policy))
-
-    rate_limit_policy = ReferenceRateLimitPolicy.from_environment()
-    if rate_limit_policy.enabled:
-        interceptors.append(ReferenceRateLimitInterceptor(
-            policy=rate_limit_policy,
-            auth_enabled=auth_policy.enabled,
-        ))
-
+    interceptors += build_access_interceptors()
     return interceptors

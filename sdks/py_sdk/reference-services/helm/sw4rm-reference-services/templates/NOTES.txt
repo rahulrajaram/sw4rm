@@ -1,14 +1,17 @@
-SW4RM Python Reference Services
-===============================
+SW4RM Python reference services, release {{ .Release.Name }} in namespace {{ .Release.Namespace }}:
+{{ range $name, $svc := .Values.services }}{{ if $svc.enabled }}
+  {{ include "sw4rm-reference-services.fullname" $ }}-{{ $name }}:{{ $svc.port }}
+{{- end }}{{ end }}
 
-Installed release: {{ .Release.Name }}
-Namespace: {{ .Release.Namespace }}
+{{ if .Values.persistence.enabled -}}
+State is kept in one volume claim per service. `helm uninstall` leaves the
+claims in place; delete them yourself to remove the state.
+{{- else -}}
+WARNING: persistence is off. Queued messages, registrations and tasks are lost
+whenever a pod is deleted, moved or upgraded.
+{{- end }}
 
-Services:
-  - Registry: {{ include "sw4rm-reference-services.fullname" . }}-registry (50052/TCP)
-  - Router: {{ include "sw4rm-reference-services.fullname" . }}-router (50051/TCP)
-  - Scheduler: {{ include "sw4rm-reference-services.fullname" . }}-scheduler (50053/TCP)
+The services do not check who a client is, and every agent receives every
+message. Keep them reachable only from a network that you trust.
 
-Use:
-  kubectl get pods -n {{ .Release.Namespace }}
-  kubectl get svc -n {{ .Release.Namespace }}
+  kubectl get pods,pvc -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}

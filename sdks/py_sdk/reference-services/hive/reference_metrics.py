@@ -25,10 +25,11 @@ from typing import Dict, Optional
 
 import grpc
 
+from service_runtime import bind_host
+
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_METRICS_HOST = "0.0.0.0"
 _DEFAULT_METRICS_ENABLED = True
 _DEFAULT_SERVICE_PORTS: Dict[str, int] = {
     "registry": 9100,
@@ -396,11 +397,14 @@ def build_reference_metrics_interceptor(
         return None
 
     if Counter is None or Gauge is None or Histogram is None or start_http_server is None:
-        logger.debug("metrics enabled but Prometheus client is unavailable")
+        logger.warning(
+            "No metrics: the Python package prometheus-client is not installed. Install it, or "
+            "set REFERENCE_METRICS_ENABLED=0 to silence this message."
+        )
         return ReferenceMetricsInterceptor(service_name, collector=_NoopMetricsCollector())
 
     canonical_service = _canonical_service_name(service_name)
-    host = metrics_host or os.getenv("REFERENCE_METRICS_HOST", _DEFAULT_METRICS_HOST)
+    host = metrics_host or os.getenv("REFERENCE_METRICS_HOST", "").strip() or bind_host()
     default_port = _DEFAULT_SERVICE_PORTS.get(canonical_service, 9100)
     if metrics_port is None:
         metrics_port = _coerce_int(
@@ -414,8 +418,6 @@ def build_reference_metrics_interceptor(
 
 
 def _ensure_metrics_server(*, host: str, port: int) -> None:
-    if not host:
-        host = _DEFAULT_METRICS_HOST
     if port <= 0:
         return
 
@@ -424,5 +426,13 @@ def _ensure_metrics_server(*, host: str, port: int) -> None:
             return
         if start_http_server is None:
             return
-        start_http_server(port=port, addr=host)
+        try:
+            start_http_server(port=port, addr=host)
+        except (OSError, OverflowError) as error:
+            # The service itself still works, for example as a second stack on this machine.
+            logger.error(
+                "No metrics: cannot listen on %s:%d (%s). Set REFERENCE_METRICS_PORT to another "
+                "port, or check REFERENCE_METRICS_HOST.", host, port, error,
+            )
+            return
         _STARTED_METRICS_PORTS.add(port)

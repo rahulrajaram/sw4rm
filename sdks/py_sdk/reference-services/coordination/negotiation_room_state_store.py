@@ -21,6 +21,7 @@ successful RPC leaves the row on disk. Startup replays rows into the
 in-memory working set.
 """
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -29,6 +30,9 @@ from typing import Dict, List, Optional, Tuple
 
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        # Proposals are private to the server's user, also in the -wal and -shm files.
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     con = sqlite3.connect(str(path), timeout=30.0)
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=FULL")

@@ -36,7 +36,7 @@ Example usage:
 import logging
 import threading
 import time
-from typing import Dict, Set, Optional
+from typing import Dict, Optional
 
 import grpc
 
@@ -47,6 +47,10 @@ logging.basicConfig(
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# A client refuses responses above 4 MiB, so a request above this size could be
+# stored but never fetched by its target.
+MAX_REQUEST_BYTES = 4 * 1024 * 1024 - 64 * 1024
 
 
 class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
@@ -59,7 +63,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
     State storage:
     - requests: Dict[request_id, HandoffRequest] - all handoff requests
     - responses: Dict[request_id, HandoffResponse] - responses for completed handoffs
-    - pending_by_agent: Dict[agent_id, Set[request_id]] - pending handoffs per agent
+    - pending_by_agent: Dict[agent_id, Dict[request_id, None]] - pending handoffs per agent
     - status: Dict[request_id, HandoffStatus] - current status of each handoff
     """
 
@@ -68,9 +72,26 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         self._lock = threading.RLock()
         self._requests: Dict[str, handoff_pb2.HandoffRequest] = {}
         self._responses: Dict[str, handoff_pb2.HandoffResponse] = {}
-        self._pending_by_agent: Dict[str, Set[str]] = {}
+        self._pending_by_agent: Dict[str, Dict[str, None]] = {}  # oldest first
         self._status: Dict[str, int] = {}  # HandoffStatus enum values
+        # When a request stops waiting for acceptance; absent without a timeout
+        self._deadline: Dict[str, float] = {}
         logger.info("HandoffService initialized")
+
+    def _expire(self, request_id: str) -> None:
+        """Mark a request that nobody accepted within its timeout as EXPIRED."""
+        deadline = self._deadline.get(request_id)
+        if (
+            deadline is not None
+            and time.monotonic() >= deadline
+            and self._status[request_id] == handoff_pb2.HandoffStatus.PENDING
+        ):
+            self._status[request_id] = handoff_pb2.HandoffStatus.EXPIRED
+            self._remove_pending(request_id)
+            logger.info(f"Handoff expired: {request_id}")
+
+    def _remove_pending(self, request_id: str) -> None:
+        self._pending_by_agent[self._requests[request_id].to_agent].pop(request_id, None)
 
     def RequestHandoff(
         self,
@@ -81,8 +102,9 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         Request a handoff to another agent.
 
         Creates a new handoff request and adds it to the pending queue for
-        the target agent. The handoff remains in PENDING status until
-        accepted or rejected.
+        the target agent. The handoff remains in PENDING status until the
+        target accepts or rejects it, or until its timeout passes and it is
+        EXPIRED. Without a timeout it does not expire.
 
         Args:
             request: HandoffRequest containing from_agent, to_agent, reason,
@@ -94,7 +116,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
 
         Raises:
             ALREADY_EXISTS: If a request with the same request_id exists
-            INVALID_ARGUMENT: If request_id, from_agent, or to_agent is empty
+            INVALID_ARGUMENT: If request_id, from_agent, or to_agent is empty,
+                or the request is too large for its target to receive
         """
         request_id = request.request_id
         from_agent = request.from_agent
@@ -116,6 +139,14 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             context.set_details("to_agent is required")
             return common_pb2.Empty()
 
+        if request.ByteSize() > MAX_REQUEST_BYTES:
+            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+            context.set_details(
+                f"OVERSIZE_PAYLOAD: the request has {request.ByteSize()} bytes, "
+                f"the limit is {MAX_REQUEST_BYTES}"
+            )
+            return common_pb2.Empty()
+
         with self._lock:
             if request_id in self._requests:
                 context.set_code(grpc.StatusCode.ALREADY_EXISTS)
@@ -125,11 +156,12 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             # Store the request
             self._requests[request_id] = request
             self._status[request_id] = handoff_pb2.HandoffStatus.PENDING
+            timeout = request.timeout.seconds + request.timeout.nanos / 1e9
+            if timeout > 0:
+                self._deadline[request_id] = time.monotonic() + timeout
 
             # Add to pending queue for target agent
-            if to_agent not in self._pending_by_agent:
-                self._pending_by_agent[to_agent] = set()
-            self._pending_by_agent[to_agent].add(request_id)
+            self._pending_by_agent.setdefault(to_agent, {})[request_id] = None
 
             logger.info(
                 f"Handoff requested: {request_id} from {from_agent} to {to_agent}"
@@ -157,6 +189,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
 
         Raises:
             NOT_FOUND: If no request exists with the given request_id
+            PERMISSION_DENIED: If another agent than the target answers
             FAILED_PRECONDITION: If the handoff is not in PENDING status
         """
         request_id = request.request_id
@@ -167,12 +200,18 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                 context.set_details(f"Handoff request '{request_id}' not found")
                 return common_pb2.Empty()
 
+            self._expire(request_id)
             current_status = self._status.get(request_id)
             if current_status != handoff_pb2.HandoffStatus.PENDING:
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(
                     f"Handoff '{request_id}' is not in PENDING status"
                 )
+                return common_pb2.Empty()
+
+            if request.accepting_agent != self._requests[request_id].to_agent:
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(f"Only the target of handoff '{request_id}' can accept it")
                 return common_pb2.Empty()
 
             # Update status and store response
@@ -187,11 +226,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             )
             self._responses[request_id] = response
 
-            # Remove from pending queue
-            original_request = self._requests[request_id]
-            to_agent = original_request.to_agent
-            if to_agent in self._pending_by_agent:
-                self._pending_by_agent[to_agent].discard(request_id)
+            self._remove_pending(request_id)
 
             logger.info(
                 f"Handoff accepted: {request_id} by {request.accepting_agent}"
@@ -219,6 +254,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
 
         Raises:
             NOT_FOUND: If no request exists with the given request_id
+            PERMISSION_DENIED: If another agent than the target answers
             FAILED_PRECONDITION: If the handoff is not in PENDING status
         """
         request_id = request.request_id
@@ -229,12 +265,19 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                 context.set_details(f"Handoff request '{request_id}' not found")
                 return common_pb2.Empty()
 
+            self._expire(request_id)
             current_status = self._status.get(request_id)
             if current_status != handoff_pb2.HandoffStatus.PENDING:
                 context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
                 context.set_details(
                     f"Handoff '{request_id}' is not in PENDING status"
                 )
+                return common_pb2.Empty()
+
+            # The contract has no field for who rejects, so it may be unset here.
+            if request.accepting_agent not in ("", self._requests[request_id].to_agent):
+                context.set_code(grpc.StatusCode.PERMISSION_DENIED)
+                context.set_details(f"Only the target of handoff '{request_id}' can reject it")
                 return common_pb2.Empty()
 
             # Update status and store response
@@ -248,11 +291,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             )
             self._responses[request_id] = response
 
-            # Remove from pending queue
-            original_request = self._requests[request_id]
-            to_agent = original_request.to_agent
-            if to_agent in self._pending_by_agent:
-                self._pending_by_agent[to_agent].discard(request_id)
+            self._remove_pending(request_id)
 
             logger.info(
                 f"Handoff rejected: {request_id}, reason: {request.rejection_reason}"
@@ -269,7 +308,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         Get all pending handoff requests for an agent.
 
         Returns all handoff requests that are in PENDING status and
-        addressed to the specified agent.
+        addressed to the specified agent, oldest first. If they do not all fit
+        in one response, the rest follows once the first ones are answered.
 
         Args:
             request: GetPendingHandoffsRequest with agent_id
@@ -281,14 +321,16 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         agent_id = request.agent_id
 
         with self._lock:
-            pending_ids = self._pending_by_agent.get(agent_id, set())
             pending_requests = []
-
-            for request_id in pending_ids:
-                if request_id in self._requests:
-                    status = self._status.get(request_id)
-                    if status == handoff_pb2.HandoffStatus.PENDING:
-                        pending_requests.append(self._requests[request_id])
+            size = 0
+            for request_id in list(self._pending_by_agent.get(agent_id, ())):
+                self._expire(request_id)
+                if self._status[request_id] != handoff_pb2.HandoffStatus.PENDING:
+                    continue
+                size += self._requests[request_id].ByteSize() + 8  # with tag and length
+                if pending_requests and size > MAX_REQUEST_BYTES:
+                    break
+                pending_requests.append(self._requests[request_id])
 
             logger.debug(
                 f"GetPendingHandoffs for {agent_id}: {len(pending_requests)} pending"
@@ -306,9 +348,9 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         """
         Complete or expire a handoff.
 
-        Updates the handoff status to COMPLETED or EXPIRED. This is called
-        after the receiving agent has processed the handoff or when the
-        handoff times out.
+        COMPLETED follows ACCEPTED, once the receiving agent has processed the
+        handoff. EXPIRED follows PENDING, when nobody accepted in time. Any
+        other change is refused with success=False.
 
         Args:
             request: CompleteHandoffRequest with request_id and status
@@ -330,14 +372,22 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                     message=f"Handoff request '{request_id}' not found"
                 )
 
+            self._expire(request_id)
+            current_status = self._status[request_id]
+            if (current_status, new_status) not in (
+                (handoff_pb2.HandoffStatus.ACCEPTED, handoff_pb2.HandoffStatus.COMPLETED),
+                (handoff_pb2.HandoffStatus.PENDING, handoff_pb2.HandoffStatus.EXPIRED),
+            ):
+                return handoff_pb2.CompleteHandoffResponse(
+                    success=False,
+                    message=(
+                        f"Handoff '{request_id}' is "
+                        f"{handoff_pb2.HandoffStatus.Name(current_status)}; only an ACCEPTED "
+                        "handoff can be COMPLETED and only a PENDING one can be EXPIRED"
+                    ),
+                )
             self._status[request_id] = new_status
-
-            # Clean up pending queue if still there
-            original_request = self._requests[request_id]
-            to_agent = original_request.to_agent
-            if to_agent in self._pending_by_agent:
-                self._pending_by_agent[to_agent].discard(request_id)
-
+            self._remove_pending(request_id)
             status_name = handoff_pb2.HandoffStatus.Name(new_status)
             logger.info(
                 f"Handoff completed: {request_id} with status {status_name}"
@@ -353,6 +403,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
     def get_handoff_status(self, request_id: str) -> Optional[int]:
         """Get the current status of a handoff (internal use)."""
         with self._lock:
+            if request_id in self._status:
+                self._expire(request_id)
             return self._status.get(request_id)
 
     def get_handoff_response(self, request_id: str) -> Optional[handoff_pb2.HandoffResponse]:
@@ -367,4 +419,5 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             self._responses.clear()
             self._pending_by_agent.clear()
             self._status.clear()
+            self._deadline.clear()
             logger.info("HandoffService state cleared")

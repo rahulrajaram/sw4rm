@@ -1,5 +1,7 @@
+# What the services need at run time. Generating the protobuf code (make protos)
+# also needs grpcio-tools, which the SDK's development install brings.
 grpcio>=1.62,<2
-grpcio-tools>=1.62,<2
-protobuf>=4.23,<5
+protobuf>=4.23,<7; python_version < "3.14"
+protobuf>=5.29,<7; python_version >= "3.14"  # 4.x does not load there
 googleapis-common-protos>=1.60,<2
 prometheus-client>=0.20,<1

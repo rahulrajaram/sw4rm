@@ -37,7 +37,36 @@ checkout needs the generated protobuf stubs first: run `make protos`.
 Ports: Router 50051, Registry 50052, Scheduler 50053 (env-overridable). Run one
 language's services at a time.
 
-## Scheduler and demo agents
+The services, and their metrics, listen on `127.0.0.1` only. `REFERENCE_BIND_HOST=0.0.0.0`
+opens them to the network. The Docker images set it, and Compose publishes the ports
+on `127.0.0.1`. Connections are not encrypted, and without JWT auth (see below)
+whoever can reach a service can read and send messages as any agent.
+
+`start_services.sh --local` uses the SDK of this checkout with the first Python in
+`PATH`. If that lacks the packages in `requirements.txt`, it installs them into the
+active virtual environment, or into `venv` in the repository root, and says so.
+`stop_services.sh --local` stops only the processes that the start script recorded in
+this directory for the same ports.
+
+## Scheduler
+
+The Scheduler records tasks. It does not send them to agents, start them in order
+of priority, or preempt a running task.
+
+- `SubmitTask`: `accepted=true` means the task is stored, also for an agent that
+  nobody has registered. A priority outside -19 (most urgent) to 20 is refused, and
+  so is the ID of a task that is still in the activity list. Tell the agent about
+  the work with a message through the Router. It answers with a message too: no
+  call reports that a task has finished or failed.
+- `RequestPreemption` marks the task, and `ShutdownAgent` only logs the request.
+  Neither tells the agent, and `enqueued` and `ok` do not mean that it has stopped.
+- `PollActivityBuffer` lists the submitted tasks. Nothing removes an entry when its
+  task ends, and the list has no size limit, so remove finished tasks with
+  `PurgeActivity`. Without task IDs it removes every entry of the agent.
+- Priority lanes, scope conflicts, rate limits and the HITL fallback policies are
+  not implemented.
+
+## Demo agents
 
 The Scheduler plans with the local `claude` CLI, which must be installed and
 authenticated. It sends `generate` and `run` commands to agents named `frontend`
@@ -47,11 +76,17 @@ The [JavaScript](../../js_sdk/reference-services/README.md) and
 them, with instructions for running the whole demo. Those agents run commands
 only if `SW4RM_DEMO_ALLOW_RUN=1` is set in the agent's own environment.
 
-A run command is one program with arguments (`python3`, `python`, `node`, or
-`npm` with `start`, `test` or `run <script>`), without shell syntax, `cd`,
-absolute paths or `..`. The agent runs it in its `generated_app` directory, for
-example `python3 backend/server.py`. The Scheduler checks both commands first. If
-either is not allowed, it logs the reason and sends neither.
+Every `plan`, `prompt`, `run` or seed message starts an LLM call that you pay for,
+and anyone who can reach the Router can send one. The Scheduler ignores them, and
+logs that, unless `SW4RM_DEMO_ALLOW_LLM=1` is set in its environment.
+
+A run command is `python3`, `python` or `node` with a file in the agent's
+`generated_app` directory and its arguments, for example
+`python3 backend/server.py`, or `npm start`, `npm test` or `npm run <script>`.
+Options before the file (such as `-c` or `-m`), shell syntax, `cd`, absolute paths
+and `..` are not allowed. The Scheduler checks both commands first. If either is
+not allowed, it logs the reason and sends neither. This does not make a run safe:
+whoever may send messages can have code written and started as the agent's user.
 
 The Scheduler accepts CONTROL messages with content type
 `application/vnd.sw4rm.scheduler.command+json;v=1`:
@@ -67,18 +102,22 @@ The Scheduler accepts CONTROL messages with content type
 
 ## Service options
 
-Optional JWT auth for reference services
+Optional JWT auth for reference services, including the coordination server
 - Enable with:
   - `REFERENCE_AUTH_ENABLED=1`
-  - `REFERENCE_AUTH_JWT_SECRET=<shared-secret>`
+  - `REFERENCE_AUTH_JWT_SECRET=<shared-secret>` (at least 32 bytes, as HS256 requires;
+    for example from `openssl rand -hex 32`)
+- A service does not start with a value other than `1` or `0` (or true/false, yes/no,
+  on/off), with a short secret, or with a policy file that it cannot use. Health
+  checks need no token.
 - Optional defaults:
   - `REFERENCE_AUTH_ADMIN_AGENTS=scheduler` (comma-separated list)
   - `REFERENCE_AUTH_POLICY_PATH=/path/to/reference-auth-policy.json`
-- `Authorization` token format: `Authorization: Bearer <jwt>` using HS256 claims `sub`, `iat`, and `exp`.
+- `Authorization` token format: `Authorization: Bearer <jwt>` using HS256 claims `sub`, `iat`, and `exp`. A token without `exp` is refused.
 - Minimal policy JSON (optional):
   - `admin_agents`: list of scheduler/admin identities.
   - `method_permissions`: map of method name to allowed actor list (`*` means any authenticated actor).
-  - `agent_permissions`: map of actor to method overrides.
+  - `agent_permissions`: map of actor to a list of methods it may also call.
 - `self_bound_methods`: methods requiring request-target identity match.
 
 Optional per-agent SendMessage rate limiting for the reference services
@@ -120,9 +159,11 @@ Prometheus metrics exporter
   - `sw4rm_reference_active_connections`
 - Configure the exporter with:
   - `REFERENCE_METRICS_ENABLED=0|1` (default `1`)
-  - `REFERENCE_METRICS_HOST` (default `0.0.0.0`)
+  - `REFERENCE_METRICS_HOST` (default: `REFERENCE_BIND_HOST`, else `127.0.0.1`)
   - `REFERENCE_METRICS_PORT` (service default fallback)
   - `<SERVICE>_METRICS_PORT` (`REGISTRY_METRICS_PORT`, `ROUTER_METRICS_PORT`, `SCHEDULER_METRICS_PORT`)
+- If the port is taken, or `prometheus-client` is not installed, the service logs
+  "No metrics" with the reason and works without them.
 
 ## Containerized deployment
 
@@ -138,7 +179,7 @@ Build all three images. The build context is the repository root:
 
 ```bash
 for service in registry router scheduler; do
-  docker build -t "sw4rm/reference-$service:0.6.0" \
+  docker build -t "sw4rm/reference-$service:0.7.0" \
     -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
 done
 ```
@@ -147,9 +188,9 @@ Run the packaged services with compose:
 
 ```bash
 cd sdks/py_sdk/reference-services
-SW4RM_REFERENCE_REGISTRY_IMAGE=sw4rm/reference-registry:0.6.0 \
-SW4RM_REFERENCE_ROUTER_IMAGE=sw4rm/reference-router:0.6.0 \
-SW4RM_REFERENCE_SCHEDULER_IMAGE=sw4rm/reference-scheduler:0.6.0 \
+SW4RM_REFERENCE_REGISTRY_IMAGE=sw4rm/reference-registry:0.7.0 \
+SW4RM_REFERENCE_ROUTER_IMAGE=sw4rm/reference-router:0.7.0 \
+SW4RM_REFERENCE_SCHEDULER_IMAGE=sw4rm/reference-scheduler:0.7.0 \
 docker compose -f docker/docker-compose.yml up --build -d
 ```
 
@@ -160,46 +201,51 @@ cd sdks/py_sdk/reference-services
 docker compose -f docker/docker-compose.yml down  # add -v to delete the stored state
 ```
 
+Containers restart unless you stop them. The images of 0.6.0 ran as root; the present
+ones run as user 10001. Compose first gives that user the files of old volumes and
+changes no data; back them up before you upgrade. Without Compose, a service that may
+not write its volume stops with the command that repairs it.
+
 ### Kubernetes Helm chart
 
-Install or upgrade the reference control-plane stack with Helm:
+No image is published, so the chart has no default. Build the images from the
+repository root and push them to a registry that your cluster can pull from:
+
+```bash
+export IMAGES=registry.example.com/me
+export TAG=0.7.0
+for service in registry router scheduler; do
+  docker build -t "$IMAGES/sw4rm-reference-$service:$TAG" \
+    -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
+  docker push "$IMAGES/sw4rm-reference-$service:$TAG"
+done
+```
+
+For a local cluster, load them instead, for example with `kind load docker-image`.
+
+Install or upgrade:
 
 ```bash
 cd sdks/py_sdk/reference-services
-helm install sw4rm-reference-services helm/sw4rm-reference-services \
-  --namespace sw4rm-reference --create-namespace
-
-# or upgrade
-helm upgrade --install sw4rm-reference-services helm/sw4rm-reference-services \
-  --namespace sw4rm-reference --create-namespace \
-  --set services.registry.image.repository=sw4rm/reference-registry \
-  --set services.registry.image.tag=0.6.0 \
-  --set services.router.image.repository=sw4rm/reference-router \
-  --set services.router.image.tag=0.6.0 \
-  --set services.scheduler.image.repository=sw4rm/reference-scheduler \
-  --set services.scheduler.image.tag=0.6.0
+helm upgrade --install sw4rm helm/sw4rm-reference-services \
+  --namespace sw4rm --create-namespace \
+  --set image.tag="$TAG" \
+  --set services.registry.repository="$IMAGES/sw4rm-reference-registry" \
+  --set services.router.repository="$IMAGES/sw4rm-reference-router" \
+  --set services.scheduler.repository="$IMAGES/sw4rm-reference-scheduler"
 ```
 
-Useful overrides:
-
-- `services.<name>.replicas`
-- `services.<name>.image.repository`
-- `services.<name>.image.tag`
-- `services.<name>.env`
-- `global.imagePullSecrets`
-
-Render locally before install:
-
-```bash
-helm template sw4rm-reference-services helm/sw4rm-reference-services \
-  --values helm/sw4rm-reference-services/values.yaml
-```
+The [chart's README](helm/sw4rm-reference-services/README.md) lists every setting. To render
+the chart without installing it, replace `upgrade --install` with `template`.
 
 ## Health checks
 
 All three Python reference servers now expose the standard gRPC health protocol:
 - Service: `grpc.health.v1.Health`
 - Methods: `Check`, `Watch`
+
+They show that the service answers, not that its database can be written. The
+coordination server has no health service.
 
 Both endpoints report `SERVING` for the local service name and `SERVICE_UNKNOWN` for unregistered service names, matching common Kubernetes and `grpc_health_probe` expectations.
 
@@ -221,6 +267,8 @@ Port conflicts and overrides
 - Local scripts now preflight ports and exit with a clear message.
 - Override ports via environment variables:
   - `REGISTRY_PORT=55052 ROUTER_PORT=55051 ./start_services.sh --local`
+- For a second stack from this directory, also set all three ports and another
+  `REFERENCE_SERVICE_DB_DIR`: two stacks must not share a database.
 
 ## Configuration and hot-reload
 
@@ -235,8 +283,13 @@ Runtime resolution precedence:
 3. global config file values
 4. static defaults
 
+A number that is out of range, or a config file that cannot be read, stops the start
+with a message that names the setting. After a hot reload with such an error, the
+service keeps its settings and logs the error.
+
 Supported environment variables:
 
+- `REFERENCE_BIND_HOST` (address to listen on, `127.0.0.1` by default)
 - `REFERENCE_CONFIG_BACKEND` (`file`/`env`/`etcd`/`consul`; `file` default)
 - `REFERENCE_CONFIG_FILE` (path to config file when using `file` backend)
 - `REFERENCE_CONFIG_RELOAD_SECONDS`
@@ -246,7 +299,8 @@ Supported environment variables:
 - `REFERENCE_ROUTER_MAX_QUEUE_SIZE`
 - `REFERENCE_ROUTER_MAX_STREAMS`
 - `REFERENCE_SHUTDOWN_GRACE_SECONDS`
-- `REGISTRY_HOST`, `ROUTER_HOST`, `SCHEDULER_HOST`
+- `REGISTRY_HOST`, `ROUTER_HOST`, `SCHEDULER_HOST` (where the Scheduler finds the
+  others; like `host` in the file, they do not change the address to listen on)
 - `REGISTRY_PORT`, `ROUTER_PORT`, `SCHEDULER_PORT`
 - `REGISTRY_DB_PATH`, `ROUTER_DB_PATH`, `SCHEDULER_DB_PATH`
 
@@ -313,11 +367,13 @@ Changing either needs a restart.
 ## Notes
 
 - The protobuf stubs are not in Git. `make protos` generates them for a local
-  checkout, and the Docker build generates its own. `start_services.sh --local`
-  installs the SDK in editable mode if it is missing.
+  checkout, and the Docker build generates its own.
 
 ## Persistence
 
+- An agent stays registered until it calls `DeregisterAgent`. If it sends no heartbeat
+  for `REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS` (300), the Registry only logs that
+  it is unavailable. A heartbeat of an unknown agent returns `ok=false`: register again.
 - Registry/Router/Scheduler now use SQLite-backed persistence by default so pending
   queue rows, registered agents, tasks, and activity entries survive process restarts.
 - DB files default to `.reference_services_state/*.sqlite3` in the process working
@@ -335,8 +391,33 @@ Changing either needs a restart.
   repeats, and should acknowledge a message they cannot process with
   `DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE` so it is not retried.
 - `REFERENCE_ROUTER_MAX_QUEUE_SIZE` limits how many messages may wait for one
-  agent. New messages above the limit are dropped for that agent; messages
-  already accepted are kept.
+  agent. New messages above the limit are not queued for that agent; messages
+  already accepted are kept. `SendMessage` returns a `reason` that says how many
+  recipients the message was queued for and how many were skipped because their
+  queue was full. If it was queued for nobody, `accepted` is false and the reason
+  starts with `BUFFER_FULL` or, without any recipient, `NO_ROUTE`.
+- The Router queues an `ACKNOWLEDGEMENT` envelope only for the producer of the
+  message named in `ack_for_message_id`. The payload is an `Ack` as JSON or
+  protobuf. If the Router does not know that message, or its producer never
+  opened a stream, `accepted` is false. For this the Router remembers the last
+  100,000 accepted messages, without payloads, and longer those that are still
+  queued.
+- A message with `ttl_ms` that is still waiting after that time is dropped, which
+  the Router logs. If no consumer ever received it, its producer gets a `FAILED`
+  ACK with the note `ttl_expired`. Without `ttl_ms`, messages do not expire.
+
+## Coordination server
+
+- Handoffs and workflows are kept in memory and lost on restart. Proposals,
+  votes and decisions are kept in SQLite.
+- Only the target can accept a handoff, so `accepting_agent` must be its ID. A
+  handoff that nobody accepts within its `timeout` becomes `EXPIRED`; without a
+  `timeout` it does not expire.
+- The server does not run workflow nodes. Report a finished node with
+  `ResumeWorkflow`.
+- The server never decides about an artifact by itself, and there is no RPC to
+  record a decision. A coordinator in the server's process records it with
+  `NegotiationRoomServiceImpl.store_decision`.
 
 ## Troubleshooting
 

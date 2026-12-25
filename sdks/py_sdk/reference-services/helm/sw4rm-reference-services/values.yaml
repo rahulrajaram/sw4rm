@@ -4,86 +4,55 @@ fullnameOverride: ""
 service:
   type: ClusterIP
 
-global:
-  dbMountPath: /var/lib/sw4rm
-  imagePullSecrets: []
-  env: []
+# No image is published. Build the three images and push them to a registry that
+# the cluster can pull from; see README.md in this directory.
+image:
+  # Tag for all three images. Empty means the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
 
+# Names of secrets for a private registry, for example [{name: my-registry}].
+imagePullSecrets: []
+
+# One volume per service holds its SQLite file. Without it, queued messages,
+# registrations and tasks are lost when a pod is replaced.
+persistence:
+  enabled: true
+  size: 1Gi
+  # Empty means the cluster's default storage class.
+  storageClass: ""
+
+# The images run as this user, which needs write access to the volume.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+# Extra environment for every service: a list of {name, value}.
+env: []
+
+# Each service runs as exactly one pod, because two processes must not share one
+# SQLite file.
 services:
   registry:
     enabled: true
-    replicas: 1
+    repository: ""  # required
     port: 50052
-    metrics_port: 9100
-    image:
-      repository: sw4rm/reference-registry
-      tag: "0.6.0"
-      pullPolicy: IfNotPresent
+    metricsPort: 9100
+    env: []
     resources: {}
-    env:
-      - name: REFERENCE_SERVICE_DB_DIR
-        value: /var/lib/sw4rm/registry
-      - name: REFERENCE_REGISTRY_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_REGISTRY_PORT
-        value: "50052"
-      - name: REFERENCE_METRICS_ENABLED
-        value: "1"
-      - name: REFERENCE_METRICS_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_METRICS_PORT
-        value: "9100"
-    service:
-      type: ""
-
   router:
     enabled: true
-    replicas: 1
+    repository: ""  # required
     port: 50051
-    metrics_port: 9101
-    image:
-      repository: sw4rm/reference-router
-      tag: "0.6.0"
-      pullPolicy: IfNotPresent
+    metricsPort: 9101
+    env: []
     resources: {}
-    env:
-      - name: REFERENCE_SERVICE_DB_DIR
-        value: /var/lib/sw4rm/router
-      - name: REFERENCE_ROUTER_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_ROUTER_PORT
-        value: "50051"
-      - name: REFERENCE_METRICS_ENABLED
-        value: "1"
-      - name: REFERENCE_METRICS_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_METRICS_PORT
-        value: "9101"
-    service:
-      type: ""
-
   scheduler:
     enabled: true
-    replicas: 1
+    repository: ""  # required
     port: 50053
-    metrics_port: 9102
-    image:
-      repository: sw4rm/reference-scheduler
-      tag: "0.6.0"
-      pullPolicy: IfNotPresent
+    metricsPort: 9102
+    env: []
     resources: {}
-    env:
-      - name: REFERENCE_SERVICE_DB_DIR
-        value: /var/lib/sw4rm/scheduler
-      - name: REFERENCE_SCHEDULER_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_SCHEDULER_PORT
-        value: "50053"
-      - name: REFERENCE_METRICS_ENABLED
-        value: "1"
-      - name: REFERENCE_METRICS_HOST
-        value: "0.0.0.0"
-      - name: REFERENCE_METRICS_PORT
-        value: "9102"
-    service:
-      type: ""

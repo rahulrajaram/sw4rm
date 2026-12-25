@@ -1,15 +1,22 @@
+{{- $fullname := include "sw4rm-reference-services.fullname" . }}
 {{- range $name, $svc := .Values.services }}
 {{- if $svc.enabled }}
+{{- if ne (int (default 1 $svc.replicas)) 1 }}
+{{- fail (printf "services.%s.replicas: only one replica is supported, because each service keeps its state in one SQLite file" $name) }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "sw4rm-reference-services.fullname" $ }}-{{ $name }}
+  name: {{ $fullname }}-{{ $name }}
   labels:
     {{- include "sw4rm-reference-services.labels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $name }}
 spec:
-  replicas: {{ $svc.replicas | default 1 }}
+  replicas: 1
+  # The old pod must release the SQLite file before the new one opens it.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "sw4rm-reference-services.selectorLabels" $ | nindent 6 }}
@@ -20,45 +27,60 @@ spec:
         {{- include "sw4rm-reference-services.labels" $ | nindent 8 }}
         app.kubernetes.io/component: {{ $name }}
     spec:
-      {{- if $svc.image.pullSecrets }}
+      # Kubernetes would otherwise add variables such as ROUTER_PORT=tcp://...
+      enableServiceLinks: false
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+      {{- with $.Values.imagePullSecrets }}
       imagePullSecrets:
-        - name: {{ $svc.image.pullSecrets }}
+        {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ $name }}
-          image: "{{ $svc.image.repository }}:{{ $svc.image.tag | default $.Chart.AppVersion }}"
-          imagePullPolicy: {{ $svc.image.pullPolicy | default "IfNotPresent" }}
+          image: "{{ required (printf "services.%s.repository is required: no image is published, so build and push your own (see the chart's README.md)" $name) $svc.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
           ports:
             - name: grpc
               containerPort: {{ $svc.port }}
-            {{- if $svc.metrics_port }}
             - name: metrics
-              containerPort: {{ $svc.metrics_port }}
-            {{- end }}
+              containerPort: {{ $svc.metricsPort }}
           env:
-            - name: SW4RM_SERVICE_NAME
-              value: {{ $name }}
+            - name: REFERENCE_BIND_HOST
+              value: "0.0.0.0"
+            - name: {{ upper $name }}_PORT
+              value: {{ $svc.port | quote }}
+            - name: REFERENCE_METRICS_HOST
+              value: "0.0.0.0"
+            - name: REFERENCE_METRICS_PORT
+              value: {{ $svc.metricsPort | quote }}
+            - name: REFERENCE_SERVICE_DB_DIR
+              value: /var/lib/sw4rm
             {{- if eq $name "scheduler" }}
             {{- /* The default, localhost, is the scheduler's own pod. */}}
             {{- range $peer := list "router" "registry" }}
-            {{- if (index $.Values.services $peer).enabled }}
+            {{- with index $.Values.services $peer }}
+            {{- if .enabled }}
             - name: {{ upper $peer }}_HOST
-              value: {{ include "sw4rm-reference-services.fullname" $ }}-{{ $peer }}
+              value: {{ $fullname }}-{{ $peer }}
+            - name: {{ upper $peer }}_PORT
+              value: {{ .port | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- with $svc.env }}
-            {{- range . }}
+            {{- end }}
+            {{- range concat $.Values.env $svc.env }}
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}
-            {{- end }}
-            {{- range $.Values.global.env }}
-            - name: {{ .name }}
-              value: {{ .value | quote }}
-            {{- end }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/sw4rm
+          {{- with $svc.resources }}
           resources:
-            {{- toYaml $svc.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           readinessProbe:
             tcpSocket:
               port: grpc
@@ -69,5 +91,13 @@ spec:
               port: grpc
             initialDelaySeconds: 5
             periodSeconds: 10
+      volumes:
+        - name: state
+          {{- if $.Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-{{ $name }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
 {{- end }}
 {{- end }}
