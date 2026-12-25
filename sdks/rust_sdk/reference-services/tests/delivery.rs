@@ -128,6 +128,22 @@ fn a_service_that_cannot_listen_says_what_to_change() {
     }
 }
 
+#[test]
+fn start_services_reads_the_same_settings() {
+    for setting in ["REGISTRY_PORT", "ROUTER_PORT"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_start-services"))
+            .env("REGISTRY_PORT", "0")
+            .env("ROUTER_PORT", "0")
+            .env(setting, "70000")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success());
+        assert!(log.contains(&format!("{setting}=\"70000\"")), "{log}");
+    }
+}
+
 #[tokio::test]
 async fn a_demo_agent_asks_no_llm_without_the_operator() {
     let (_router, router) = start_router();
