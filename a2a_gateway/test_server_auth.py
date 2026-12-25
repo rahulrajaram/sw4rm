@@ -360,7 +360,7 @@ class CardUrlTests(unittest.TestCase):
         with mock.patch.dict("os.environ", env, clear=True), \
                 mock.patch("sys.argv", ["server", *args]), \
                 mock.patch("signal.signal"), \
-                mock.patch.object(server_module.threading.Event, "wait"), \
+                mock.patch.object(server_module.queue, "SimpleQueue"), \
                 mock.patch.object(server_module, "serve", return_value=(None, mock.Mock())) as serve:
             server_module.main()
         return serve.call_args.kwargs["gateway_url"]

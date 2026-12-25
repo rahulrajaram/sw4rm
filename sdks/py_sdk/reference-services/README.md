@@ -122,6 +122,9 @@ Optional JWT auth for reference services, including the coordination server
   - `self_bound_methods`: methods requiring request-target identity match.
 - Only the two agents of a handoff, or an admin, can complete it, and only its target,
   or an admin, can reject it.
+- Workflows and negotiation rooms have no owner. Any agent with a valid token can read
+  and change every workflow and read every vote, so give tokens only to agents that
+  may do that, or restrict these methods with `method_permissions`.
 
 Optional per-agent SendMessage rate limiting for the reference services
 - Configure with:
