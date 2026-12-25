@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
 import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AnthropicClient } from '../src/llm/anthropic.js';
@@ -42,6 +43,7 @@ afterEach(() => {
     server.close();
   }
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
 
 const providers = [
@@ -143,7 +145,7 @@ it('asks Anthropic for its current model with room for thinking', async () => {
 
 it('treats an empty key variable as missing', () => {
   vi.stubEnv('GROQ_API_KEY', ' ');
-  vi.stubEnv('HOME', '/nonexistent');
+  vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent');
   expect(() => new GroqClient()).toThrow(/No Groq API key/);
 });
 
