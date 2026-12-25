@@ -320,7 +320,8 @@ See documentation/protocol/spec.md for the canonical protocol specification.")
    #:save-records
    #:load-records
    #:clear-records
-   #:list-namespaces)
+   #:list-namespaces
+   #:close-persistence)
 
   ;; Quorum policy (SW4-001), matching the runtime-neutral Python contract
   (:export

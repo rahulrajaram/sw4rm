@@ -4,7 +4,7 @@
 ;;;;   1. Registering a tool provider with the Connector Service
 ;;;;   2. Executing a unary tool call
 ;;;;   3. Executing a streaming tool call with a frame handler
-;;;;   4. Cancelling an in-flight tool call
+;;;;   4. Asking to cancel a tool call
 ;;;;
 ;;;; Prerequisites:
 ;;;;   - Quicklisp installed (https://www.quicklisp.org/)
@@ -165,7 +165,8 @@
 
 (format t ";;   Cancelling call-id: ~A~%" *stream-call-id*)
 
-;; Cancellation is best effort.
+;; Cancellation is best effort. This call has already ended, so there is nothing left
+;; to stop. To cancel a running call, do this before WAIT-FOR-STREAM returns.
 (handler-case
     (format t ";;   Answer: ~S~%" (cancel-tool-call *tool-client* *stream-call-id*))
   (rpc-error (e)

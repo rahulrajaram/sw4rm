@@ -336,6 +336,35 @@
   "The *grpc-available* flag is either T or NIL."
   (is (typep sw4rm-sdk:*grpc-available* 'boolean)))
 
+#+sbcl
+(test an-interrupt-after-the-last-event-does-not-hang
+  "The batch is over once its event was taken, so the cleanup must not wait for it."
+  (let* ((names '(sw4rm-sdk::%grpc-call-start-batch sw4rm-sdk::%grpc-cq-next
+                  sw4rm-sdk::%grpc-call-cancel sw4rm-sdk::gpr-deadline-from-ms
+                  sw4rm-sdk::gpr-inf-future))
+         (saved (mapcar #'fdefinition names))
+         (waits 0))
+    (unwind-protect
+         (progn
+           (dolist (name names)
+             (setf (fdefinition name) (constantly 0)))
+           (setf (fdefinition 'sw4rm-sdk::%grpc-cq-next)
+                 (lambda (&rest arguments)
+                   (declare (ignore arguments))
+                   (when (= 1 (incf waits))
+                     ;; Runs as soon as interrupts are allowed again.
+                     (sb-thread:interrupt-thread sb-thread:*current-thread*
+                                                 (lambda () (throw 'interrupted :interrupted))))
+                   (list 'sw4rm-sdk::type sw4rm-sdk::+grpc-op-complete+
+                         'sw4rm-sdk::success 1)))
+           (is (eq :interrupted
+                   (catch 'interrupted
+                     (sw4rm-sdk::%run-grpc-batch (cffi:null-pointer) (cffi:null-pointer)
+                                                 (cffi:null-pointer) 1))))
+           (is (= 1 waits)))
+      (loop for name in names for function in saved
+            do (setf (fdefinition name) function)))))
+
 (test grpc-status-mapping
   "signal-grpc-status signals correct condition types."
   ;; OK should not signal

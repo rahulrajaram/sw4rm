@@ -121,7 +121,8 @@ Returns:
   A plist (:content ... :model ... :usage ...).
 
 Signals:
-  llm-error: If the response cannot be parsed or has no choices."
+  llm-error: If the response cannot be parsed or has no choices, or if it reached
+             the token limit before the model wrote any text."
   (let* ((parsed (%llm-parse-json "Groq" body))
          (choices (getf parsed :|choices|))
          (model (getf parsed :|model|)))
@@ -135,6 +136,9 @@ Signals:
            (usage (when usage-data
                     (list :input-tokens (or (getf usage-data :|prompt_tokens|) 0)
                           :output-tokens (or (getf usage-data :|completion_tokens|) 0)))))
+      (when (and (equal (getf choice :|finish_reason|) "length") (string= content ""))
+        (error 'llm-error
+               :message "Groq reached max_tokens before it wrote any text. Raise :max-tokens"))
       (make-llm-response :content content
                          :model (or model "unknown")
                          :usage usage))))

@@ -476,11 +476,16 @@ or a debugger break, would leave its locks held and abort the process."
   #+sbcl `(sb-sys:without-interrupts ,@body)
   #-sbcl `(progn ,@body))
 
-(defun %next-grpc-event (cq)
-  "Wait for the next event of CQ. Interrupts can run every 100 milliseconds."
+(defun %next-grpc-event (cq received)
+  "Wait for the next event of CQ. Interrupts can run every 100 milliseconds.
+Call RECEIVED before one can run after the event was taken from the queue."
   (loop
     (let ((event (%without-interrupts
-                   (%grpc-cq-next cq (gpr-deadline-from-ms 100) (cffi:null-pointer)))))
+                   (let ((event (%grpc-cq-next cq (gpr-deadline-from-ms 100)
+                                               (cffi:null-pointer))))
+                     (unless (= (getf event 'type) +grpc-queue-timeout+)
+                       (funcall received))
+                     event))))
       (unless (= (getf event 'type) +grpc-queue-timeout+)
         (return event)))))
 
@@ -496,8 +501,7 @@ or a debugger break, would leave its locks held and abort the process."
                  (error 'grpc-call-error :call-function 'grpc_call_start_batch
                                          :call-status status))
                (setf pending t)))
-           (let ((event (%next-grpc-event cq)))
-             (setf pending nil)
+           (let ((event (%next-grpc-event cq (lambda () (setf pending nil)))))
              (unless (= (getf event 'type) +grpc-op-complete+)
                (error 'grpc-call-error :call-function 'grpc_completion_queue_next
                                        :call-status (getf event 'type)))

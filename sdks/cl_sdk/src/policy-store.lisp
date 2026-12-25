@@ -316,12 +316,14 @@ The cache changes only after the save. A new file has mode 0600."
 
    Returns:
      The policy-id"
-  (unless (policy-policy-id policy)
-    (setf (policy-policy-id policy)
-          (format nil "policy-~A-~A" (get-universal-time) (random 1000000))))
-  (setf (policy-updated-at policy) (get-universal-time))
   (%update-policies store
                     (lambda (table)
+                      ;; Under the lock: two threads must not both make an ID.
+                      (unless (policy-policy-id policy)
+                        (setf (policy-policy-id policy)
+                              (format nil "policy-~A-~A" (get-universal-time)
+                                      (random 1000000))))
+                      (setf (policy-updated-at policy) (get-universal-time))
                       (setf (gethash (policy-policy-id policy) table) policy)
                       (policy-policy-id policy))))
 

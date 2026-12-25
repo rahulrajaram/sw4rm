@@ -709,6 +709,7 @@
       (save-records backend '(1))
       (is (search "Another process is writing" (%run-lisp save)))
       (is (equal '(1) (load-records backend)))
+      (is (eq :external (nth-value 1 (find-symbol "CLOSE-PERSISTENCE" :sw4rm-sdk))))
       (close-persistence backend)
       (%run-lisp save)
       (is (equal '(2) (load-records backend))))))
@@ -2728,6 +2729,19 @@
     (let ((store (make-json-file-policy-store path)))
       (is (string= "first" (policy-name (get-policy store "a"))))
       (is (null (get-policy store "b"))))))
+
+(test a-policy-gets-its-id-under-the-lock
+  "Two threads that save the same new policy must not each give it an ID."
+  (with-policy-file (path)
+    (let ((store (make-json-file-policy-store path))
+          (policy (create-policy :name "p"))
+          (thread nil))
+      (setf (sw4rm-sdk::policy-policy-id policy) nil)
+      (bt:with-lock-held ((sw4rm-sdk::store-lock store))
+        (setf thread (bt:make-thread (lambda () (set-policy store policy))))
+        (sleep 0.2)
+        (is (null (sw4rm-sdk::policy-policy-id policy))))
+      (is (equal (bt:join-thread thread) (sw4rm-sdk::policy-policy-id policy))))))
 
 (test damaged-policy-file-is-reported-and-left-alone
   (dolist (damaged '("" "[{\"policyId\":\"a\"" "[{\"name\":\"a\"}]" "[] trailing" "5" "[1]"))

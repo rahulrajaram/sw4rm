@@ -140,7 +140,10 @@ Signals:
          (content-blocks (getf parsed :|content|))
          (stop-reason (getf parsed :|stop_reason|))
          (usage-data (getf parsed :|usage|)))
-    (unless (listp content-blocks)
+    ;; An empty array is NIL too, so look for the field itself.
+    (unless (and (loop for key in parsed by #'cddr thereis (eq key :|content|))
+                 (listp content-blocks)
+                 (every #'listp content-blocks))
       (error 'llm-error :message "Anthropic sent a reply without content blocks"))
     ;; Extract text from content blocks
     (let* ((text-parts

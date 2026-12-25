@@ -652,6 +652,9 @@ status, a body and optionally a list of header lines."
 (test broken-llm-replies-are-errors
   "A cut, malformed or empty reply is never a short success."
   (dolist (body (list "" "{" "<html>" "[]" "{}" "{\"content\":\"text\"}"
+                      "{\"model\":\"m\",\"stop_reason\":\"end_turn\"}"
+                      "{\"content\":{\"type\":\"text\",\"text\":\"x\"}}"
+                      "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"\"}}]}"
                       (subseq *claude-reply* 0 60)
                       "{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}]}"))
     (with-http-server (url requests 200 body)

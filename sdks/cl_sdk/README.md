@@ -75,13 +75,13 @@ restarts, and ends cleanly on Ctrl-C:
 ```
 
 - An envelope has no recipient field. The reference router delivers each message to
-  every agent that has a stream, except the sender. Each agent has to skip the
+  every agent that has opened a stream, except the sender. Each agent has to skip the
   messages for others, and to acknowledge them, as above.
 - Call `ack-delivery` only after the side effect completes. If the handler signals an
   error, the SDK warns, leaves the message unacknowledged and goes on with the next one.
 - The reference router delivers an unacknowledged message again after its lease, 30
-  seconds by default, or on a new stream. A handler that takes longer sees the message
-  again while it still runs. `:recorded nil` means that the delivery was already
+  seconds by default, or on a new stream. A handler that takes longer gets the message
+  again after it returns. `:recorded nil` means that the delivery was already
   released or is unknown.
 - A router older than 0.7.0 has no `AckDelivery`. The call signals `rpc-error` with
   the status `UNIMPLEMENTED`; upgrade the router first.
@@ -121,7 +121,9 @@ without a platform-specific sync API.
 
 - One process at a time may write a namespace of `json-file-persistence`. A second one
   gets `persistence-error`. The secret and policy files accept several writers.
-- New files can only be read by their owner. A damaged file is an error and stays as it is.
+  Only SBCL has these locks. On another implementation, use a file from one process.
+- On SBCL, new files can only be read by their owner. Elsewhere, persistence and
+  policy files get the default permissions. A damaged file is an error and stays as it is.
 - Property lists and structures, such as activity entries, come back as association lists.
 - SDK 0.6.0 wrote characters above U+FFFF, such as emoji, in a form that JSON reads as
   other characters. If such a file has two possible readings, loading it is an error
@@ -199,8 +201,9 @@ this sender in another:
       (format t "Refused: ~A~%" (getf answer :reason))))
 ```
 
-A refused message is a normal return, so check `:accepted`. If no agent has a stream,
-the router refuses the message.
+A refused message is a normal return, so check `:accepted`. The router refuses the
+message if it knows no agent but the sender. It knows an agent from its first stream
+on, and keeps messages for it while it has none.
 
 ## Examples
 
@@ -343,7 +346,7 @@ All LLM conditions inherit from `sw4rm-error` and integrate with `with-sw4rm-err
 
 | Condition | Signaled when |
 |---|---|
-| `llm-error` | Base condition for any LLM API failure, a redirect and an incomplete answer included |
+| `llm-error` | Base condition for any LLM API failure, a redirect and an answer that was cut before any text included |
 | `llm-authentication-error` | Invalid/missing API key, billing issues (401, 402, 403) |
 | `llm-rate-limit-error` | Rate limit exceeded (HTTP 429) |
 | `llm-timeout-error` | Request or rate-limiter wait timed out (408, 504) |
