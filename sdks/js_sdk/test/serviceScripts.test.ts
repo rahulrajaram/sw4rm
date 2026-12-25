@@ -104,6 +104,27 @@ describe.skipIf(process.platform === 'win32' || !fs.existsSync(path.join(scripts
       expect(await Promise.all(ports.map(listens))).toEqual(ports.map(() => false));
     });
 
+    it('fail when two services have the same port', async () => {
+      const [registry, scheduler] = await freePorts(2);
+      const result = await script('start_services.sh', {
+        REGISTRY_PORT: String(registry), ROUTER_PORT: String(registry), SCHEDULER_PORT: String(scheduler) });
+      expect(result.code).toBe(1);
+      expect(await listens(registry)).toBe(false);
+    });
+
+    it.skipIf(!Object.values(os.networkInterfaces()).flat().some((each) => each?.address === '::1'))(
+      'accept an IPv6 address in brackets', async () => {
+        const [registry, router, scheduler] = await freePorts(3);
+        const stack = {
+          REFERENCE_BIND_HOST: '[::1]', REGISTRY_PORT: String(registry), ROUTER_PORT: String(router),
+          SCHEDULER_PORT: String(scheduler), REGISTRY_HOST: '[::1]', ROUTER_HOST: '[::1]' };
+        try {
+          expect(await script('start_services.sh', stack)).toMatchObject({ code: 0 });
+        } finally {
+          await script('stop_services.sh', stack);
+        }
+      });
+
     it('fail when a service cannot start, and leave nothing running', async () => {
       const [registry] = await freePorts(1);
       const result = await script('start_services.sh', {

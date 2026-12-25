@@ -70,7 +70,15 @@ stop_all() {
 # start_service NAME SOURCE PORT PIDFILE: start a service and wait until it listens
 start_service() {
   local name="$1" port="$3" pid host="${REFERENCE_BIND_HOST:-127.0.0.1}" _attempt
-  case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::|'[::]') host=::1 ;; esac
+  host="${host#[}"
+  host="${host%]}" # Bash wants an IPv6 address without brackets.
+  case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::) host=::1 ;; esac
+  # Again, because a service started just now may have the same port.
+  if ! check_port_free "$port"; then
+    echo "The $name cannot start: port $port is busy." >&2
+    stop_all
+    exit 1
+  fi
   # Not through npx: a signal to npx does not reach the service.
   node --import tsx "$2" &
   pid=$!
