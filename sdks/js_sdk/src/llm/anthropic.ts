@@ -191,8 +191,9 @@ export class AnthropicClient implements LlmClient {
         return;
       }
       if (event?.['type'] === 'error') {
-        const message = (event['error'] as JsonObject | undefined)?.['message'];
-        throw this.mapError(200, event, String(message ?? 'the stream reported an error'));
+        const { type, message } = (event['error'] ?? {}) as JsonObject;
+        throw this.mapError(
+          type === 'rate_limit_error' ? 429 : 200, event, String(message ?? 'the stream reported an error'));
       }
       const text = event && textFromDelta(event);
       if (text) yield text;

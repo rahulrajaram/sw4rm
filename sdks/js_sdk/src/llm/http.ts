@@ -114,7 +114,9 @@ async function open(request: LlmHttpRequest, exchange: Exchange): Promise<Respon
     );
   }
   if (!response.ok) {
-    const { body, message } = parseError(await response.text(), response.statusText);
+    // The status counts, even if the rest of the answer is lost.
+    const text = await response.text().catch(() => '');
+    const { body, message } = parseError(text, response.statusText);
     throw request.mapError(response.status, body, message);
   }
   return response;
@@ -135,8 +137,8 @@ export async function postJson(request: LlmHttpRequest): Promise<JsonObject> {
 
 function parseError(text: string, fallback: string): { body: JsonObject | null; message: string } {
   const body = parseObject(text);
-  const error = body?.['error'] as JsonObject | undefined;
-  return { body, message: (error?.['message'] as string) ?? fallback };
+  const message = (body?.['error'] as JsonObject | undefined)?.['message'];
+  return { body, message: typeof message === 'string' ? message : fallback };
 }
 
 /**

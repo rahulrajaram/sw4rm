@@ -297,28 +297,18 @@ describe('createLlmClient', () => {
 
   it('groq factory throws without API key', () => {
     delete process.env['GROQ_API_KEY'];
-    const origLoad = GroqClient.loadKeyFile;
-    GroqClient.loadKeyFile = () => null;
-    try {
-      expect(() => createLlmClient({ clientType: 'groq' })).toThrow(
-        LlmAuthenticationError,
-      );
-    } finally {
-      GroqClient.loadKeyFile = origLoad;
-    }
+    process.env['HOME'] = '/nonexistent'; // No key file there.
+    expect(() => createLlmClient({ clientType: 'groq' })).toThrow(
+      LlmAuthenticationError,
+    );
   });
 
   it('anthropic factory throws without API key', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    const origLoad = AnthropicClient.loadKeyFile;
-    AnthropicClient.loadKeyFile = () => null;
-    try {
-      expect(() => createLlmClient({ clientType: 'anthropic' })).toThrow(
-        LlmAuthenticationError,
-      );
-    } finally {
-      AnthropicClient.loadKeyFile = origLoad;
-    }
+    process.env['HOME'] = '/nonexistent'; // No key file there.
+    expect(() => createLlmClient({ clientType: 'anthropic' })).toThrow(
+      LlmAuthenticationError,
+    );
   });
 });
 
@@ -353,15 +343,9 @@ describe('GroqClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['GROQ_API_KEY'];
-    // Mock loadKeyFile to return null (no ~/.groq file)
-    const origLoad = GroqClient.loadKeyFile;
-    GroqClient.loadKeyFile = () => null;
-    try {
-      expect(() => new GroqClient()).toThrow(LlmAuthenticationError);
-      expect(() => new GroqClient()).toThrow(/No Groq API key/);
-    } finally {
-      GroqClient.loadKeyFile = origLoad;
-    }
+    process.env['HOME'] = '/nonexistent'; // No key file there.
+    expect(() => new GroqClient()).toThrow(LlmAuthenticationError);
+    expect(() => new GroqClient()).toThrow(/No Groq API key/);
   });
 
   it('uses default model when none specified', () => {
@@ -424,14 +408,9 @@ describe('AnthropicClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    const origLoad = AnthropicClient.loadKeyFile;
-    AnthropicClient.loadKeyFile = () => null;
-    try {
-      expect(() => new AnthropicClient()).toThrow(LlmAuthenticationError);
-      expect(() => new AnthropicClient()).toThrow(/No Anthropic API key/);
-    } finally {
-      AnthropicClient.loadKeyFile = origLoad;
-    }
+    process.env['HOME'] = '/nonexistent'; // No key file there.
+    expect(() => new AnthropicClient()).toThrow(LlmAuthenticationError);
+    expect(() => new AnthropicClient()).toThrow(/No Anthropic API key/);
   });
 
   it('uses default model when none specified', () => {
