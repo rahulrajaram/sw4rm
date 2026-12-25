@@ -78,9 +78,14 @@ def test_state_is_on_a_volume_that_the_service_user_can_write():
     assert not [key for key in off if key[0] == "PersistentVolumeClaim"]
 
 
-def test_more_than_one_replica_is_refused():
-    result = helm("template", [*REPOSITORIES, "services.router.replicas=2"])
+@pytest.mark.parametrize("count", [0, 2])
+def test_any_other_number_of_replicas_is_refused(count):
+    result = helm("template", [*REPOSITORIES, f"services.router.replicas={count}"])
     assert result.returncode and "only one replica" in result.stderr
+
+
+def test_an_empty_environment_is_allowed():
+    assert "ROUTER_PORT" in environment(render("env=null", "services.router.env=null"), "router")
 
 
 def test_every_other_value_changes_the_result():

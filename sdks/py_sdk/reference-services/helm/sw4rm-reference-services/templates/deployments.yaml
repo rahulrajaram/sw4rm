@@ -1,7 +1,7 @@
 {{- $fullname := include "sw4rm-reference-services.fullname" . }}
 {{- range $name, $svc := .Values.services }}
 {{- if $svc.enabled }}
-{{- if ne (int (default 1 $svc.replicas)) 1 }}
+{{- if and (not (kindIs "invalid" $svc.replicas)) (ne (int $svc.replicas) 1) }}
 {{- fail (printf "services.%s.replicas: only one replica is supported, because each service keeps its state in one SQLite file" $name) }}
 {{- end }}
 ---
@@ -70,7 +70,7 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- range concat $.Values.env $svc.env }}
+            {{- range concat (default list $.Values.env) (default list $svc.env) }}
             - name: {{ .name }}
               value: {{ .value | quote }}
             {{- end }}
