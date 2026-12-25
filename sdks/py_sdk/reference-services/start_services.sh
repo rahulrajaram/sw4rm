@@ -99,7 +99,7 @@ stop_all() {
 # start_service NAME PORT PIDFILE: start a service and wait until it answers
 start_service() {
   local name="$1" port="$2" pid host="${REFERENCE_BIND_HOST:-127.0.0.1}" _attempt
-  case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::|'[::]') host='[::1]' ;; esac
+  case "$host" in 0.0.0.0) host=127.0.0.1 ;; ::|'[::]') host='[::1]' ;; [!\[]*:*) host="[$host]" ;; esac
   "$PYTHON" "hive/${name}_service.py" &
   pid=$!
   PIDS+=("$pid")

@@ -126,6 +126,16 @@ def test_the_scripts_start_and_stop_their_own_services_only(scripts, start) -> N
     assert "Nothing to stop" in scripts("stop_services.sh").stdout
 
 
+def test_the_services_start_on_an_ipv6_address(scripts) -> None:
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        pytest.skip("no IPv6 here")
+    done = scripts("start_services.sh", "--no-wait", REFERENCE_BIND_HOST="::1")
+    assert done.returncode == 0 and "Started." in done.stdout, done.stdout
+
+
 def test_a_service_that_fails_stops_the_start(scripts, tmp_path) -> None:
     (tmp_path / "file").write_text("")
     done = scripts("start_services.sh", "--no-wait", ROUTER_DB_PATH=str(tmp_path / "file" / "db"))
