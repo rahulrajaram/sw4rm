@@ -8,6 +8,7 @@ This serves .well-known/agent.json and JSON-RPC 2.0 over HTTP (port 8080).
 """
 
 import argparse
+import contextlib
 import hmac
 import ipaddress
 import json
@@ -18,6 +19,7 @@ import re
 import signal
 import socket
 import threading
+from collections.abc import Iterator
 from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import NamedTuple
@@ -688,19 +690,24 @@ class _RemovedPort(argparse.Action):
         )
 
 
-def _catch_stop_signals() -> socket.socket:
-    """Return a socket that has something to read once SIGINT or SIGTERM came.
+@contextlib.contextmanager
+def _catch_stop_signals() -> Iterator[socket.socket]:
+    """Give a socket that has something to read once SIGINT or SIGTERM came.
 
     A Python handler that sets an Event or fills a queue is not enough: it only
     runs once the main thread is awake, and a signal just before the wait does
     not wake it. The system writes to this socket whenever the signal comes.
     """
     reader, writer = socket.socketpair()
-    writer.setblocking(False)
-    signal.set_wakeup_fd(writer.detach())
-    for number in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(number, lambda signum, frame: None)
-    return reader
+    with reader, writer:
+        writer.setblocking(False)
+        signal.set_wakeup_fd(writer.fileno())
+        try:
+            for number in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(number, lambda signum, frame: None)
+            yield reader
+        finally:
+            signal.set_wakeup_fd(-1)
 
 
 def main():
@@ -738,26 +745,25 @@ def main():
     )
 
     # Before the first request, so that an early signal also ends cleanly.
-    stop = _catch_stop_signals()
+    with _catch_stop_signals() as stop:
+        try:
+            adapter, http_server = serve(
+                http_port=args.http_port,
+                http_host=args.http_host,
+                registry_addr=args.registry,
+                router_addr=args.router,
+                scheduler_addr=args.scheduler,
+                gateway_url=args.public_url,
+                ack_timeout=args.ack_timeout,
+                task_timeout=args.task_timeout,
+            )
+        except ValueError as error:  # A setting is wrong; a traceback would not help.
+            raise SystemExit(f"Error: {error}") from None
 
-    try:
-        adapter, http_server = serve(
-            http_port=args.http_port,
-            http_host=args.http_host,
-            registry_addr=args.registry,
-            router_addr=args.router,
-            scheduler_addr=args.scheduler,
-            gateway_url=args.public_url,
-            ack_timeout=args.ack_timeout,
-            task_timeout=args.task_timeout,
-        )
-    except ValueError as error:  # A setting is wrong; a traceback would not help.
-        raise SystemExit(f"Error: {error}") from None
-
-    stop.recv(1)
-    logger.info("Shutting down A2A gateway...")
-    http_server.shutdown()
-    http_server.server_close()
+        stop.recv(1)
+        logger.info("Shutting down A2A gateway...")
+        http_server.shutdown()
+        http_server.server_close()
 
 
 if __name__ == "__main__":

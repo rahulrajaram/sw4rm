@@ -80,8 +80,10 @@ class AnthropicClient(ProviderClient):
             ) from e
 
         super().__init__(anthropic, key, timeout)
+        # No timeout here: ProviderClient has the only one. If both ended at the same
+        # moment, the SDK could take our cancellation for its own timeout and retry.
         self._client = anthropic.AsyncAnthropic(
-            api_key=key, timeout=timeout, http_client=http_client(anthropic)
+            api_key=key, timeout=None, http_client=http_client(anthropic)
         )
 
     @staticmethod

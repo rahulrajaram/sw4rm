@@ -267,6 +267,7 @@ async def test_timeout_covers_the_retries(provider, streaming, serve, client_for
     finally:
         release.set()
     # Each of the three attempts may take 1.5 s if they do not share the timeout.
+    assert client._client.timeout is None  # Two that end together can cancel each other.
     assert time.monotonic() - started < 4.4
 
 

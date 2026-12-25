@@ -75,8 +75,10 @@ class GroqClient(ProviderClient):
             ) from e
 
         super().__init__(groq, key, timeout)
+        # No timeout here: ProviderClient has the only one. If both ended at the same
+        # moment, the SDK could take our cancellation for its own timeout and retry.
         self._client = groq.AsyncGroq(
-            api_key=key, timeout=timeout, http_client=http_client(groq)
+            api_key=key, timeout=None, http_client=http_client(groq)
         )
 
     @staticmethod
