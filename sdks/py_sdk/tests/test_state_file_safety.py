@@ -298,3 +298,81 @@ def test_a_copy_of_both_files_loads(tmp_path):
     shutil.copy(path, tmp_path / "copy")
     shutil.copy(journal, tmp_path / "copy.journal")
     assert _ids(_buffer(JSONFilePersistence, tmp_path / "copy")) == ["m1", "m2", "m3", "m4"]
+
+
+AFTER_FORK = """
+import os, sys
+from sw4rm.activity_buffer import PersistentActivityBuffer
+from sw4rm import persistence
+
+store = getattr(persistence, sys.argv[2])(sys.argv[1])
+buffer = PersistentActivityBuffer(persistence=store)
+buffer.record_outgoing({"message_id": "parent"})
+buffer.flush()
+getattr(store, "close", int)()  # SQLite connections do not survive a fork
+read_end, write_end = os.pipe()
+if os.fork():
+    os._exit(0)
+os.close(write_end)
+os.read(read_end, 1)  # returns when the parent has ended
+for number in (1, 2):
+    buffer._save_all = sys.argv[3] == "everything"
+    buffer.record_outgoing({"message_id": f"child{number}"})
+    buffer.flush()
+print("saved", flush=True)
+sys.stdin.read()
+"""
+
+
+@posix
+@pytest.mark.parametrize("what", ["everything", "changes"])
+def test_a_forked_child_that_saves_claims_the_file(backend, tmp_path, what):
+    path = tmp_path / "activity"
+    process = subprocess.Popen(
+        [sys.executable, "-c", AFTER_FORK, str(path), backend.__name__, what],
+        env={**os.environ, "PYTHONPATH": SDK}, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    )
+    try:
+        assert "saved\n" in process.stdout
+        with pytest.raises(BlockingIOError):
+            _buffer(backend, path)
+    finally:
+        process.stdin.close()  # ends the child
+        assert process.stdout.read() == ""
+        process.stdout.close()
+        process.wait()
+    assert _ids(_buffer(backend, path)) == ["parent", "child1", "child2"]
+
+
+@posix
+def test_a_failed_save_keeps_the_claim(tmp_path, other_process, monkeypatch):
+    path = tmp_path / "activity.json"
+    buffer = _buffer(JSONFilePersistence, path)
+    _record(buffer, "m1")
+
+    def refuse(*args):
+        raise OSError("no rename")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "replace", refuse)
+        buffer._save_all = True
+        with pytest.raises(OSError, match="no rename"):
+            _record(buffer, "m2")
+    assert other_process(path, JSONFilePersistence)("start").startswith("BlockingIOError")
+    _record(buffer, "m3")
+    assert _ids(_buffer(JSONFilePersistence, path)) == ["m1", "m2", "m3"]
+
+
+def test_a_cleared_store_does_not_replace_a_file_made_since(tmp_path):
+    path = tmp_path / "activity.json"
+    buffer = _buffer(JSONFilePersistence, path)
+    _record(buffer, "m1")
+    buffer._persistence.clear()
+    path.write_text("somebody else's")
+    with pytest.raises(FileExistsError):
+        _record(buffer, "m2")
+    assert path.read_text() == "somebody else's"
+    path.unlink()
+    buffer.flush()
+    assert _ids(_buffer(JSONFilePersistence, path)) == ["m1", "m2"]

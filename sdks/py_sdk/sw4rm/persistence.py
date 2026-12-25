@@ -233,6 +233,7 @@ class JSONFilePersistence:
         put = [_encode_record(record) for record in changed]
         for record in put:
             _decode_record(record)
+        self._owner.claim()  # A forked child does not have the parent's claim.
         try:
             if _file_state(self.file_path.stat()) != self._snapshot:
                 return False  # Loading would ignore a log that extends another file.
@@ -297,6 +298,9 @@ class JSONFilePersistence:
         # Either file alone could bring old records back or look like damage.
         self.save_records({}, [])
         self.file_path.unlink(missing_ok=True)
+        self._journal.stop()
+        self._snapshot = None
+        self._was_missing = True
 
     def _set_aside(self) -> Path:
         """Keep the damaged files under another name, which is returned."""

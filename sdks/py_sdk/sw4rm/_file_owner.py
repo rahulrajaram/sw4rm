@@ -19,22 +19,22 @@ logger = logging.getLogger(__name__)
 
 _Identity = Tuple[int, int]
 
-# The locks of this process: file -> [descriptor that has the lock, owners].
-_held: Dict[_Identity, List[int]] = {}
+_Entry = List[int]  # [descriptor that has the lock, owners]
+
+# The locks of this process.
+_held: Dict[_Identity, _Entry] = {}
 _guard = threading.RLock()  # A finalizer can run while this thread holds it.
 
 
-def _drop(files: List[_Identity]) -> None:
+def _drop(files: List[Tuple[_Identity, _Entry]]) -> None:
     with _guard:
         while files:
-            entry = _held.get(files.pop())
-            if entry is None:
-                continue
+            identity, entry = files.pop()
+            if _held.get(identity) is not entry:
+                continue  # It was the parent's, before a fork.
             entry[1] -= 1
             if entry[1] == 0:
-                for identity, other in list(_held.items()):
-                    if other is entry:
-                        del _held[identity]
+                del _held[identity]
                 os.close(entry[0])
 
 
@@ -63,7 +63,8 @@ class FileOwner:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._files: List[_Identity] = []  # at most one
+        # The file at the path, and during a save also the one that replaces it.
+        self._files: List[Tuple[_Identity, _Entry]] = []
         self._release = weakref.finalize(self, _drop, self._files)
 
     def claim(self) -> None:
@@ -75,8 +76,6 @@ class FileOwner:
             with _guard:
                 try:
                     found = _identity(os.stat(self._path))
-                    if found in self._files and found in _held:
-                        return
                     if found not in _held:
                         fd = os.open(self._path, os.O_RDONLY)
                         try:
@@ -89,6 +88,8 @@ class FileOwner:
                             if fd >= 0:
                                 os.close(fd)
                     self._own(found)
+                    self._files[:], others = self._files[-1:], self._files[:-1]
+                    _drop(others)
                     # Another process may have replaced it just before the lock.
                     if _identity(os.stat(self._path)) == found:
                         return
@@ -96,7 +97,11 @@ class FileOwner:
                     return
 
     def claim_new(self, fd: int) -> None:
-        """Claim the open file ``fd``, which is about to be moved to the path."""
+        """Claim the open file ``fd``, which is about to be moved to the path.
+
+        The file now there stays claimed until the next claim(), because the move
+        can fail.
+        """
         if fcntl is None:
             return
         with _guard:
@@ -111,10 +116,9 @@ class FileOwner:
             self._own(found)
 
     def _own(self, found: _Identity) -> None:
-        _held[found][1] += 1
-        earlier = self._files[:]
-        self._files[:] = [found]
-        _drop(earlier)
+        entry = _held[found]
+        entry[1] += 1
+        self._files.append((found, entry))
 
     def _lock(self, fd: int) -> None:
         try:
