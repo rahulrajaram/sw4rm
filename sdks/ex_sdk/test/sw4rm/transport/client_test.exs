@@ -10,6 +10,7 @@ defmodule Sw4rm.Transport.ClientTest do
   alias Sw4rm.Proto.Router.{SendMessageRequest, SendMessageResponse, StreamItem, StreamRequest}
   alias Sw4rm.Proto.Tool.{ToolCall, ToolFrame, ToolService}
   alias Sw4rm.Test.GrpcPeer
+  alias Sw4rm.Transport.ChannelManager
 
   @router Sw4rm.Proto.Router.RouterService.Service
   @registry Sw4rm.Proto.Registry.RegistryService.Service
@@ -251,6 +252,24 @@ defmodule Sw4rm.Transport.ClientTest do
       assert {:error, %RPCUnavailable{}} = call.()
       GrpcPeer.start(@registry, handlers, port: peer.port)
       assert {:ok, %{ok: true}} = call.()
+    end
+
+    # The library can keep the process of a connection that broke while it sent.
+    test "a closed connection is replaced even if its process is alive" do
+      peer = GrpcPeer.start(@registry, %{heartbeat: fn _, _ -> %HeartbeatResponse{ok: true} end})
+      call = fn -> Registry.heartbeat(%HeartbeatRequest{}, endpoint: peer.address) end
+      assert {:ok, _} = call.()
+
+      {:ok, channel} = ChannelManager.get_channel(ChannelManager, peer.address)
+      {:ok, %{adapter_payload: %{conn_pid: pid}}} = GRPC.Client.Connection.pick_channel(channel)
+
+      :sys.replace_state(pid, fn state ->
+        {:ok, conn} = Mint.HTTP.close(state.conn)
+        %{state | conn: conn}
+      end)
+
+      assert Process.alive?(pid)
+      assert {:ok, _} = call.()
     end
 
     @tag :capture_log

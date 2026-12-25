@@ -10,9 +10,11 @@ defmodule Sw4rm.Transport.ChannelManager do
   """
   use GenServer
 
+  alias GRPC.Client.Adapters.Mint.ConnectionProcess
   alias Sw4rm.Transport.Address
 
   @connect_timeout 10_000
+  @probe_timeout 100
 
   # -- Client API --
 
@@ -53,6 +55,29 @@ defmodule Sw4rm.Transport.ChannelManager do
     with {:ok, target} <- Address.parse(endpoint) do
       call(server, {:reconnect, target}, timeout, endpoint)
     end
+  end
+
+  # The library ends the process of a connection that the service closed, but
+  # not always if the connection broke while it sent a request. Such a process
+  # refuses every call, so a failed call asks for it to be replaced.
+  @doc false
+  def drop_closed(server, endpoint, channel) do
+    with {:ok, target} <- Address.parse(endpoint),
+         {:ok, %{adapter_payload: %{conn_pid: pid}}} when is_pid(pid) <-
+           GRPC.Client.Connection.pick_channel(channel),
+         true <- closed?(pid) do
+      GenServer.cast(server, {:drop, target, channel.ref})
+    end
+
+    :ok
+  end
+
+  # Cancelling a request that does not exist does nothing on an open connection,
+  # and is an error on a closed one.
+  defp closed?(pid) do
+    match?({:error, _closed}, ConnectionProcess.cancel(pid, make_ref(), @probe_timeout))
+  catch
+    :exit, _reason -> false
   end
 
   @doc "Disconnect all channels."
@@ -123,6 +148,15 @@ defmodule Sw4rm.Transport.ChannelManager do
 
   def handle_call(:connected_endpoints, _from, s) do
     {:reply, for({target, channel} <- s.channels, live?(channel), do: target), s}
+  end
+
+  # Another call may have replaced the channel already.
+  @impl true
+  def handle_cast({:drop, target, ref}, s) do
+    case s.channels do
+      %{^target => %{ref: ^ref}} -> {:noreply, drop(s, target)}
+      _ -> {:noreply, s}
+    end
   end
 
   @impl true

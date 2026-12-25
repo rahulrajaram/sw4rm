@@ -114,7 +114,12 @@ defmodule Sw4rm.Transport.Client do
   defp attempt(call, endpoint, request, opts, deadline, timeout) do
     with {:ok, channel} <- channel(endpoint, opts, deadline),
          true <- time_left(deadline) != 0 do
-      invoke(call, endpoint, channel, request, deadline, timeout)
+      {result, _sent?} = outcome = invoke(call, endpoint, channel, request, deadline, timeout)
+
+      if match?({:error, _}, result),
+        do: ChannelManager.drop_closed(manager(opts), endpoint, channel)
+
+      outcome
     else
       false -> {{:error, timeout_error(call, endpoint, timeout)}, false}
       {:error, _reason} = error -> {error, false}
@@ -122,9 +127,10 @@ defmodule Sw4rm.Transport.Client do
   end
 
   defp channel(endpoint, opts, deadline) do
-    manager = Keyword.get(opts, :channel_manager, ChannelManager)
-    ChannelManager.get_channel(manager, endpoint, min(time_left(deadline), 10_000))
+    ChannelManager.get_channel(manager(opts), endpoint, min(time_left(deadline), 10_000))
   end
+
+  defp manager(opts), do: Keyword.get(opts, :channel_manager, ChannelManager)
 
   defp invoke({stub, _service, rpc_name} = call, endpoint, channel, request, deadline, timeout) do
     case apply(stub, rpc_name, [channel, request, [timeout: time_left(deadline)]]) do
