@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -242,7 +243,15 @@ async def test_errors_are_typed_and_hide_the_key(
     with pytest.raises(LLMError) as caught:
         await ask(client_for(provider, server), streaming)
     assert type(caught.value) is expected
-    assert KEY not in str(caught.value)
+    assert KEY not in "".join(traceback.format_exception(None, caught.value, caught.value.__traceback__))
+
+
+@pytest.mark.asyncio
+async def test_a_harmless_cause_is_kept(provider, serve, client_for):
+    server = serve(answer(400, {"error": {"type": "x", "message": "other"}}))
+    with pytest.raises(LLMError) as caught:
+        await ask(client_for(provider, server), False)
+    assert caught.value.__cause__.status_code == 400
 
 
 @both_ways

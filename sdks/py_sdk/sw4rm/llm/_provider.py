@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from typing import Any, AsyncIterator, Awaitable, Optional, TypeVar
 
 from sw4rm.llm.client import (
@@ -69,7 +70,7 @@ class ProviderClient(LLMClient):
         try:
             response = await asyncio.wait_for(send(), self.timeout)
         except Exception as e:
-            raise await self._translate(e) from e
+            raise await self._translate(e) from self._cause(e)
         finally:
             close = getattr(request, "close", None)
             if close is not None:
@@ -89,10 +90,15 @@ class ProviderClient(LLMClient):
                 except StopAsyncIteration:
                     return
                 except Exception as e:
-                    raise await self._translate(e) from e
+                    raise await self._translate(e) from self._cause(e)
                 yield event
         finally:
             await stream.close()
+
+    def _cause(self, error: Exception) -> Optional[Exception]:
+        """Return ``error``, or None if a traceback that shows it would show the key."""
+        shown = traceback.format_exception(type(error), error, error.__traceback__)
+        return None if self.api_key in "".join(shown) else error
 
     async def _translate(self, error: Exception) -> LLMError:
         """Turn a provider or network error into the documented type."""
