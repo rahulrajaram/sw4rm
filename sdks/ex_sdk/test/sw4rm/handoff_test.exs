@@ -106,6 +106,48 @@ defmodule Sw4rm.HandoffTest do
     end
   end
 
+  describe "refused calls" do
+    test "only an accepted handoff can be completed", %{ho: ho} do
+      make = fn ->
+        {:ok, id} = Handoff.request_handoff(ho, %{from_agent: "a1", to_agent: "a2"})
+        id
+      end
+
+      pending = make.()
+      {:ok, _} = Handoff.reject(ho, rejected = make.())
+      {:ok, _} = Handoff.accept(ho, completed = make.())
+      :ok = Handoff.complete(ho, completed, 1)
+
+      for {id, status} <- [{pending, :pending}, {rejected, :rejected}, {completed, :completed}] do
+        assert {:error, :not_accepted} = Handoff.complete(ho, id, 2)
+        assert Handoff.get(ho, id).status == status
+      end
+
+      assert Handoff.get(ho, completed).result == 1
+    end
+
+    test "an ID in use and a missing agent", %{ho: ho} do
+      request = %{from_agent: "a1", to_agent: "a2", handoff_id: "h"}
+      {:ok, "h"} = Handoff.request_handoff(ho, request)
+      assert {:error, :already_exists} = Handoff.request_handoff(ho, %{request | to_agent: "a3"})
+      assert Handoff.get(ho, "h").to_agent == "a2"
+
+      for bad <- [%{from_agent: "a1"}, %{from_agent: "a1", to_agent: ""}, %{to_agent: "a2"}] do
+        assert {:error, %Sw4rm.Error.Validation{}} = Handoff.request_handoff(ho, bad)
+      end
+    end
+
+    test "a cancelled handoff is not pending", %{ho: ho} do
+      request = %{from_agent: "a1", to_agent: "a2", correlation_id: "c"}
+      {:ok, _} = Handoff.request_handoff(ho, request)
+      # Children that form a circle.
+      Handoff.register_child(ho, "c", "d")
+      Handoff.register_child(ho, "d", "c")
+      assert {:ok, 2} = Handoff.cancel_delegation(ho, "c")
+      assert Handoff.get_pending(ho, "a2") == []
+    end
+  end
+
   describe "cancel_delegation/2" do
     test "cancels handoffs by correlation_id", %{ho: ho} do
       {:ok, id} =

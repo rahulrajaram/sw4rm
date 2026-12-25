@@ -90,6 +90,44 @@ defmodule Sw4rm.WorktreeStateTest do
     end
   end
 
+  describe "listed transitions" do
+    test "reject and revert need the state that they end", %{ws: ws} do
+      for call <- [&WorktreeState.reject_switch/1, &WorktreeState.revert_to_home/1] do
+        assert {:error, %Sw4rm.Error.Worktree{}} = call.(ws)
+        assert WorktreeState.current_state(ws) == :unbound
+      end
+
+      WorktreeState.bind(ws, "home", "r", "main")
+      WorktreeState.request_switch(ws, "other", "r", "b")
+      assert {:error, _} = WorktreeState.revert_to_home(ws)
+      WorktreeState.approve_switch(ws)
+      assert {:error, _} = WorktreeState.reject_switch(ws)
+      assert WorktreeState.current_state(ws) == :bound_non_home
+    end
+
+    test "a switch ends after its time" do
+      {:ok, ws} = WorktreeState.start_link(switch_ttl: 1)
+      WorktreeState.bind(ws, "home", "r", "main")
+      WorktreeState.request_switch(ws, "other", "r", "b")
+      WorktreeState.approve_switch(ws)
+      assert WorktreeState.get_current_binding(ws).worktree_id == "other"
+      Process.sleep(1_050)
+      assert WorktreeState.get_current_binding(ws).worktree_id == "home"
+      assert WorktreeState.current_state(ws) == :bound_home
+
+      assert {:ok, :switch_pending} = WorktreeState.request_switch(ws, "other", "r", "b")
+    end
+
+    test "a switch without a limit does not end" do
+      {:ok, ws} = WorktreeState.start_link(switch_ttl: 0)
+      WorktreeState.bind(ws, "home", "r", "main")
+      WorktreeState.request_switch(ws, "other", "r", "b")
+      WorktreeState.approve_switch(ws)
+      assert WorktreeState.get_current_binding(ws).expires_at == nil
+      assert WorktreeState.current_state(ws) == :bound_non_home
+    end
+  end
+
   describe "history/1" do
     test "records transitions", %{ws: ws} do
       WorktreeState.bind(ws, "wt-1", "repo-1", "main")

@@ -1,6 +1,8 @@
 defmodule Sw4rm.Interceptor do
   @moduledoc """
   Interceptor behaviour and chain for request/response processing.
+
+  You run a chain yourself. The service clients do not call interceptors.
   """
 
   @callback name() :: String.t()

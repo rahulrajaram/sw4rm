@@ -21,11 +21,12 @@ defmodule Sw4rm.RouterReferenceIntegrationTest do
       endpoint = "http://#{grpc_target}"
 
       try do
-        {:ok, channel} = GRPC.Stub.connect(grpc_target)
-        request = %Router.StreamRequest{agent_id: "consumer-1"}
+        {:ok, channel} = GRPC.Stub.connect(grpc_target, adapter: GRPC.Client.Adapters.Mint)
 
         {:ok, replies} =
-          Router.RouterService.Stub.stream_incoming(channel, request, timeout: 5_000)
+          Sw4rm.Clients.Router.stream_incoming(%Router.StreamRequest{agent_id: "consumer-1"},
+            endpoint: endpoint
+          )
 
         [{:ok, item}] = Enum.take(replies, 1)
 

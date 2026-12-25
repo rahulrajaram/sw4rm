@@ -2,6 +2,9 @@ defmodule Sw4rm.LLM.Factory do
   @moduledoc """
   Factory for creating LLM clients based on configuration.
 
+  **Without `:client_type` or `LLM_CLIENT_TYPE` you get the mock**, which returns
+  made-up text and calls no provider. The first such client logs a warning.
+
   Provides a single entry point for creating the appropriate LLM client
   based on explicit options or environment variables. This allows agent
   code to remain provider-agnostic.
@@ -60,16 +63,11 @@ defmodule Sw4rm.LLM.Factory do
   @spec create_llm_client(keyword()) ::
           {:ok, {module(), term()}} | {:error, term()}
   def create_llm_client(opts \\ []) do
-    client_type =
-      opts
-      |> Keyword.get(:client_type)
-      |> case do
-        nil -> System.get_env("LLM_CLIENT_TYPE") || "mock"
-        type -> type
-      end
-      |> String.downcase()
+    configured = Keyword.get(opts, :client_type) || Sw4rm.LLM.Http.env("LLM_CLIENT_TYPE")
+    if configured == nil, do: warn_about_mock()
+    client_type = String.downcase(to_string(configured || "mock"))
 
-    model = Keyword.get(opts, :model) || System.get_env("LLM_DEFAULT_MODEL")
+    model = Keyword.get(opts, :model) || Sw4rm.LLM.Http.env("LLM_DEFAULT_MODEL")
     remaining_opts = Keyword.drop(opts, [:client_type, :model])
 
     client_opts =
@@ -108,6 +106,19 @@ defmodule Sw4rm.LLM.Factory do
   def create_client(opts \\ []), do: create_llm_client(opts)
 
   # -- Private ---------------------------------------------------------------
+
+  defp warn_about_mock do
+    key = {__MODULE__, :warned_about_mock}
+
+    unless :persistent_term.get(key, false) do
+      :persistent_term.put(key, true)
+
+      Logger.warning(
+        "No LLM client type is set, so the mock answers with made-up text. " <>
+          "Set LLM_CLIENT_TYPE or :client_type to \"anthropic\", \"groq\" or \"mock\""
+      )
+    end
+  end
 
   defp create_groq(opts) do
     case Sw4rm.LLM.Groq.new(opts) do

@@ -3,8 +3,14 @@ defmodule Sw4rm.StateMachine do
   Agent lifecycle state machine per SW4RM spec S8.
 
   GenServer managing state transitions with before/after hooks and history.
+
+  A hook runs inside the state machine, so it cannot call it. A hook that fails is
+  logged and does not stop the transition. The state machine has no timers: the
+  application has to act on the state timeouts of the specification.
   """
   use GenServer
+
+  require Logger
 
   @type state ::
           :initializing
@@ -108,7 +114,7 @@ defmodule Sw4rm.StateMachine do
     if to_state in allowed do
       now = System.system_time(:second)
 
-      Enum.each(s.before_hooks, fn hook -> hook.(s.state, to_state, now, metadata) end)
+      run_hooks(s.before_hooks, [s.state, to_state, now, metadata])
 
       entry = %HistoryEntry{
         from_state: s.state,
@@ -121,7 +127,7 @@ defmodule Sw4rm.StateMachine do
 
       new_s = %{s | state: to_state, history: history}
 
-      Enum.each(s.after_hooks, fn hook -> hook.(s.state, to_state, now, metadata) end)
+      run_hooks(s.after_hooks, [s.state, to_state, now, metadata])
 
       {:reply, {:ok, to_state}, new_s}
     else
@@ -158,6 +164,17 @@ defmodule Sw4rm.StateMachine do
 
   def handle_call({:add_after_hook, hook}, _from, s) do
     {:reply, :ok, %{s | after_hooks: [hook | s.after_hooks]}}
+  end
+
+  defp run_hooks(hooks, args) do
+    Enum.each(hooks, fn hook ->
+      try do
+        apply(hook, args)
+      catch
+        kind, reason ->
+          Logger.error("a state hook failed: " <> Exception.format(kind, reason, __STACKTRACE__))
+      end
+    end)
   end
 
   # -- Pure helpers --

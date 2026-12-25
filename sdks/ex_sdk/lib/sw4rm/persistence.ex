@@ -52,9 +52,26 @@ defmodule Sw4rm.Persistence.InMemory do
 end
 
 defmodule Sw4rm.Persistence.JsonFile do
-  @moduledoc "JSON file-based persistence backend. GenServer for thread safety."
+  @moduledoc """
+  JSON file-based persistence backend. GenServer for thread safety.
+
+  Each namespace is the file `<namespace>.json` in `:base_directory` (default
+  `~/.sw4rm/`), which holds one JSON list as plain text. A new file is private to
+  its owner; an existing one keeps its permissions.
+
+  A save replaces the whole list. The old file stays if the save fails. Use a
+  directory from one process at a time: the last of two writers wins.
+
+  A file that is damaged, or that another version wrote, is an error for
+  `load_records/2` and for `save_records/3`, and stays as it is. The log names the
+  file. Repair or move it, or call `clear_records/2`, which deletes it.
+
+  Records come back as JSON has them, so atoms and map keys become strings.
+  """
   @behaviour Sw4rm.Persistence
   use GenServer
+
+  require Logger
 
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
@@ -62,78 +79,65 @@ defmodule Sw4rm.Persistence.JsonFile do
     GenServer.start_link(__MODULE__, base_dir, name: name)
   end
 
+  # The calls wait as long as the disk takes: the outcome of a save that is still
+  # running cannot be known.
+
   @impl Sw4rm.Persistence
-  def save_records(server, records, opts \\ []) do
-    GenServer.call(server, {:save, records, opts})
+  def save_records(server, records, opts \\ []) when is_list(records) do
+    with {:ok, file} <- file_name(opts),
+         {:ok, json} <- Jason.encode(records, pretty: true),
+         :ok <- GenServer.call(server, {:save, file, json}, :infinity) do
+      {:ok, length(records)}
+    end
   end
 
   @impl Sw4rm.Persistence
   def load_records(server, opts \\ []) do
-    GenServer.call(server, {:load, opts})
+    with {:ok, file} <- file_name(opts), do: GenServer.call(server, {:load, file}, :infinity)
   end
 
   @impl Sw4rm.Persistence
   def clear_records(server, opts \\ []) do
-    GenServer.call(server, {:clear, opts})
+    with {:ok, file} <- file_name(opts), do: GenServer.call(server, {:clear, file}, :infinity)
   end
 
-  def list_namespaces(server), do: GenServer.call(server, :list_namespaces)
+  def list_namespaces(server), do: GenServer.call(server, :list_namespaces, :infinity)
 
   # -- Callbacks --
 
   @impl true
   def init(base_dir) do
-    File.mkdir_p!(base_dir)
-    {:ok, %{base_dir: base_dir}}
-  end
-
-  @impl true
-  def handle_call({:save, records, opts}, _from, s) do
-    path = ns_path(s.base_dir, opts)
-
-    case Jason.encode(records, pretty: true) do
-      {:ok, json} ->
-        result = Sw4rm.DurableFile.write(path, json)
-
-        reply =
-          case result do
-            :ok -> {:ok, length(records)}
-            {:error, reason} -> {:error, reason}
-          end
-
-        {:reply, reply, s}
+    case File.mkdir_p(base_dir) do
+      :ok ->
+        {:ok, %{base_dir: base_dir}}
 
       {:error, reason} ->
-        {:reply, {:error, reason}, s}
+        {:stop, %File.Error{reason: reason, action: "make directory", path: base_dir}}
     end
   end
 
-  def handle_call({:load, opts}, _from, s) do
-    path = ns_path(s.base_dir, opts)
+  @impl true
+  def handle_call({:save, file, json}, _from, s) do
+    path = Path.join(s.base_dir, file)
 
     result =
-      case File.read(path) do
-        {:ok, content} -> Jason.decode(content)
-        {:error, :enoent} -> {:ok, []}
-        {:error, reason} -> {:error, reason}
-      end
+      with {:ok, _records} <- read(path), do: Sw4rm.DurableFile.write(path, json)
 
-    {:reply, result, s}
+    {:reply, logged(result, "save", path), s}
   end
 
-  def handle_call({:clear, opts}, _from, s) do
-    path = ns_path(s.base_dir, opts)
+  def handle_call({:load, file}, _from, s) do
+    path = Path.join(s.base_dir, file)
+    {:reply, logged(read(path), "load", path), s}
+  end
+
+  def handle_call({:clear, file}, _from, s) do
+    path = Path.join(s.base_dir, file)
 
     count =
-      case File.read(path) do
-        {:ok, content} ->
-          case Jason.decode(content) do
-            {:ok, records} -> length(records)
-            _ -> 0
-          end
-
-        _ ->
-          0
+      case read(path) do
+        {:ok, records} -> length(records)
+        {:error, _reason} -> 0
       end
 
     result =
@@ -143,7 +147,7 @@ defmodule Sw4rm.Persistence.JsonFile do
         {:error, reason} -> {:error, reason}
       end
 
-    reply = if result == :ok, do: {:ok, count}, else: result
+    reply = if result == :ok, do: {:ok, count}, else: logged(result, "delete", path)
     {:reply, reply, s}
   end
 
@@ -151,9 +155,7 @@ defmodule Sw4rm.Persistence.JsonFile do
     namespaces =
       case File.ls(s.base_dir) do
         {:ok, files} ->
-          files
-          |> Enum.filter(&String.ends_with?(&1, ".json"))
-          |> Enum.map(&String.trim_trailing(&1, ".json"))
+          for file <- files, String.ends_with?(file, ".json"), do: Path.rootname(file, ".json")
 
         _ ->
           []
@@ -162,8 +164,44 @@ defmodule Sw4rm.Persistence.JsonFile do
     {:reply, namespaces, s}
   end
 
-  defp ns_path(base_dir, opts) do
-    ns = Keyword.get(opts, :namespace, "default")
-    Path.join(base_dir, "#{ns}.json")
+  # -- Helpers --
+
+  defp read(path) do
+    with {:ok, content} <- File.read(path),
+         {:ok, records} when not is_list(records) <- Jason.decode(content) do
+      {:error, :corrupted}
+    else
+      {:error, :enoent} -> {:ok, []}
+      result -> result
+    end
+  end
+
+  defp logged({:error, reason} = error, action, path) do
+    text =
+      if reason == :corrupted or is_struct(reason, Jason.DecodeError),
+        do: "the file is damaged or another version wrote it",
+        else: :file.format_error(reason)
+
+    Logger.error("cannot #{action} #{path}: #{text}")
+    error
+  end
+
+  defp logged(result, _action, _path), do: result
+
+  # Every part has to be a name of its own, so that the file is inside the
+  # directory and no two namespaces share it.
+  defp file_name(opts) do
+    namespace = Keyword.get(opts, :namespace, "default")
+
+    if is_binary(namespace) and not String.contains?(namespace, <<0>>) and
+         Enum.all?(String.split(namespace, "/"), &(&1 not in ["", ".", ".."])) do
+      {:ok, namespace <> ".json"}
+    else
+      {:error,
+       Sw4rm.Error.Validation.exception(
+         message: "a namespace cannot leave the base directory, got: #{inspect(namespace)}",
+         field: "namespace"
+       )}
+    end
   end
 end

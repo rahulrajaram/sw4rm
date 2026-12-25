@@ -74,7 +74,8 @@ defmodule Sw4rm.LLM.RateLimiter do
 
   Blocks (via `:timer.sleep/1` loop) until tokens are available or the
   `max_wait_ms` deadline is exceeded. Returns `:ok` on success or
-  `{:error, :timeout}` if the deadline is reached.
+  `{:error, :timeout}` if the deadline is reached. A request that is larger than
+  the whole budget could never succeed and gets that error at once.
 
   When the limiter is disabled, returns `:ok` immediately.
   """
@@ -133,8 +134,18 @@ defmodule Sw4rm.LLM.RateLimiter do
       {:reply, :ok, state}
     else
       tokens_needed = max(estimated_tokens, state.config.min_tokens_per_request)
-      state = refill(state)
-      attempt_acquire(state, tokens_needed, from, System.monotonic_time(:millisecond))
+
+      if tokens_needed > state.base_tpm * state.config.burst_allowance do
+        Logger.warning(
+          "An LLM request of about #{tokens_needed} tokens is larger than the budget of " <>
+            "#{round(state.base_tpm)} tokens/min. Set LLM_RATE_LIMIT_TOKENS_PER_MIN"
+        )
+
+        {:reply, {:error, :timeout}, state}
+      else
+        state = refill(state)
+        attempt_acquire(state, tokens_needed, from, System.monotonic_time(:millisecond))
+      end
     end
   end
 
@@ -272,10 +283,20 @@ defmodule Sw4rm.LLM.RateLimiter do
     }
   end
 
+  # The application starts this process, so a bad value must not stop it.
   defp env_int(key, default) do
-    case System.get_env(key) do
-      nil -> default
-      val -> String.to_integer(val)
+    value = Sw4rm.LLM.Http.env(key)
+
+    case value && Integer.parse(value) do
+      nil ->
+        default
+
+      {number, ""} when number > 0 ->
+        number
+
+      _ ->
+        Logger.warning("#{key} is not a positive number, using #{default}")
+        default
     end
   end
 

@@ -21,8 +21,10 @@ defmodule Sw4rm.LLM.Client do
   All callbacks accept a keyword list with:
 
     * `:system_prompt` -- optional system prompt for context
-    * `:max_tokens`    -- maximum tokens to generate (default `4096`)
-    * `:temperature`   -- sampling temperature 0.0-2.0 (default `1.0`)
+    * `:max_tokens`    -- maximum tokens to generate (default `16000`; for
+      a model that thinks first, this includes the thinking)
+    * `:temperature`   -- sampling temperature. Without it, the provider decides;
+      some models refuse it
     * `:model`         -- override the client's default model
 
   ## Error tuples
@@ -31,8 +33,10 @@ defmodule Sw4rm.LLM.Client do
 
     * `{:authentication, message}` -- invalid or missing credentials
     * `{:rate_limit, message}`     -- API rate limit exceeded (429)
-    * `{:timeout, message}`        -- request timed out
-    * `{:api_error, status, message}` -- other HTTP/API errors
+    * `{:timeout, message}`        -- request timed out, or the rate limiter had
+      no room for it in time
+    * `{:api_error, status, message}` -- other HTTP/API errors, an answer that
+      cannot be read, or one that reached `:max_tokens` before any text
     * `{:network, message}`        -- connection-level failures
   """
 
@@ -96,11 +100,21 @@ defmodule Sw4rm.LLM.Client do
   def extract_opts(opts) do
     %{
       system_prompt: Keyword.get(opts, :system_prompt),
-      max_tokens: Keyword.get(opts, :max_tokens, 4096),
-      temperature: Keyword.get(opts, :temperature, 1.0),
+      max_tokens: Keyword.get(opts, :max_tokens, 16_000),
+      temperature: Keyword.get(opts, :temperature),
       model: Keyword.get(opts, :model)
     }
   end
+
+  @doc false
+  def put_present(map, _key, nil), do: map
+  def put_present(map, key, value), do: Map.put(map, key, value)
+
+  @doc false
+  def usage(%{} = usage, input, output),
+    do: %{input_tokens: usage[input] || 0, output_tokens: usage[output] || 0}
+
+  def usage(_none, _input, _output), do: nil
 
   @doc """
   Rough token estimate for rate-limiter budgeting.

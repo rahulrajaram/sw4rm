@@ -23,7 +23,7 @@ defmodule Sw4rm.LLM.GroqTest do
     test "succeeds with explicit api_key" do
       assert {:ok, client} = Groq.new(api_key: "gsk_test_key", rate_limiter: nil)
       assert client.api_key == "gsk_test_key"
-      assert client.default_model == "llama-3.3-70b-versatile"
+      assert client.default_model == "openai/gpt-oss-120b"
     end
 
     test "uses custom default_model" do

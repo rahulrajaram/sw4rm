@@ -88,6 +88,64 @@ defmodule Sw4rm.SecretsTest do
       assert File.read!(path) == ~s([{"key":"k","val)
     end
 
+    test "entries of another form are refused without showing them", %{path: path} do
+      Process.flag(:trap_exit, true)
+
+      for content <- [
+            ~s(["hunter2"]),
+            ~s({"version": 2}),
+            ~s([{"key":"k","value":1}]),
+            ~s([{"key":"k","value":"hunter2","scope":"x"}])
+          ] do
+        File.write!(path, content)
+
+        assert {:error, {:unusable_secrets_file, ^path, :corrupted}} =
+                 FileBackend.start_link(file_path: path)
+
+        assert File.read!(path) == content
+      end
+    end
+
+    test "a crash report and a failed call show no secret", %{fb: fb, path: path} do
+      Process.flag(:trap_exit, true)
+      :ok = FileBackend.set_secret(fb, "k", "hunter2")
+      refute inspect(:sys.get_status(fb), limit: :infinity) =~ "hunter2"
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          :sys.replace_state(fb, &Map.put(&1, :file_path, :not_a_path))
+
+          # The call that stops the server, and one after it.
+          for _ <- 1..2 do
+            reason = catch_exit(FileBackend.set_secret(fb, "k", "hunter3"))
+            refute inspect(reason, limit: :infinity) =~ "hunter"
+          end
+
+          # The stack trace of this crash has the whole state.
+          {:ok, fb} = FileBackend.start_link(file_path: path)
+          refute inspect(catch_exit(GenServer.call(fb, :unknown)), limit: :infinity) =~ "hunter"
+          Process.sleep(100)
+        end)
+
+      assert log =~ "terminating"
+      refute log =~ "hunter"
+    end
+
+    test "a second backend does not undo the changes of the first", %{fb: fb, path: path} do
+      {:ok, other} = FileBackend.start_link(file_path: path)
+      :ok = FileBackend.set_secret(fb, "one", "1")
+      :ok = FileBackend.set_secret(other, "two", "2")
+      {:ok, third} = FileBackend.start_link(file_path: path)
+      assert Enum.sort(FileBackend.list_secrets(third)) == ["one", "two"]
+    end
+
+    test "text comes back as it was", %{fb: fb, path: path} do
+      text = "😀 e\u0301 é line\nnext"
+      :ok = FileBackend.set_secret(fb, text, text)
+      {:ok, other} = FileBackend.start_link(file_path: path)
+      assert FileBackend.get_secret(other, text) == text
+    end
+
     test "replacing the file leaves no temporary copy", %{dir: dir} do
       {:ok, fb} = FileBackend.start_link(file_path: Path.join(dir, "secrets.json"))
       FileBackend.set_secret(fb, "k", "v")

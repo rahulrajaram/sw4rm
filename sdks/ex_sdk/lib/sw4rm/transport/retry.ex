@@ -2,7 +2,8 @@ defmodule Sw4rm.Transport.Retry do
   @moduledoc """
   Exponential backoff retry for gRPC calls.
 
-  Retries on `RPCTimeout` and `RPCUnavailable` errors.
+  Retries on `RPCTimeout` and `RPCUnavailable` errors. The clients decide which
+  calls may be repeated, see `Sw4rm.Transport.Client`.
   """
 
   @default_opts [
@@ -21,34 +22,30 @@ defmodule Sw4rm.Transport.Retry do
   """
   @spec with_retry(keyword(), (-> {:ok, term()} | {:error, term()})) ::
           {:ok, term()} | {:error, term()}
-  def with_retry(opts \\ [], fun) do
-    opts = Keyword.merge(@default_opts, opts)
-    max = Keyword.fetch!(opts, :max_attempts)
-    backoff = Keyword.fetch!(opts, :backoff_ms)
-    multiplier = Keyword.fetch!(opts, :backoff_multiplier)
+  def with_retry(opts \\ [], fun),
+    do: with_deadline(opts, :infinity, fn _sent? -> true end, fn -> {fun.(), true} end)
 
-    do_retry(fun, 1, max, backoff, multiplier)
+  # `fun` returns its result and whether the request may have been sent.
+  # `may_repeat?` is given the latter. No attempt starts after the deadline.
+  @doc false
+  def with_deadline(opts, deadline, may_repeat?, fun) do
+    opts = @default_opts |> Keyword.merge(opts) |> Map.new()
+    attempt(fun, 1, opts.backoff_ms, deadline, may_repeat?, opts)
   end
 
-  defp do_retry(fun, attempt, max, _backoff, _multiplier) when attempt > max do
-    fun.()
-  end
+  defp attempt(fun, number, backoff, deadline, may_repeat?, opts) do
+    {result, sent?} = fun.()
 
-  defp do_retry(fun, attempt, max, backoff, multiplier) do
-    case fun.() do
-      {:ok, _} = ok ->
-        ok
-
-      {:error, %Sw4rm.Error.RPCTimeout{}} when attempt < max ->
-        Process.sleep(trunc(backoff))
-        do_retry(fun, attempt + 1, max, backoff * multiplier, multiplier)
-
-      {:error, %Sw4rm.Error.RPCUnavailable{}} when attempt < max ->
-        Process.sleep(trunc(backoff))
-        do_retry(fun, attempt + 1, max, backoff * multiplier, multiplier)
-
-      other ->
-        other
+    if number < opts.max_attempts and passing?(result) and may_repeat?.(sent?) and
+         System.monotonic_time(:millisecond) + trunc(backoff) < deadline do
+      Process.sleep(trunc(backoff))
+      attempt(fun, number + 1, backoff * opts.backoff_multiplier, deadline, may_repeat?, opts)
+    else
+      result
     end
   end
+
+  defp passing?({:error, %Sw4rm.Error.RPCTimeout{}}), do: true
+  defp passing?({:error, %Sw4rm.Error.RPCUnavailable{}}), do: true
+  defp passing?(_result), do: false
 end

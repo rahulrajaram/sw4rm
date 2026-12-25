@@ -2,6 +2,10 @@ defmodule Sw4rm.Handoff do
   @moduledoc """
   SW4-004 inter-swarm delegation with budget envelopes, depth tracking,
   and cascading cancellation.
+
+  This is local bookkeeping in one process. It contacts no service, does not
+  check who calls it, and has no expiry. `Sw4rm.Clients.Handoff` calls the
+  HandoffService.
   """
   use GenServer
 
@@ -53,8 +57,28 @@ defmodule Sw4rm.Handoff do
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
-  @doc "Request a handoff to another agent."
-  def request_handoff(server, request), do: GenServer.call(server, {:request, request})
+  @doc """
+  Request a handoff to another agent.
+
+  `request` is a map with `:from_agent` and `:to_agent`, and optionally
+  `:handoff_id`, `:correlation_id`, `:budget` and `:delegation_policy`. An empty
+  agent ID is refused: this module cannot choose an agent by capability. An ID
+  that is in use gives `{:error, :already_exists}`.
+  """
+  def request_handoff(server, request) do
+    case Enum.find([:from_agent, :to_agent], &(Map.get(request, &1) in [nil, ""])) do
+      nil ->
+        GenServer.call(server, {:request, request})
+
+      field ->
+        {:error,
+         Sw4rm.Error.Validation.exception(
+           message: "#{field} must name an agent",
+           field: to_string(field),
+           constraint: "not empty"
+         )}
+    end
+  end
 
   @doc "Accept a pending handoff."
   def accept(server, handoff_id), do: GenServer.call(server, {:accept, handoff_id})
@@ -67,7 +91,7 @@ defmodule Sw4rm.Handoff do
   @doc "Get all pending handoffs for a given agent."
   def get_pending(server, agent_id), do: GenServer.call(server, {:get_pending, agent_id})
 
-  @doc "Complete a handoff with result."
+  @doc "Complete an accepted handoff with result. Any other gives `{:error, :not_accepted}`."
   def complete(server, handoff_id, result),
     do: GenServer.call(server, {:complete, handoff_id, result})
 
@@ -110,26 +134,31 @@ defmodule Sw4rm.Handoff do
     budget = Map.get(req, :budget)
     policy = Map.merge(@default_delegation_policy, Map.get(req, :delegation_policy, %{}))
 
-    # Check depth budget
-    if budget && budget.max_delegation_depth &&
-         budget.current_depth >= budget.max_delegation_depth do
-      {:reply, {:error, :depth_exceeded}, s}
-    else
-      record = %HandoffRecord{
-        handoff_id: handoff_id,
-        from_agent: from_agent,
-        to_agent: to_agent,
-        correlation_id: correlation_id,
-        budget: budget,
-        delegation_policy: policy,
-        status: :pending,
-        created_at: System.system_time(:millisecond)
-      }
+    cond do
+      # Check depth budget
+      budget && budget.max_delegation_depth &&
+          budget.current_depth >= budget.max_delegation_depth ->
+        {:reply, {:error, :depth_exceeded}, s}
 
-      pending = Map.update(s.pending_by_agent, to_agent, [handoff_id], &[handoff_id | &1])
+      Map.has_key?(s.handoffs, handoff_id) ->
+        {:reply, {:error, :already_exists}, s}
 
-      {:reply, {:ok, handoff_id},
-       %{s | handoffs: Map.put(s.handoffs, handoff_id, record), pending_by_agent: pending}}
+      true ->
+        record = %HandoffRecord{
+          handoff_id: handoff_id,
+          from_agent: from_agent,
+          to_agent: to_agent,
+          correlation_id: correlation_id,
+          budget: budget,
+          delegation_policy: policy,
+          status: :pending,
+          created_at: System.system_time(:millisecond)
+        }
+
+        pending = Map.update(s.pending_by_agent, to_agent, [handoff_id], &[handoff_id | &1])
+
+        {:reply, {:ok, handoff_id},
+         %{s | handoffs: Map.put(s.handoffs, handoff_id, record), pending_by_agent: pending}}
     end
   end
 
@@ -169,7 +198,7 @@ defmodule Sw4rm.Handoff do
 
   def handle_call({:get_pending, agent_id}, _from, s) do
     ids = Map.get(s.pending_by_agent, agent_id, [])
-    records = Enum.map(ids, &Map.get(s.handoffs, &1)) |> Enum.reject(&is_nil/1)
+    records = for id <- ids, %{status: :pending} = record <- [s.handoffs[id]], do: record
     {:reply, records, s}
   end
 
@@ -177,6 +206,9 @@ defmodule Sw4rm.Handoff do
     case Map.get(s.handoffs, handoff_id) do
       nil ->
         {:reply, {:error, :not_found}, s}
+
+      %{status: status} when status != :accepted ->
+        {:reply, {:error, :not_accepted}, s}
 
       record ->
         updated = %{
@@ -235,9 +267,14 @@ defmodule Sw4rm.Handoff do
     end
   end
 
-  defp collect_children(correlation_id, children_map) do
-    direct = Map.get(children_map, correlation_id, [])
-    nested = Enum.flat_map(direct, &collect_children(&1, children_map))
-    [correlation_id | direct ++ nested] |> Enum.uniq()
+  # A set of what was seen, because children can form a circle.
+  defp collect_children(correlation_id, children_map, seen \\ MapSet.new()) do
+    if MapSet.member?(seen, correlation_id) do
+      seen
+    else
+      children_map
+      |> Map.get(correlation_id, [])
+      |> Enum.reduce(MapSet.put(seen, correlation_id), &collect_children(&1, children_map, &2))
+    end
   end
 end

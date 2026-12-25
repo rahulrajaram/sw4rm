@@ -4,13 +4,21 @@ defmodule Sw4rm.EnvelopeTest do
   alias Sw4rm.Envelope
 
   describe "new/1" do
+    test "numbers increase for one producer" do
+      numbers =
+        for _ <- 1..100,
+            do: Envelope.new(producer_id: "a", message_type: :DATA).sequence_number
+
+      assert numbers == numbers |> Enum.sort() |> Enum.uniq()
+    end
+
     test "builds an envelope with required fields" do
       env = Envelope.new(producer_id: "agent-1", message_type: :task)
       assert env.producer_id == "agent-1"
       assert env.message_type == :task
       assert is_binary(env.message_id)
       assert is_binary(env.correlation_id)
-      assert env.sequence_number == 1
+      assert env.sequence_number > 0
       assert env.retry_count == 0
       assert env.state == :sent
       assert env.content_type == "application/json"

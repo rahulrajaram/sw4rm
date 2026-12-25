@@ -9,6 +9,13 @@ defmodule Sw4rm.ActivityBufferTest do
     %{buf: buf}
   end
 
+  test "keys with a slash do not collide" do
+    {:ok, buffer} = Sw4rm.ActivityBuffer.start_link()
+    Sw4rm.ActivityBuffer.upsert(buffer, task_id: "a/b", repo_id: "c")
+    Sw4rm.ActivityBuffer.upsert(buffer, task_id: "a", repo_id: "b/c")
+    assert Sw4rm.ActivityBuffer.size(buffer) == 2
+  end
+
   describe "upsert/2" do
     test "inserts new entry", %{buf: buf} do
       assert {:ok, %Entry{task_id: "t1"}} =

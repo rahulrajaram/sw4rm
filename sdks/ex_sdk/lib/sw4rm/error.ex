@@ -18,7 +18,7 @@ defmodule Sw4rm.Error do
 end
 
 defmodule Sw4rm.Error.RPC do
-  @moduledoc "gRPC communication failure."
+  @moduledoc "A service refused a call. `status_code` is the gRPC status, such as 5 for NOT_FOUND."
   defexception [:message, :error_code, :status_code, :details]
 
   @impl true
