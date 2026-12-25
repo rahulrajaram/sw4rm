@@ -361,7 +361,7 @@ class CardUrlTests(unittest.TestCase):
                 mock.patch("sys.argv", ["server", *args]), \
                 mock.patch("signal.signal"), \
                 mock.patch.object(server_module.threading.Event, "wait"), \
-                mock.patch.object(server_module, "serve", return_value=(None, None)) as serve:
+                mock.patch.object(server_module, "serve", return_value=(None, mock.Mock())) as serve:
             server_module.main()
         return serve.call_args.kwargs["gateway_url"]
 

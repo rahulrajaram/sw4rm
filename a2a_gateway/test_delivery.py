@@ -14,9 +14,12 @@ from unittest import mock
 import grpc
 import pytest
 
+from sw4rm.acks import build_ack_envelope
 from sw4rm.clients.router import RouterClient
+from sw4rm.envelope import build_envelope
 from sw4rm.protos import common_pb2, scheduler_pb2_grpc
 
+from a2a_gateway import server
 from a2a_gateway.server import serve
 
 HIVE = Path(__file__).resolve().parents[1] / "sdks/py_sdk/reference-services/hive"
@@ -112,7 +115,7 @@ def test_a_subscribed_agent_receives_the_message_and_knows_it_is_the_target(stac
     _, bystander_inbox = stack.subscribe("bystander")
 
     task = stack.send("worker")
-    assert task["status"]["state"] == "working", task["status"]
+    assert task["status"]["state"] == "submitted", task["status"]
 
     item = _receive(inbox)
     payload = json.loads(item.msg.payload)
@@ -134,7 +137,7 @@ def test_a_client_can_send_to_the_url_in_the_card(stack):
 
     for card in cards:
         task = stack.send("worker", url=card["url"])
-        assert task["status"]["state"] == "working"
+        assert task["status"]["state"] == "submitted"
         assert _receive(inbox).msg.correlation_id == task["id"]
 
 
@@ -145,14 +148,46 @@ def test_a_message_without_any_recipient_is_a_failed_task(stack):
     assert stack.scheduler.tasks == {}
 
 
-def test_get_and_cancel_follow_the_task_in_the_scheduler(stack):
+def test_cancel_is_recorded_by_the_scheduler_but_not_reported_as_done(stack):
     stack.subscribe("worker")
     task = stack.send("worker")
     record = stack.scheduler.tasks[task["id"]]
     assert (record["agent_id"], record["status"]) == ("worker", "pending")
 
-    params = {"task_id": task["id"]}
-    assert stack.call("GetTask", params)["status"]["state"] == "working"
-    assert stack.call("CancelTask", params)["status"]["state"] == "canceled"
+    status = stack.call("CancelTask", {"task_id": task["id"]})["status"]
     assert record["status"] == "preempted"
-    assert stack.call("GetTask", params)["status"]["state"] == "canceled"
+    assert status["state"] == "submitted"
+    assert "has not confirmed" in json.dumps(status["message"])
+
+
+def test_the_ack_of_the_real_agent_completes_the_task(stack):
+    worker, inbox = stack.subscribe("worker")
+    task = stack.send("worker")
+    item = _receive(inbox)
+    worker.ack_delivery("worker", item.seq, item.msg.message_id)
+    worker.send_message(build_envelope(
+        producer_id="worker", message_type=common_pb2.DATA, content_type="text/plain",
+        payload=b"42", correlation_id=item.msg.correlation_id))
+    for stage in (common_pb2.RECEIVED, common_pb2.READ, common_pb2.FULFILLED):
+        assert worker.send_message(build_ack_envelope(
+            producer_id="worker", ack_for_message_id=item.msg.message_id, ack_stage=stage,
+        )).accepted
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        now = stack.call("GetTask", {"task_id": task["id"]})
+        if now["status"]["state"] == "completed" and now["artifacts"]:
+            break
+        time.sleep(0.05)
+    assert now["status"]["state"] == "completed"
+    assert now["artifacts"][0]["parts"] == [{"text": {"text": "42"}}]
+
+
+def test_a_dead_router_connection_is_noticed(monkeypatch):
+    """Otherwise the gateway and the scheduler would wait on it for ever."""
+    connect, seen = grpc.insecure_channel, []
+    monkeypatch.setattr(
+        grpc, "insecure_channel",
+        lambda target, options=(): seen.append(dict(options)) or connect(target, options=options))
+    server._connect("127.0.0.1:9").close()
+    scheduler_service._router_channel().close()
+    assert [options.get("grpc.keepalive_time_ms") for options in seen] == [310_000, 310_000]

@@ -7,12 +7,7 @@ AgentDescriptor (from registry.proto) to A2A's AgentCard format.
 
 from typing import Any
 
-
-# Default A2A protocol version we advertise
-A2A_PROTOCOL_VERSION = "0.3"
-
-# Default gateway version
-GATEWAY_VERSION = "0.6.0"
+from sw4rm import __version__ as GATEWAY_VERSION
 
 # Where the gateway answers when started with its default options
 DEFAULT_GATEWAY_URL = "http://localhost:8080"
@@ -58,11 +53,10 @@ def agent_descriptor_to_card(
         # The gateway has one endpoint; sw4rm.target_agent selects the agent.
         "url": gateway_url,
         "version": GATEWAY_VERSION,
-        "protocolVersion": A2A_PROTOCOL_VERSION,
         "capabilities": {
             "streaming": False,  # SSE not yet implemented
             "pushNotifications": False,  # Not yet implemented
-            "stateTransitionHistory": True,  # Activity buffer provides this
+            "stateTransitionHistory": False,
         },
         "skills": skills,
         "supportedContentTypes": content_types,
@@ -107,11 +101,10 @@ def make_gateway_card(
         ),
         "url": gateway_url,
         "version": GATEWAY_VERSION,
-        "protocolVersion": A2A_PROTOCOL_VERSION,
         "capabilities": {
             "streaming": False,  # SSE not yet implemented
             "pushNotifications": False,
-            "stateTransitionHistory": True,
+            "stateTransitionHistory": False,
         },
         "skills": skills,
         "supportedContentTypes": ["text/plain", "application/json"],
