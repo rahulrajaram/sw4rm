@@ -188,6 +188,7 @@ struct PersistentActivityBufferInner {
     order: Vec<String>,
     max_items: usize,
     persistence: Box<dyn PersistenceBackend>,
+    evict_finished: bool,
     /// What the next save has to store.
     unsaved: Unsaved,
 }
@@ -255,10 +256,8 @@ impl PersistentActivityBuffer {
     /// directory. A file is for one buffer at a time: opening it again before the
     /// first buffer is dropped is an error.
     ///
-    /// A full buffer drops its oldest finished record (fulfilled, rejected, failed
-    /// or timed out) to make room. It never drops unfinished ones: if only those
-    /// remain, recording returns [`Error::BufferFull`]. A late ACK for a dropped
-    /// record matches nothing.
+    /// A full buffer refuses new records with [`Error::BufferFull`], unless
+    /// [`Self::with_finished_eviction`] is used.
     pub fn new(max_items: usize, persistence: Option<Box<dyn PersistenceBackend>>) -> Result<Self> {
         let mut persistence =
             persistence.unwrap_or_else(|| Box::new(JsonFilePersistence::default()));
@@ -269,6 +268,7 @@ impl PersistentActivityBuffer {
             order: Vec::new(),
             max_items,
             persistence,
+            evict_finished: false,
             unsaved: Unsaved::default(),
         };
 
@@ -280,8 +280,15 @@ impl PersistentActivityBuffer {
         })
     }
 
-    /// Kept for compatibility: a full buffer always makes room this way.
+    /// Let a full buffer drop its oldest finished record to make room.
+    ///
+    /// Finished means fulfilled, rejected, failed or timed out. Unfinished records are
+    /// never dropped: if only those remain, recording still returns
+    /// [`Error::BufferFull`]. A late ACK for a dropped record matches nothing.
     pub fn with_finished_eviction(self) -> Self {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.evict_finished = true;
+        }
         self
     }
 
@@ -522,7 +529,7 @@ impl PersistentActivityBufferInner {
             return Ok(());
         }
         while self.order.len() >= self.max_items {
-            if !self.drop_oldest_finished() {
+            if !(self.evict_finished && self.drop_oldest_finished()) {
                 return Err(Error::BufferFull {
                     current: self.order.len(),
                     max: self.max_items,
@@ -754,6 +761,14 @@ mod tests {
         finish(&buffer, "b", DONE);
         finish(&buffer, "c", constants::ack_stage::READ);
 
+        // Only on request: a dropped record no longer recognizes a repeated message.
+        assert!(matches!(
+            record_in(&buffer, "d"),
+            Err(Error::BufferFull { current: 3, max: 3 })
+        ));
+        assert_eq!(ids(&buffer), ["a", "b", "c"]);
+
+        let buffer = buffer.with_finished_eviction();
         record_in(&buffer, "d").unwrap();
         assert_eq!(ids(&buffer), ["a", "c", "d"]);
 

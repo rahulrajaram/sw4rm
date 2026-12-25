@@ -113,7 +113,7 @@ fn the_snapshot_is_rewritten_only_after_the_log_has_grown_as_large() {
 fn changes_restore_exactly_what_the_buffer_held() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("activity.json");
-    let buffer = open_sized(&path, 4);
+    let buffer = open_sized(&path, 4).with_finished_eviction();
     fill(&buffer, 4);
     ack(&buffer, "m1", FULFILLED);
     receive(&buffer, "new"); // drops m1
@@ -306,11 +306,15 @@ fn a_storage_error_names_the_file() {
 }
 
 #[test]
-fn a_full_buffer_makes_room_among_finished_records_only() {
+fn a_full_buffer_makes_room_only_on_request_and_among_finished_records() {
     let dir = tempfile::tempdir().unwrap();
     let buffer = open_sized(&dir.path().join("activity.json"), 2);
     fill(&buffer, 2);
     ack(&buffer, "m1", FULFILLED);
+    assert!(buffer.record_incoming(json!({"message_id": "m2"})).is_err());
+    assert_eq!(stages(&buffer), expected(&[("m0", 0), ("m1", FULFILLED)]));
+
+    let buffer = buffer.with_finished_eviction();
     receive(&buffer, "m2");
     assert_eq!(stages(&buffer), expected(&[("m0", 0), ("m2", 0)]));
     assert!(buffer.record_incoming(json!({"message_id": "m3"})).is_err());

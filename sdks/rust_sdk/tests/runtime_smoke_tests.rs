@@ -1,4 +1,5 @@
 #![allow(clippy::type_complexity)]
+use sw4rm_sdk::persistence::{JsonFilePersistence, PersistenceBackend};
 use sw4rm_sdk::{prelude::*, proto::sw4rm};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -351,8 +352,11 @@ async fn runtime_keeps_acknowledging_past_activity_capacity() {
             == 2 * MESSAGES
     })
     .await;
-    assert!(activity_file.exists());
     rt_handle.abort();
+    // The newest messages are tracked: older finished ones made room for them.
+    let (records, _) = JsonFilePersistence::new(&activity_file).load_records().unwrap();
+    assert!(records.contains_key(&format!("m{}", MESSAGES - 1)));
+    assert!(records.len() <= 6, "{} records", records.len());
 }
 
 #[tokio::test]

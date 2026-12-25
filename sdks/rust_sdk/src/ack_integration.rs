@@ -81,6 +81,9 @@ fn refusal_code(reason: &str) -> i32 {
 ///
 /// A sent message is recorded before it goes out. Router acceptance changes nothing
 /// in its record: only an ACK, a refusal, a failed send or the ACK timeout does.
+///
+/// The manager turns on [`PersistentActivityBuffer::with_finished_eviction`] for its
+/// buffer, because every handled message uses a record.
 pub struct AckLifecycleManager {
     router: Arc<RwLock<Box<dyn RouterLike>>>,
     buffer: Arc<PersistentActivityBuffer>,
@@ -113,7 +116,7 @@ impl AckLifecycleManager {
     ) -> Self {
         Self {
             router: Arc::new(RwLock::new(router)),
-            buffer: Arc::new(buffer),
+            buffer: Arc::new(buffer.with_finished_eviction()),
             agent_id,
             ack_timeout: Duration::from_secs(ack_timeout_seconds),
             running: Operations::default(),
