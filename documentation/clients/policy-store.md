@@ -110,12 +110,12 @@ Returns all versions (oldest to newest).
     latest = memory_store.get_policy(policy_id)
     print(latest.negotiation.max_rounds)
 
-    file_store = JSONFilePolicyStore("/tmp/sw4rm-policies")
+    file_store = JSONFilePolicyStore("./policies")
     file_store.save_policy(policy)
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import {
       DEFAULT_ESCALATION_POLICY,
       DEFAULT_EXECUTION_POLICY,
@@ -133,7 +133,7 @@ Returns all versions (oldest to newest).
       escalation: { ...DEFAULT_ESCALATION_POLICY },
     });
 
-    const fileStore = new JsonFilePolicyStore('/tmp/sw4rm-policies');
+    const fileStore = new JsonFilePolicyStore('./policies');
     await fileStore.initialize();
     const latest = await memoryStore.getPolicy(policyId);
     if (latest) {
@@ -142,7 +142,7 @@ Returns all versions (oldest to newest).
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::{EffectivePolicy, InMemoryPolicyStore, NegotiationPolicy, PolicyStore};
 
     let store = InMemoryPolicyStore::new();

@@ -104,7 +104,9 @@ If no runnable nodes can be found for a stage, the engine raises
 - `WorkflowState`: Mutable runtime state (`node_states`, `shared_data`, metadata).
 - `NodeState`: Execution status and timing for a node.
 - `NodeStatus`: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `SKIPPED`.
-- `TriggerType`: `EVENT`, `SCHEDULE`, `MANUAL`.
+- `TriggerType`: `EVENT`, `SCHEDULE`, `MANUAL`. This is only information about the
+  node. The engine waits for no event, time or person: it runs every node as soon as
+  its dependencies are done.
 
 ## 6.17.5. Usage Example
 
@@ -126,7 +128,11 @@ If no runnable nodes can be found for a stage, the engine raises
     state = engine.execute(initial_data={"doc_id": "doc-1"})
     plan = engine.get_execution_plan()
     print(state.workflow_id, plan)
+    print(state.shared_data)
     ```
+
+The executor gets the node and its input, and returns the node's output as a
+dictionary.
 
 ## 6.17.6. Error Handling
 

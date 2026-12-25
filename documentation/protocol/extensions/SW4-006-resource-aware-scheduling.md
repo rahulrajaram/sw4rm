@@ -23,7 +23,7 @@ SW4RM is a coordination protocol, not a resource manager. Every primitive operat
 
 ### Why Even Advisory Metadata Does Not Belong
 
-The heartbeat state machine is already the correct abstraction. An agent reports IDLE, BUSY, PROCESSING, FAILED_STATE, SHUTTING_DOWN. The protocol does not care *why* — only *that* the state changed. SW4-005 already filters non-serving states from routing.
+The heartbeat state machine is already the correct abstraction. An agent reports an `AgentState`, for example RUNNABLE, RUNNING, WAITING_RESOURCES, FAILED_STATE or SHUTTING_DOWN. The protocol does not care *why* — only *that* the state changed. SW4-005 already filters non-serving states from routing.
 
 Adding resource pressure metadata (even advisory) bleeds implementation into pure coordination. The spec would have opinions about memory, CPU, and swap — concepts that do not exist for a serverless agent or remote API.
 

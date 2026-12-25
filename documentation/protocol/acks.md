@@ -54,12 +54,19 @@ message Ack {
 | `FULFILLED` | 3 | Application reports successful processing |
 | `REJECTED` | 4 | Rejected by application or policy |
 | `FAILED` | 5 | Processing failed |
-| `TIMED_OUT` | 6 | Processing deadline expired |
+| `TIMED_OUT` | 6 | No `RECEIVED` within the acknowledgment timeout (10 seconds by default) |
 
 Never answer an ACK envelope with another ACK envelope, even if it is malformed:
 two agents would keep acknowledging each other. Release its router delivery with
 `AckDelivery` as usual. The Python and Rust message processors and the Rust
 runtime follow this rule. The Rust runtime passes ACKs to `Agent::on_ack`.
+
+The reference routers send an ACK envelope to the producer of the
+message that it names, and refuse it if they do not know that message. The producer gets
+it only through its own `StreamIncoming`.
+
+**The routers do not watch the 10-second timeout.** The producer has to: in Python and
+Rust, call `reconcile_acks` regularly.
 
 An SDK lifecycle helper may emit these progress messages or update an activity
 record. Neither operation automatically acknowledges the incoming router stream

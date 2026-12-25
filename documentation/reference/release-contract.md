@@ -11,6 +11,7 @@ These are checkout versions, not proof of publication. See [release status](../r
 | `documentation/protocol/spec.md` | 0.7.0 |
 | `pyproject.toml` | 0.7.0 |
 | `sdks/py_sdk/setup.py` | 0.7.0 |
+| `sdks/py_sdk/reference-services/helm/sw4rm-reference-services/Chart.yaml` | 0.7.0 |
 | `sdks/py_sdk/sw4rm/__init__.py` | 0.7.0 |
 | `sdks/js_sdk/package.json` | 0.7.0 |
 | `sdks/js_sdk/package-lock.json` | 0.7.0 |

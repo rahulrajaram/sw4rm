@@ -1,7 +1,6 @@
 # 3. Protocol reference
 
-**Development target: 0.7.0.** Published SDK packages remain 0.6.0. This protocol
-and its reference implementations are experimental; see
+This protocol and its reference implementations are experimental; see
 [release status](../release-status.md) and
 [implementation coverage](implementation.md) before relying on a capability.
 

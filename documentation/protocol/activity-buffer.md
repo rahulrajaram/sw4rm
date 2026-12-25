@@ -32,7 +32,8 @@ The Activity Buffer works with the Three-ID model defined in the SW4RM protocol:
 
 Each recorded message is stored as an `ActivityRecord`:
 
-```python
+```python title="Illustrative: from the SDK source"
+import time
 from dataclasses import dataclass, field
 from typing import Dict, Any
 
@@ -86,13 +87,14 @@ Messages progress through ACK stages as they are processed:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> UNSPECIFIED
-    UNSPECIFIED --> RECEIVED
+    [*] --> SENT
+    SENT --> RECEIVED
     RECEIVED --> READ
     READ --> FULFILLED
-    READ --> REJECTED
+    SENT --> TIMED_OUT
+    RECEIVED --> REJECTED
+    RECEIVED --> FAILED
     READ --> FAILED
-    READ --> TIMED_OUT
     FULFILLED --> [*]
     REJECTED --> [*]
     FAILED --> [*]
@@ -107,7 +109,7 @@ stateDiagram-v2
 | `FULFILLED` | 3 | Application reports successful processing |
 | `REJECTED` | 4 | Rejected by application or policy |
 | `FAILED` | 5 | Processing failed |
-| `TIMED_OUT` | 6 | Processing deadline expired |
+| `TIMED_OUT` | 6 | No `RECEIVED` within the acknowledgment timeout (10 seconds by default) |
 
 ### Terminal States
 
@@ -151,7 +153,7 @@ class ActivityBuffer:
 
 #### record_incoming(envelope)
 
-```python
+```python title="Illustrative: from the SDK source"
 def record_incoming(self, envelope: Dict[str, Any]) -> ActivityRecord:
     """Record an incoming message.
 
@@ -165,7 +167,7 @@ def record_incoming(self, envelope: Dict[str, Any]) -> ActivityRecord:
 
 #### record_outgoing(envelope)
 
-```python
+```python title="Illustrative: from the SDK source"
 def record_outgoing(self, envelope: Dict[str, Any]) -> ActivityRecord:
     """Record an outgoing message.
 
@@ -179,7 +181,7 @@ def record_outgoing(self, envelope: Dict[str, Any]) -> ActivityRecord:
 
 #### ack(ack)
 
-```python
+```python title="Illustrative: from the SDK source"
 def ack(self, ack: Dict[str, Any]) -> Optional[ActivityRecord]:
     """Process an ACK message.
 
@@ -194,7 +196,7 @@ def ack(self, ack: Dict[str, Any]) -> Optional[ActivityRecord]:
 
 #### get(message_id)
 
-```python
+```python title="Illustrative: from the SDK source"
 def get(self, message_id: str) -> Optional[ActivityRecord]:
     """Retrieve a record by message_id.
 
@@ -208,7 +210,7 @@ def get(self, message_id: str) -> Optional[ActivityRecord]:
 
 #### unacked()
 
-```python
+```python title="Illustrative: from the SDK source"
 def unacked(self) -> List[ActivityRecord]:
     """Get all records awaiting ACK.
 
@@ -219,7 +221,7 @@ def unacked(self) -> List[ActivityRecord]:
 
 #### recent(n)
 
-```python
+```python title="Illustrative: from the SDK source"
 def recent(self, n: int = 50) -> List[ActivityRecord]:
     """Get n most recent records.
 
@@ -233,7 +235,7 @@ def recent(self, n: int = 50) -> List[ActivityRecord]:
 
 #### update_state(message_id, new_state)
 
-```python
+```python title="Illustrative: from the SDK source"
 def update_state(self, message_id: str, new_state: int) -> Optional[ActivityRecord]:
     """Update record state.
 
@@ -248,7 +250,7 @@ def update_state(self, message_id: str, new_state: int) -> Optional[ActivityReco
 
 #### get_by_idempotency_token(token)
 
-```python
+```python title="Illustrative: from the SDK source"
 def get_by_idempotency_token(self, token: str) -> Optional[ActivityRecord]:
     """Find record by idempotency token for deduplication.
 
@@ -267,7 +269,9 @@ def get_by_idempotency_token(self, token: str) -> Optional[ActivityRecord]:
 
 For production use, `PersistentActivityBuffer` provides disk persistence:
 
-```python
+```python title="Illustrative: from the SDK source"
+from typing import Optional
+
 class PersistentActivityBuffer:
     def __init__(
         self,
@@ -304,7 +308,7 @@ def flush(self) -> None:
 
 #### reconcile()
 
-```python
+```python title="Illustrative: from the SDK source"
 def reconcile(self) -> List[PersistentActivityRecord]:
     """Return unacked outgoing messages that may need retry/reconciliation.
 
@@ -327,7 +331,10 @@ def clear(self) -> None:
 
 `PersistentActivityBuffer` supports the context manager protocol for automatic flushing:
 
-```python
+```python title="Fragment: needs envelope"
+from sw4rm.persistence import JSONFilePersistence
+from sw4rm.activity_buffer import PersistentActivityBuffer
+
 with PersistentActivityBuffer(persistence=JSONFilePersistence("./data")) as buffer:
     buffer.record_outgoing(envelope)
     # ... process messages ...
@@ -352,7 +359,7 @@ deliberate and differs from the SDKs' advisory task-history buffers:
 
 For Python, a bounded consumer can make the overflow path explicit:
 
-```python
+```python title="Fragment: needs buffer, envelope"
 from sw4rm import constants as C
 from sw4rm.exceptions import BufferFullError
 
@@ -416,7 +423,8 @@ print(f"Final ACK stage: {updated.ack_stage}")  # 3 (FULFILLED)
 
 ### Deduplication with Idempotency Tokens
 
-```python
+```python title="Fragment: needs do_actual_processing"
+from sw4rm import constants as C
 from sw4rm.activity_buffer import ActivityBuffer, is_terminal_state
 
 buffer = ActivityBuffer(dedup_window_s=3600)  # 1-hour window
@@ -450,7 +458,10 @@ def process_message(envelope):
 
 ### Reconciliation Pattern for Unacked Outgoing Messages
 
-```python
+```python title="Fragment: needs send_message"
+from sw4rm import constants as C
+import uuid
+
 from sw4rm.activity_buffer import PersistentActivityBuffer
 from sw4rm.persistence import JSONFilePersistence
 
@@ -468,12 +479,14 @@ def startup_reconciliation():
     for record in unacked:
         print(f"Retrying message: {record.message_id}")
 
-        # Re-send the message
+        # A retry is a new message with the same idempotency token.
+        retry = {**record.envelope, "message_id": str(uuid.uuid4()),
+                 "retry_count": record.envelope.get("retry_count", 0) + 1}
         try:
-            send_message(record.envelope)
+            send_message(retry)
         except Exception as e:
+            # Keep the record open. A FAILED one is never found again.
             print(f"Retry failed: {e}")
-            buffer.update_state(record.message_id, C.FAILED_ENVELOPE)
 
     return buffer
 ```
@@ -481,6 +494,7 @@ def startup_reconciliation():
 ### Persistent Buffer with Recovery
 
 ```python
+from sw4rm import constants as C
 from sw4rm.activity_buffer import PersistentActivityBuffer
 from sw4rm.persistence import JSONFilePersistence
 import signal
@@ -536,6 +550,7 @@ class AgentWithPersistence:
     If using across threads, callers must synchronize access externally.
 
 ```python
+from sw4rm.activity_buffer import ActivityBuffer
 import threading
 
 class ThreadSafeBuffer:

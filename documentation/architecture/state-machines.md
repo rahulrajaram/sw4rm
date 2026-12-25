@@ -11,6 +11,10 @@ The SW4RM agent runtime implements a 12-state machine for lifecycle management. 
 The diagram and table show the transitions the protocol defines. All five SDKs
 allow all of them.
 
+**No SDK or reference service has a timer for these states.** The timeouts in the diagram
+are for your supervisor: it has to watch the time and call `fail(reason)`. The Python
+`Agent` class also makes no transition by itself: your code calls its methods.
+
 ## State Machine Diagram
 
 ```mermaid
@@ -149,7 +153,7 @@ The agent has encountered an error and cannot continue normal execution.
 The agent is performing graceful shutdown procedures.
 
 - **Entry:** Call `shutdown()` from RUNNING to stop gracefully, or from RECOVERING to give up on a recovery
-- **Exit:** Transitions to FAILED on timeout
+- **Exit:** Your supervisor calls `fail(reason)` if the shutdown takes too long
 - **Hook:** `on_shutdown()` is called before entering this state
 
 ### RECOVERING (12)
@@ -423,6 +427,7 @@ Recommended retry strategies for recovery:
 Example implementation:
 
 ```python
+from sw4rm.runtime.agent import Agent
 import time
 import random
 
@@ -478,7 +483,7 @@ def process_items(self, items: list) -> None:
 
 ### non_preemptible(deadline_ms)
 
-```python
+```python title="Illustrative: from the SDK source"
 @contextlib.contextmanager
 def non_preemptible(self, *, deadline_ms: Optional[int] = None) -> ContextManager[None]:
     """Context manager for critical sections that should not be preempted.
@@ -514,7 +519,8 @@ def commit_transaction(self) -> None:
 | **Cooperative** | Agent checks `safe_point()` and voluntarily suspends | Must call `safe_point()` regularly |
 | **Forced** | Scheduler terminates agent after deadline | Use `non_preemptible()` for critical sections |
 
-Forced preemption occurs when:
+The specification describes forced preemption. The reference scheduler does not do it:
+it only records the request. According to the specification, it occurs when:
 
 1. The agent does not respond to preemption requests within the configured timeout
 2. The agent is in `non_preemptible()` but exceeds its deadline
@@ -522,10 +528,17 @@ Forced preemption occurs when:
 
 ## Lifecycle Hooks
 
-Override these methods to customize agent behavior at state transitions:
+Override these methods to customize agent behavior at state transitions. `on_startup`,
+`on_suspend` and `on_shutdown` run before the state changes, so if one raises, the state
+stays as it was. The others run after it:
 
 ```python
+import logging
+from sw4rm.runtime.agent import Agent, AgentState
+
 class MyAgent(Agent):
+    logger = logging.getLogger("my-agent")
+
     def on_startup(self) -> None:
         """Called during agent startup initialization."""
         self.logger.info("Agent starting up")

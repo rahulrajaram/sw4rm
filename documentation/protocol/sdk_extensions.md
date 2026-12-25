@@ -1,7 +1,5 @@
 # SW4RM SDK Extensions
 
-Version: 0.6.0 (2026-03-24)
-
 This document catalogs SDK features that extend beyond the normative requirements of `spec.md`. These extensions are not part of the core protocol. The canonical public rule is simple: if a feature is shared across SDKs, the table below says so; if it is SDK-specific, that is called out explicitly.
 
 ## Extension Matrix
@@ -21,7 +19,7 @@ This document catalogs SDK features that extend beyond the normative requirement
 | Envelope-Level Message Tracking | Python | Per-envelope tracking on top of task-level activity entries. |
 | Extended Envelope Fields | Python, JS/TS, Rust | SDK-level metadata fields pending proto expansion. |
 | Voting / Aggregation Analytics | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | Analytics layered on top of the negotiation-room strategies. |
-| Persistence Backends | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | JSON/file-backed persistence for activity, worktree, and config data. |
+| Persistence Backends | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | JSON file stores for activity, worktree and config data. In Elixir and Common Lisp, your code has to call the store; no runtime uses it. |
 
 ## Notes
 

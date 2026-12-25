@@ -2,7 +2,7 @@
 
 The Registry Client talks to the `sw4rm.registry.RegistryService` service. Use it to:
 
-- Register agents for discovery and scheduling.
+- Register agents.
 - Send heartbeats with agent state and health metrics.
 - Deregister agents during shutdown.
 
@@ -14,13 +14,16 @@ The service exposes three RPCs:
 - `Heartbeat(HeartbeatRequest) -> HeartbeatResponse`
 - `DeregisterAgent(DeregisterAgentRequest) -> DeregisterAgentResponse`
 
+No RPC lists agents or finds them by capability. Tell your agents the IDs of the others
+through your own configuration.
+
 ### AgentDescriptor fields
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `agent_id` | string | Unique agent identifier |
 | `name` | string | Human-readable agent name |
-| `description` | string | Agent description (<= 200 words) |
+| `description` | string | Agent description. Keep it within 200 words: the specification requires that, but nothing checks it |
 | `capabilities` | string[] | Declared capability labels |
 | `communication_class` | CommunicationClass | `PRIVILEGED`, `STANDARD`, or `BULK` |
 | `modalities_supported` | string[] | Supported MIME types |
@@ -88,7 +91,14 @@ The service exposes three RPCs:
 
 **Response fields**
 
-- `ok` (bool): Whether the heartbeat was accepted.
+- `ok` (bool): Whether the heartbeat was accepted. `False` means that the registry
+  does not know the agent: register again.
+
+In Rust, `AgentRuntime` sends heartbeats for you. In every other SDK, call this
+method from a timer. The Python reference registry logs an agent as unavailable after
+300 seconds without one, so send one every minute or two. Change the limit with
+`REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS`. The agent stays registered, and the
+router goes on delivering messages to it.
 
 ### `deregister`
 
@@ -141,7 +151,7 @@ The service exposes three RPCs:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { RegistryClient } from '@sw4rm/js-sdk';
 
     const client = new RegistryClient({ address: 'localhost:50052' });
@@ -166,7 +176,7 @@ The service exposes three RPCs:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use std::collections::BTreeMap;
     use sw4rm_sdk::clients::RegistryClient;
     use sw4rm_sdk::proto::sw4rm::common::AgentState;

@@ -4,15 +4,13 @@ title: SW4RM Agentic Protocol
 hide: [toc]
 ---
 
-# SW4RM
-
 A coordination protocol and SDK toolkit for independently implemented agents.
 SW4RM describes messages, handoffs, review votes, and decisions, with Python
 reference services for exercising those contracts.
 
-**Published packages: 0.6.0. Development target: 0.7.0.** See
-[release status and migration](release-status.md) before upgrading a consumer or
-server. The new delivery contract requires explicit consumer acknowledgements.
+Since 0.7.0, a consumer must acknowledge each delivery. Read
+[release status and migration](release-status.md) before you upgrade a consumer or
+server from an older version.
 
 SW4RM (pronounced “swarm”) is the coordination layer for agentic systems. It
 defines the message envelope, service contracts, acknowledgement lifecycle, and

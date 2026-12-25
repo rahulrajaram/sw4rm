@@ -6,13 +6,14 @@ This guide provides client-specific error handling patterns for SW4RM SDK client
 
 All SW4RM clients require generated protobuf stubs. If stubs are missing, clients raise `RuntimeError`:
 
-```python
+```python title="Fragment: needs channel, envelope"
 from sw4rm.clients import RouterClient
 import sys
 
 try:
-    client = RouterClient(channel)
-    client.send_message(envelope)
+    answer = RouterClient(channel).send_message(envelope)
+    if not answer.accepted:
+        print("The router refused the message:", answer.reason)
 except RuntimeError as e:
     if "Protobuf stubs not generated" in str(e):
         print("Error: Protobuf stubs not generated")
@@ -25,6 +26,8 @@ except RuntimeError as e:
 ### Checking Stubs at Startup
 
 ```python
+import sys
+
 def check_protos_available() -> bool:
     """Check if protobuf stubs are available."""
     try:
@@ -43,49 +46,47 @@ if not check_protos_available():
 gRPC errors require different handling based on the status code:
 
 ```python
-from sw4rm.exceptions import RPCError
-import time
 import random
+import time
+import uuid
 
-def send_with_retry(
-    router,
-    envelope,
-    max_retries: int = 3,
-    base_delay: float = 1.0
-) -> None:
-    """Send message with exponential backoff retry."""
+import grpc
+from sw4rm import constants as C
+from sw4rm.clients.router import RouterClient
+from sw4rm.envelope import build_envelope
 
-    last_error = None
+RETRYABLE = {
+    grpc.StatusCode.UNAVAILABLE,
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+    grpc.StatusCode.RESOURCE_EXHAUSTED,
+    grpc.StatusCode.ABORTED,
+}
 
-    for attempt in range(max_retries):
+
+def send_with_retry(router, max_retries: int = 3, base_delay: float = 1.0, **message):
+    """Send a message; return the router's answer, which may be a refusal."""
+    # The first try may have arrived. The token lets the consumer see that a retry
+    # is the same request.
+    message.setdefault("idempotency_token", str(uuid.uuid4()))
+    for attempt in range(max_retries + 1):
         try:
-            router.send_message(envelope)
-            return  # Success
-        except RPCError as e:
-            last_error = e
+            return router.send_message(build_envelope(retry_count=attempt, **message))
+        except grpc.RpcError as error:
+            if error.code() not in RETRYABLE or attempt == max_retries:
+                raise
+        delay = base_delay * 2 ** attempt
+        time.sleep(delay + random.uniform(0, delay * 0.1))
 
-            # Determine if error is retryable
-            if e.status_code in ("UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED"):
-                # Exponential backoff with jitter
-                delay = base_delay * (2 ** attempt)
-                jitter = random.uniform(0, delay * 0.1)
-                time.sleep(delay + jitter)
-                continue
-            elif e.status_code in ("PERMISSION_DENIED", "UNAUTHENTICATED"):
-                # Auth errors: don't retry, may need re-auth
-                raise
-            elif e.status_code == "NOT_FOUND":
-                # Resource missing: don't retry
-                raise
-            else:
-                # Unknown error: limited retry
-                if attempt < 1:
-                    time.sleep(base_delay)
-                    continue
-                raise
 
-    raise last_error
+router = RouterClient(grpc.insecure_channel("localhost:50051"))
+answer = send_with_retry(router, producer_id="example-producer", message_type=C.DATA,
+                         content_type="text/plain", payload=b"hello")
+if not answer.accepted:
+    print("The router refused the message:", answer.reason)
 ```
+
+A refusal is not an exception, so always check `accepted`. Each try is a new message
+with its own `message_id`, and carries the same `idempotency_token`.
 
 ### Status Code Decision Matrix
 
@@ -103,85 +104,39 @@ def send_with_retry(
 
 ## Pattern: Timeout Handling
 
-Timeouts require context-aware handling:
+Unary calls of the Python clients end after 30 seconds. Set another limit with
+`timeout=` in the constructor. `HitlClient` has none unless you set one, and streams
+never do. A call that ends this way raises `sw4rm.exceptions.TimeoutError`. The server
+may still have done the work, so check before you repeat it:
 
-```python
-from sw4rm.exceptions import TimeoutError as SW4RMTimeout
+```python title="Fragment: needs channel, envelope"
+from sw4rm.clients import RouterClient
+from sw4rm.exceptions import TimeoutError
 
-class TimeoutHandler:
-    """Context-aware timeout handling."""
-
-    def __init__(self, default_timeout_ms: int = 30000):
-        self.default_timeout_ms = default_timeout_ms
-        self.timeout_history = {}  # operation -> [durations]
-
-    def call_with_adaptive_timeout(
-        self,
-        operation: str,
-        func,
-        *args,
-        **kwargs
-    ):
-        """Call function with adaptive timeout based on history."""
-
-        # Calculate timeout based on history
-        timeout_ms = self._get_adaptive_timeout(operation)
-        kwargs["timeout_ms"] = timeout_ms
-
-        start = time.time()
-        try:
-            result = func(*args, **kwargs)
-            duration_ms = int((time.time() - start) * 1000)
-            self._record_success(operation, duration_ms)
-            return result
-        except SW4RMTimeout as e:
-            self._record_timeout(operation, e.timeout_ms)
-            raise
-
-    def _get_adaptive_timeout(self, operation: str) -> int:
-        """Get timeout based on historical performance."""
-        if operation not in self.timeout_history:
-            return self.default_timeout_ms
-
-        durations = self.timeout_history[operation]
-        if not durations:
-            return self.default_timeout_ms
-
-        # Use 95th percentile + 50% buffer
-        p95 = sorted(durations)[int(len(durations) * 0.95)]
-        return int(p95 * 1.5)
-
-    def _record_success(self, operation: str, duration_ms: int) -> None:
-        if operation not in self.timeout_history:
-            self.timeout_history[operation] = []
-        self.timeout_history[operation].append(duration_ms)
-        # Keep last 100 samples
-        self.timeout_history[operation] = self.timeout_history[operation][-100:]
-
-    def _record_timeout(self, operation: str, timeout_ms: int) -> None:
-        # Timeout suggests we need longer timeout next time
-        if operation not in self.timeout_history:
-            self.timeout_history[operation] = []
-        # Record timeout as at least the timeout value (since we don't know actual)
-        self.timeout_history[operation].append(timeout_ms)
+router = RouterClient(channel, timeout=5)
+try:
+    answer = router.send_message(envelope)
+    if not answer.accepted:
+        print("The router refused the message:", answer.reason)
+except TimeoutError as error:
+    print(f"{error.operation} gave no answer in {error.timeout_ms} ms")
 ```
 
 ### Simple Timeout Pattern
 
-```python
-from sw4rm.exceptions import TimeoutError
+`NegotiationRoomClient` raises Python's built-in `TimeoutError`:
 
-def wait_for_decision(room, artifact_id, timeout_ms=30000):
+```python title="Fragment: needs escalate_to_human"
+def wait_for_decision(room, artifact_id, timeout_s=30):
     """Wait for negotiation decision with timeout handling."""
     try:
-        decision = room.wait_for_decision(artifact_id, timeout_ms=timeout_ms)
-        return decision
-    except TimeoutError as e:
-        print(f"Decision timed out after {e.timeout_ms}ms")
+        return room.wait_for_decision(artifact_id, timeout_s=timeout_s)
+    except TimeoutError:
+        print(f"No decision after {timeout_s} s")
 
         # Option 1: Extend timeout and retry
-        if timeout_ms < 120000:  # Max 2 minutes
-            return wait_for_decision(room, artifact_id, timeout_ms * 2)
+        if timeout_s < 120:  # Max 2 minutes
+            return wait_for_decision(room, artifact_id, timeout_s * 2)
 
         # Option 2: Escalate to HITL
         escalate_to_human(artifact_id, "Negotiation timeout")
@@ -202,8 +157,8 @@ def process_vote(room, vote: dict) -> None:
 
     # Client-side validation (ValueError)
     try:
-        if not 0 <= vote.get("score", 0) <= 100:
-            raise ValueError("Score must be between 0 and 100")
+        if not 0 <= vote.get("score", 0) <= 10:
+            raise ValueError("Score must be between 0 and 10")
 
         if not vote.get("critic_id"):
             raise ValueError("critic_id is required")
@@ -264,12 +219,10 @@ class ResilientAgent(Agent):
             return self.safe_schedule(task_id)
 
         elif error.current_state == "SUSPENDED":
-            # Resume then schedule
-            self.resume()
-            self.run()  # Back to RUNNING first
-            self.complete()  # Finish current work
-            # Now agent should be schedulable
-            return False  # Caller should retry
+            # Its task is not finished. Resume and finish that first, then call
+            # complete() and ready().
+            print(f"Agent suspended with task: {self.current_task_id}")
+            return False
 
         elif error.current_state == "RUNNING":
             # Already busy
@@ -277,10 +230,10 @@ class ResilientAgent(Agent):
             return False
 
         elif error.current_state == "FAILED":
-            # Attempt recovery first
+            # Attempt recovery first. Your on_recovery_start has to call
+            # complete_recovery(), or the agent stays in RECOVERING.
             self.recover()
-            # Recovery might take time, return False
-            return False
+            return False  # Caller should retry
 
         else:
             # Unexpected state
@@ -293,7 +246,7 @@ class ResilientAgent(Agent):
 
 Ensure clean shutdown even when errors occur:
 
-```python
+```python title="Fragment: needs my_agent, process, registry, router"
 import signal
 import sys
 from contextlib import contextmanager
@@ -318,7 +271,9 @@ def graceful_agent_lifecycle(agent, registry):
     signal.signal(signal.SIGTERM, shutdown_handler)
 
     try:
-        registry.register(agent.descriptor)
+        answer = registry.register(agent.descriptor)
+        if not answer.accepted:
+            raise RuntimeError(f"The registry refused the agent: {answer.reason}")
         registered = True
         yield agent
     except KeyboardInterrupt:
@@ -339,11 +294,17 @@ with graceful_agent_lifecycle(my_agent, registry) as agent:
 ### Shutdown with Activity Buffer Flush
 
 ```python
+import signal
+import sys
+from sw4rm.persistence import JSONFilePersistence
+from sw4rm.activity_buffer import PersistentActivityBuffer
+
 class ProductionAgent:
     """Agent with proper shutdown handling."""
 
-    def __init__(self, agent_id: str, data_dir: str):
+    def __init__(self, agent_id: str, data_dir: str, registry):
         self.agent_id = agent_id
+        self.registry = registry  # a RegistryClient
         self.buffer = PersistentActivityBuffer(
             persistence=JSONFilePersistence(f"{data_dir}/activity.json")
         )
@@ -391,18 +352,24 @@ stateDiagram-v2
     end note
 ```
 
-```python
+```python title="Fragment: needs envelope, queue_for_later, router"
 from enum import Enum
 import time
-from sw4rm.exceptions import RPCError
+import grpc
 
 class CircuitState(Enum):
     CLOSED = "closed"      # Normal operation
     OPEN = "open"          # Failing, reject requests
     HALF_OPEN = "half_open"  # Testing if recovered
 
+class CircuitOpen(Exception):
+    """The breaker did not make the call."""
+
+class Refused(Exception):
+    """The service answered with accepted=False."""
+
 class CircuitBreaker:
-    """Circuit breaker for SW4RM client calls."""
+    """Circuit breaker for SW4RM client calls. A refusal counts as a failure."""
 
     def __init__(
         self,
@@ -422,13 +389,15 @@ class CircuitBreaker:
             if time.time() - self.last_failure_time > self.recovery_timeout_s:
                 self.state = CircuitState.HALF_OPEN
             else:
-                raise RuntimeError("Circuit breaker is OPEN")
+                raise CircuitOpen("Circuit breaker is OPEN")
 
         try:
             result = func(*args, **kwargs)
+            if not result.accepted:
+                raise Refused(result.reason)
             self._record_success()
             return result
-        except RPCError as e:
+        except (grpc.RpcError, Refused):
             self._record_failure()
             raise
 
@@ -449,23 +418,22 @@ router_breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_s=60)
 
 try:
     router_breaker.call(router.send_message, envelope)
-except RuntimeError as e:
-    if "Circuit breaker is OPEN" in str(e):
-        # Service is down, use fallback
-        queue_for_later(envelope)
+except (grpc.RpcError, Refused, CircuitOpen) as error:
+    # Not delivered, or not known to be. Keep the message.
+    print("Not sent:", error)
+    queue_for_later(envelope)
 ```
 
 ## Client Error Summary
 
 | Client | Common Errors | Handling Strategy |
 |--------|--------------|-------------------|
-| `RouterClient` | `RPCError`, `TimeoutError` | Retry with backoff, queue on failure |
-| `RegistryClient` | `RPCError`, `ValidationError` | Validate before send, cache discovery |
-| `SchedulerClient` | `RPCError`, `PolicyViolationError` | Check policies, handle rejection |
+| `RouterClient` | `grpc.RpcError` | Retry with backoff, queue on failure |
+| `RegistryClient` | `grpc.RpcError` | Validate before send, cache discovery |
+| `SchedulerClient` | `grpc.RpcError` | Check policies, handle rejection |
 | `NegotiationRoomClient` | `ValueError`, `TimeoutError` | Validate votes, set appropriate timeout |
 | `WorkflowClient` | `CycleDetectedError`, `WorkflowBuilderError` | Validate DAG structure before execution |
-| `HandoffClient` | `RPCError`, `ValidationError` | Validate capabilities, handle rejection |
-| `ToolClient` | `TimeoutError`, `RPCError` | Timeout handling, fallback tools |
+| `ToolClient` | `grpc.RpcError` | Timeout handling, fallback tools |
 
 ## Best Practices
 

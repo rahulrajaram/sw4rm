@@ -1,5 +1,11 @@
 # 6.10. Logging Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Logging Client talks to the `sw4rm.logging.LoggingService` service. Use it to:
 
 - Ingest structured log events for audit trails and observability.
@@ -68,7 +74,7 @@ The service exposes one RPC:
 ## 6.10.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a Logging server, which you supply"
     import grpc
     import json
     from datetime import datetime, timezone
@@ -83,7 +89,7 @@ The service exposes one RPC:
 
     event = {
         "ts": ts,
-        "correlation_id": "corr-123",
+        "correlation_id": "a15dbbd7-0202-4a8c-a2d3-b902bbbcf406",
         "agent_id": "agent-1",
         "event_type": "task_started",
         "level": "INFO",
@@ -98,7 +104,7 @@ The service exposes one RPC:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { LoggingClient } from '@sw4rm/js-sdk';
 
     const client = new LoggingClient({ address: 'localhost:50060' });
@@ -124,7 +130,7 @@ The service exposes one RPC:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::logging::{LogEvent, LoggingClient};
 
     #[tokio::main]
@@ -137,7 +143,7 @@ The service exposes one RPC:
             "INFO".to_string(),
             r#"{"task_id": "task-1", "queue": "default"}"#.to_string(),
         )
-        .with_correlation_id("corr-123".to_string());
+        .with_correlation_id("a15dbbd7-0202-4a8c-a2d3-b902bbbcf406".to_string());
 
         let response = client.ingest(event).await?;
         println!("Ingest ok: {}", response.ok);

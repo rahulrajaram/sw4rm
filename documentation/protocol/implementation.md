@@ -3,7 +3,7 @@
 SW4RM has three distinct surfaces: normative protocol requirements, SDK helpers,
 and running services. A generated client does not imply that its server exists.
 The [source-derived RPC inventory](../reference/release-contract.md) lists the
-wire contract; this page describes implementation boundaries for the 0.7.0 target.
+wire contract; this page describes what the code does.
 
 ## Reference servers
 
@@ -11,9 +11,9 @@ wire contract; this page describes implementation boundaries for the 0.7.0 targe
 |---|---|---|
 | Registry | `sdks/py_sdk/reference-services/hive/registry_service.py` | Agent registration, heartbeat, SQLite state |
 | Router | `sdks/py_sdk/reference-services/hive/router_service.py` | Per-recipient queues, SQLite pending rows, consumer ACK and lease redelivery |
-| Scheduler | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Task scheduling/preemption and persisted task/activity state; demo orchestration is separate |
-| NegotiationRoom | `sdks/py_sdk/reference-services/coordination/negotiation_room_service.py` | SQLite/WAL proposal, vote, and decision storage and startup replay |
-| Handoff | `sdks/py_sdk/reference-services/coordination/handoff_service.py` | In-memory handoff requests and status, lost on restart; `CancelDelegation` is not implemented |
+| Scheduler | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Records tasks, preemption and shutdown requests in SQLite. It starts and stops nothing and tells no agent; demo orchestration is separate |
+| NegotiationRoom | `sdks/py_sdk/reference-services/coordination/negotiation_room_service.py` | SQLite/WAL proposal, vote, and decision storage and startup replay. No RPC records a decision: only code in the server's process can |
+| Handoff | `sdks/py_sdk/reference-services/coordination/handoff_service.py` | In-memory handoff requests and status, lost on restart. No RPC gives the outcome to the requesting agent; `CancelDelegation` is not implemented |
 | Workflow | `sdks/py_sdk/reference-services/coordination/workflow_service.py` | In-memory definitions and node state, lost on restart; it does not run nodes |
 | Activity, Connector, HITL, Logging, Negotiation, ReasoningProxy, SchedulerPolicy, Tool, Worktree | No reference server | Wire contracts; some SDKs provide local helpers or examples |
 
@@ -54,7 +54,7 @@ For example, an arithmetic-average strategy need not become confidence weighted.
 Quorum is a rule for counting participating critics; it does not establish critic
 independence, factual correctness, or authority to perform a deployment.
 
-Persistence formats and local runtime APIs are language-specific. Filesystem
+Python, JavaScript and Rust share the format of the activity file. Other persistence formats and local runtime APIs are language-specific. Filesystem
 snapshot stores assume a single writer. Python/JS/Rust/Elixir/Lisp test results
 must be reported separately; a passing Python crash test is not evidence for
 another language. Lisp fsync support is explicitly platform dependent.
@@ -68,12 +68,32 @@ operational requirements beyond the reference stack. In particular:
   replicated consensus, high-availability failover, or arbitrary exactly-once
   side-effect guarantee.
 - The Python, JavaScript, and Rust reference routers send each message to every
-  known agent except the producer. They accept `ACKNOWLEDGEMENT` envelopes but do
-  not forward them. This profile does not implement general recipient
+  known agent except the producer. They send an
+  `ACKNOWLEDGEMENT` only to the producer of the message that it names. This profile does not implement general recipient
   addressing, durable offline
   actor activation, or per-recipient authorization.
 - Consumer identity fields are not authentication. TLS, access policy,
   isolation, and deployment supervision require application/operator work.
+- Routers do not deduplicate. They drop a message that waits longer than its
+  `ttl_ms`, and send its producer a `FAILED` ACK if nobody received it.
+- An agent never gets its own messages. The router keeps the queue of an agent that has
+  gone away, until the queue is full or the messages expire.
+- `AgentDescriptor` has no field for tool descriptors. Agents have to publish them another way.
+- Error codes of the specification that are not in `ErrorCode`, such as
+  `hitl_unavailable`, can be carried only as text.
+- The Registry has no RPC to list agents or to find them by capability, and the
+  Scheduler has none to read a task's status. Results travel as messages.
+- The reference stack also has no dead letter queue, no NACK envelopes from the
+  router, no broadcast when an agent joins or leaves, no timeouts for agent states,
+  no preemption by communication class or rate limit for `PRIVILEGED` agents, no
+  check for overlapping task scopes, and no `max_parallel_instances`.
+- Worktree confinement, tool isolation and budgets, and the policy for an
+  unavailable human are requirements for your own servers. Nothing here enforces them.
+- The reference Workflow service stores definitions and state. It runs no
+  node. Your code runs them, and reports each finished one with `ResumeWorkflow`.
+- `communication_class` and a task's `scope` are stored and have no effect.
+- `hlc_timestamp` is a placeholder in every SDK: it is the local clock's time with a
+  host name, not a hybrid logical clock. Do not order events by it.
 - Application ACK stages do not release router delivery rows automatically.
 - A2A gateway endpoints are an implemented subset, not certification against
   every operation or the latest A2A release.

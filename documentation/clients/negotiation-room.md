@@ -226,6 +226,15 @@ sequenceDiagram
     Co-->>Pr: NegotiationDecision
 ```
 
+**No RPC records a decision.** `GetDecision` and `WaitForDecision` of the reference
+service find one only if code in the server's own process called `store_decision`. The
+SDKs' `NegotiationRoomClient` works on a store in your process, so the producer, the
+critics and the coordinator must share that process or store. The Elixir room is one
+process too, and has no function that waits. In Common Lisp, every method of
+`negotiation-room-client` signals `UNIMPLEMENTED`; use `in-memory-negotiation-room-store`.
+If your agents run apart, send the decision to them in a message through the
+[Router](router.md).
+
 Coordinator agents typically:
 
 - Fetch all votes for an artifact.
@@ -234,7 +243,7 @@ Coordinator agents typically:
 
 Python example:
 
-```python
+```python title="Illustrative: needs the proposal and votes from the steps above"
 from sw4rm.clients import NegotiationRoomClient
 from sw4rm.negotiation_types import (
     DecisionOutcome,
@@ -295,6 +304,8 @@ Score mapping:
 - Tie: 5.0
 - Majority failed (>50%): 2.5
 - All failed: 0.0
+
+Elixir's `MajorityVote` returns the winning vote and the counts, not a score.
 
 ### BordaCountAggregator
 
@@ -372,9 +383,12 @@ for name, strategy in strategies:
     ```python
     from sw4rm.clients import NegotiationRoomClient
     from sw4rm.negotiation_types import (
+        ArtifactType,
+        DecisionOutcome,
+        NegotiationDecision,
         NegotiationProposal,
         NegotiationVote,
-        ArtifactType,
+        aggregate_votes,
     )
 
     client = NegotiationRoomClient()
@@ -385,7 +399,7 @@ for name, strategy in strategies:
         producer_id="agent-producer",
         artifact=b"def hello(): pass",
         artifact_content_type="text/x-python",
-        requested_critics=["critic-1", "critic-2"],
+        requested_critics=["critic-1"],
         negotiation_room_id="room-1",
     )
 
@@ -404,14 +418,30 @@ for name, strategy in strategies:
     )
 
     client.submit_vote(vote)
+
+    # The coordinator decides. Nothing in the room decides by itself.
+    votes = client.get_votes("code-123")
+    client.store_decision(NegotiationDecision(
+        artifact_id="code-123",
+        outcome=DecisionOutcome.APPROVED,
+        votes=votes,
+        aggregated_score=aggregate_votes(votes),
+        policy_version="policy-1",
+        reason="Meets approval threshold",
+        negotiation_room_id="room-1",
+    ))
+
     decision = client.wait_for_decision("code-123", timeout_s=10.0)
+    print(decision.outcome)
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import {
       NegotiationRoomClient,
       ArtifactType,
+      DecisionOutcome,
+      aggregateVotes,
     } from '@sw4rm/js-sdk';
 
     const client = new NegotiationRoomClient();
@@ -438,22 +468,37 @@ for name, strategy in strategies:
       negotiationRoomId: 'room-1',
     });
 
+    // The coordinator decides. Without this, waitForDecision times out.
+    const votes = await client.getVotes('code-123');
+    await client.storeDecision({
+      artifactId: 'code-123',
+      outcome: DecisionOutcome.APPROVED,
+      votes,
+      aggregatedScore: aggregateVotes(votes),
+      policyVersion: 'policy-1',
+      reason: 'Meets approval threshold',
+      negotiationRoomId: 'room-1',
+    });
+
     const decision = await client.waitForDecision('code-123', 10000);
     console.log(decision.outcome);
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::negotiation_room_store::InMemoryNegotiationRoomStore;
     use sw4rm_sdk::clients::negotiation_room::{
-        ArtifactType, NegotiationProposal, NegotiationRoomClient, NegotiationVote,
+        ArtifactType, DecisionOutcome, NegotiationDecision, NegotiationProposal,
+        NegotiationRoomClient, NegotiationVote,
     };
+    use sw4rm_sdk::voting::aggregate_votes;
     use std::sync::Arc;
     use std::time::Duration;
 
     let store = Arc::new(InMemoryNegotiationRoomStore::new());
     let producer = NegotiationRoomClient::with_store(store.clone());
     let critic = NegotiationRoomClient::with_store(store.clone());
+    let coordinator = NegotiationRoomClient::with_store(store.clone());
 
     let proposal = NegotiationProposal::new(
         ArtifactType::Code,
@@ -461,7 +506,7 @@ for name, strategy in strategies:
         "agent-producer".to_string(),
         b"def hello(): pass".to_vec(),
         "text/x-python".to_string(),
-        vec!["critic-1".to_string(), "critic-2".to_string()],
+        vec!["critic-1".to_string()],
         "room-1".to_string(),
     );
 
@@ -480,6 +525,20 @@ for name, strategy in strategies:
     )?;
 
     critic.submit_vote(vote)?;
+
+    // The coordinator decides. Without this, wait_for_decision times out.
+    let votes = coordinator.get_votes("code-123")?;
+    let score = aggregate_votes(&votes)?;
+    coordinator.store_decision(NegotiationDecision::new(
+        "code-123".to_string(),
+        DecisionOutcome::Approved,
+        votes,
+        score,
+        "policy-1".to_string(),
+        "Meets approval threshold".to_string(),
+        "room-1".to_string(),
+    ))?;
+
     let decision = producer.wait_for_decision("code-123", Duration::from_secs(10))?;
     println!("{:?}", decision.outcome);
     ```

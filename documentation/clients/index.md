@@ -43,7 +43,19 @@ your process. For what each SDK implements and how parity is verified, see
 - [Policy Store](policy-store.md)
 - [Shared Context Manager](shared-context.md)
 
-## 6.3. Error Handling
+## 6.3. Elixir and Common Lisp
+
+The client pages show Python, JavaScript/TypeScript and Rust. Elixir and Common
+Lisp have the same RPCs under these names:
+
+| SDK | Every RPC | Convenience clients | Guide |
+|---|---|---|---|
+| Elixir | The generated stubs, for example `Sw4rm.Proto.Router.RouterService.Stub` | `Sw4rm.Clients.*`, for example `Sw4rm.Clients.Router` | [Elixir README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/ex_sdk/README.md) |
+| Common Lisp | `protocol-client`, `call-protocol-rpc`, `stream-protocol-rpc` | `router-client` and others in the package `sw4rm-sdk` | [Common Lisp README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/cl_sdk/README.md) |
+
+[SDK parity](../sdk-parity.md) has one example per SDK.
+
+## 6.4. Error Handling
 
 - [Exceptions Reference](exceptions.md) - Complete exception hierarchy and error codes
 - [Error Handling Patterns](error-handling.md) - Client-specific error handling strategies

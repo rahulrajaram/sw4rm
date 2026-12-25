@@ -20,7 +20,15 @@ The service exposes six RPCs:
 - `CompleteHandoff(CompleteHandoffRequest) -> CompleteHandoffResponse`
 - `CancelDelegation(CancelDelegation) -> CancelDelegationResponse`
 
-Current SDKs provide an in-memory implementation for development and testing.
+The reference service does not implement `CancelDelegation`: it answers `UNIMPLEMENTED`.
+
+**The requesting agent cannot learn the outcome from this service.** No RPC returns the
+answer or the result of a handoff to it. Let the target tell it in a message through the
+[Router](router.md).
+
+The SDKs' own `HandoffClient` keeps handoffs in the memory of one process. Two agents
+in different processes cannot use it together, and nothing is left after a restart.
+The reference service keeps them in memory too.
 
 ### HandoffStatus values
 
@@ -63,7 +71,7 @@ that service.
 |-------|------|-------------|
 | `request_id` | string | Request identifier (JS/TS supplies this; Rust generates it) |
 | `from_agent` | string | Initiating agent ID |
-| `to_agent` | string | Target agent ID (may be empty for capability routing) |
+| `to_agent` | string | Target agent ID. Required here: no SDK and no reference service finds an agent by capability |
 | `reason` | string | Human-readable reason |
 | `context_snapshot` | bytes | Serialized context for the receiving agent |
 | `capabilities_required` | list[string] | Required capabilities for the target agent |
@@ -125,7 +133,9 @@ that service.
 `request_handoff(&self, request: HandoffRequest) -> Result<HandoffResponse>`
 
 Note: The underlying gRPC proto returns `Empty`; SDK clients wrap this into a
-`HandoffResponse` with `accepted=True` and `status=PENDING` for convenience.
+`HandoffResponse`. In Python, `accepted=True` with `status=PENDING` means only that the
+request was stored. Read the answer of the target with `get_handoff_status`. In
+JavaScript, `requestHandoff` waits for the answer.
 
 ### `accept_handoff` / `acceptHandoff`
 
@@ -213,7 +223,7 @@ Note: The underlying gRPC proto returns `Empty`; SDK clients wrap this into a
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { HandoffClient } from '@sw4rm/js-sdk';
 
     const client = new HandoffClient();
@@ -238,7 +248,7 @@ Note: The underlying gRPC proto returns `Empty`; SDK clients wrap this into a
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::handoff::{HandoffClient, HandoffRequest};
 
     let client = HandoffClient::new();
@@ -268,7 +278,6 @@ For complete runnable examples demonstrating Handoff usage:
 
 ## 6.11.5. Error Handling
 
-- Python raises `RuntimeError` if a gRPC stub is configured but unavailable.
-- Python raises `ValueError` for missing handoff IDs or invalid state transitions.
-- JavaScript/TypeScript throws `HandoffValidationError` for invalid requests and `HandoffTimeoutError` when a request times out.
+- Python raises `ValueError` for an empty `to_agent`, an unknown handoff ID or an invalid state transition. A request that nobody answered within `timeout` has the status `EXPIRED`.
+- JavaScript/TypeScript throws `HandoffValidationError` for invalid requests. After `timeoutMs`, 30 seconds by default, `requestHandoff` returns `accepted: false` with the code `ACK_TIMEOUT`.
 - Rust returns `Error::Config` for invalid state transitions and `Error::Internal` for storage lock failures.

@@ -145,7 +145,7 @@ Critics evaluate artifacts and submit votes containing:
 
 The Coordinator computes `AggregatedScore` from all votes:
 
-```python
+```python title="Fragment: needs vote1, vote2, vote3"
 # Python SDK example
 from sw4rm.voting import VotingAggregator, ConfidenceWeightedAggregator
 
@@ -171,7 +171,7 @@ print(f"Vote count: {aggregated.vote_count}")
 
 For synchronous workflows, Producers can block until a decision is rendered:
 
-```python
+```python title="Fragment: needs artifact_id, client"
 # Wait for decision with timeout
 decision = client.wait_for_decision(
     artifact_id=artifact_id,
@@ -258,31 +258,23 @@ message HandoffRequest {
 ### Accept/Reject Semantics
 
 ```python
-# Python SDK example - initiating and accepting a handoff
 from sw4rm.clients import HandoffClient
-from sw4rm.handoff import deserialize_context
 from sw4rm.handoff.types import HandoffRequest
 
-client = HandoffClient()
-request = HandoffRequest(
+# The producer asks for the handoff. `response.accepted` would mean only that the
+# request was recorded.
+producer = HandoffClient()
+response = producer.request_handoff(HandoffRequest(
     from_agent="producer-1",
     to_agent="reviewer-1",
     reason="Needs security review",
-    context_snapshot=b"...",
+    context_snapshot=b'{"task": "review-42"}',
     capabilities_required=["security-review"],
-)
-
-response = client.request_handoff(request)
-if response.accepted and can_handle(request.capabilities_required):
-    client.accept_handoff(response.handoff_id)
-    context = deserialize_context(request.context_snapshot)
-    process_handoff_work(context)
-else:
-    client.reject_handoff(
-        response.handoff_id,
-        reason="Missing required capabilities"
-    )
+))
 ```
+
+Only the target, `reviewer-1`, may accept or reject it. See
+[Handoff Client](../clients/handoff.md) for its side of the exchange.
 
 ### Context Transfer
 
@@ -450,18 +442,20 @@ Implementations MUST validate workflow definitions to ensure they form valid Dir
 - **Purpose**: The ID links related messages in a conversation or workflow.
 - **Behavior**: Response messages copy the `correlation_id` from the request.
 
-```python
+```python title="Fragment: needs MessageType, result_data, task_data"
+from sw4rm.envelope import build_envelope
+
 # Request
 request = build_envelope(
     message_type=MessageType.DATA,
-    correlation_id="workflow-123",
+    correlation_id="e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",
     payload=task_data
 )
 
 # Response uses same correlation_id
 response = build_envelope(
     message_type=MessageType.DATA,
-    correlation_id="workflow-123",  # Same as request
+    correlation_id="e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",  # Same as request
     payload=result_data
 )
 ```
@@ -470,9 +464,11 @@ response = build_envelope(
 
 - **Format**: The caller provides a deterministic string.
 - **Purpose**: The token enables safe retry of operations.
-- **Behavior**: The Router deduplicates messages with the same token within the deduplication window.
+- **Behavior**: The Router deduplicates messages with the same token within the deduplication window. The reference routers do not; see [known deviations](../release-status.md#known-deviations).
 
-```python
+```python title="Fragment: needs MessageType, agent_id, content_hash, data, task_id"
+from sw4rm.envelope import build_envelope
+
 # Generate deterministic token for retry safety
 token = f"{agent_id}:{task_id}:{content_hash}"
 

@@ -14,14 +14,13 @@ the protocol in Python, JavaScript/TypeScript, Rust, Elixir, and Common Lisp.
 
 The repository includes Python reference services for Registry, Router, Scheduler,
 NegotiationRoom, Handoff, and Workflow. Handoff and Workflow keep their state in
-memory and lose it on restart. Other protocol services have contracts and client
-helpers but no reference backend. See [implementation coverage](documentation/protocol/implementation.md)
+memory and lose it on restart. The Scheduler records tasks but does not run them. Other protocol services have contracts and client
+helpers but no reference backend. See [implementation coverage](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/protocol/implementation.md)
 before choosing a deployment architecture. This is an experimental toolkit,
 with a narrower implemented surface than the full specification.
 
-**Published packages are 0.6.0. The next release target is 0.7.0, currently
-unpublished.** The new router requires consumer delivery acknowledgements.
-Read [release status and migration](documentation/release-status.md) before
+Since version 0.7.0 the router requires consumer delivery acknowledgements.
+Read [release status and migration](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md) before
 mixing SDK/server versions.
 
 ## Features
@@ -34,34 +33,28 @@ mixing SDK/server versions.
   with language-specific APIs and per-SDK tests.
 - Persistent activity buffers with explicit failure handling on supported
   backends. Applications remain responsible for idempotent external effects.
-- An [A2A gateway](a2a_gateway/README.md) exposing a subset of task operations.
+- An [A2A gateway](https://github.com/rahulrajaram/sw4rm/blob/master/a2a_gateway/README.md) exposing a subset of task operations.
 
-The [generated release reference](documentation/reference/release-contract.md)
+The [generated release reference](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/reference/release-contract.md)
 lists the actual RPCs and every version carrier. Counts are generated from source;
 passing test counts are reported by CI rather than copied into this README.
 
 ## Installation
 
-These commands install the currently published **0.6.0** packages:
-
 ```bash
-pip install sw4rm-sdk==0.6.0
-npm install @sw4rm/js-sdk@0.6.0
+pip install sw4rm-sdk          # Python
+npm install @sw4rm/js-sdk      # JavaScript/TypeScript
+cargo add sw4rm-sdk            # Rust
 ```
 
-```toml
-# Cargo.toml
-[dependencies]
-sw4rm-sdk = "0.6.0"
-```
-
-```elixir
+```elixir title="Illustrative: a line for mix.exs"
 # mix.exs: deps/0
-[{:sw4rm_sdk, "~> 0.6.0"}]
+[{:sw4rm_sdk, "~> 0.7"}]
 ```
 
-For the **0.7.0 development contract**, use this checkout consistently for
-servers and clients. Python source setup:
+The packages contain the client libraries. The reference servers run from a
+checkout of this repository; use the tag of the version that you installed. To
+work on the SDK itself, set up the checkout for Python:
 
 ```bash
 python -m pip install -e ".[dev,test]"
@@ -70,15 +63,15 @@ python scripts/smoke_protos.py
 
 | SDK | Setup, API, and tests |
 |---|---|
-| Python | [SDK README](sdks/py_sdk/README.md) |
-| JavaScript/TypeScript | [SDK README](sdks/js_sdk/README.md) |
-| Rust | [SDK README](sdks/rust_sdk/README.md) |
-| Elixir | [SDK README](sdks/ex_sdk/README.md) |
-| Common Lisp | [SDK README](sdks/cl_sdk/README.md) |
+| Python | [SDK README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/py_sdk/README.md) |
+| JavaScript/TypeScript | [SDK README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/js_sdk/README.md) |
+| Rust | [SDK README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/rust_sdk/README.md) |
+| Elixir | [SDK README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/ex_sdk/README.md) |
+| Common Lisp | [SDK README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/cl_sdk/README.md) |
 
 Common Lisp is loaded as an ASDF system from the checkout; the linked README
 states its transport and persistence platform requirements. A package version
-does not imply identical runtime implementations or interchangeable snapshot files.
+does not imply identical runtime implementations or, beyond the activity files of Python, JavaScript and Rust, interchangeable snapshot files.
 
 ## Quick start
 
@@ -102,7 +95,7 @@ it in an untracked `.env` file: later commands such as `docker compose down` nee
 
 The usual stack runs Registry on 50052, Router on 50051, Scheduler on 50053, and
 the A2A gateway on 8080. NegotiationRoom is a separate service.
-Follow [Your first agent](documentation/quickstart/first-agent.md) for a producer
+Follow [Your first agent](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/quickstart/first-agent.md) for a producer
 and consumer that explicitly acknowledge deliveries. Registry registration alone
 does not demonstrate completed work.
 
@@ -116,17 +109,17 @@ progress separately; they do not release a delivery row.
 This is at-least-once delivery. If an external side effect succeeds and the
 consumer dies before persisting completion, the effect may happen again.
 A deduplication token alone cannot close that transaction boundary. See
-[the router contract](documentation/clients/router.md) and
-[recovery limits](documentation/release-status.md).
+[the router contract](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/clients/router.md) and
+[recovery limits](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md).
 
 ## Protocol, architecture, and configuration
 
-- [Overview](documentation/overview.md): concepts and operating boundaries.
-- [Specification](documentation/protocol/spec.md): normative requirements.
-- [Implementation coverage](documentation/protocol/implementation.md): service-backed and local features.
-- [SDK clients](documentation/clients/index.md): language-specific APIs.
-- [Examples](documentation/examples/index.md): runnable and illustrative examples.
-- [A2A gateway](a2a_gateway/README.md): implemented HTTP/JSON-RPC endpoints.
+- [Overview](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/overview.md): concepts and operating boundaries.
+- [Specification](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/protocol/spec.md): normative requirements.
+- [Implementation coverage](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/protocol/implementation.md): service-backed and local features.
+- [SDK clients](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/clients/index.md): language-specific APIs.
+- [Examples](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/examples/index.md): runnable and illustrative examples.
+- [A2A gateway](https://github.com/rahulrajaram/sw4rm/blob/master/a2a_gateway/README.md): implemented HTTP/JSON-RPC endpoints.
 
 The default reference deployment assumes a trusted environment. Identity fields
 are not authentication, and the repository does not supply replicated consensus
@@ -166,7 +159,7 @@ The release-contract check covers all five SDK versions, exported versions,
 lockfiles, packaged proto copies, and generated reference pages. The Elixir SDK
 takes its exported version from `mix.exs`, which the check reads. Behavioral
 parity is exercised by SDK tests and shared conformance vectors. Documentation
-CI runs on source changes too. See [documentation maintenance](documentation/documentation-contract.md)
+CI runs on source changes too. See [documentation maintenance](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/documentation-contract.md)
 for updating generated material and testing drift detection.
 
 For the Python package, generate the protobuf bindings, then build and import the
@@ -184,15 +177,19 @@ python scripts/check_python_artifact.py dist/*.whl
 Use the version tool to prepare a local release candidate:
 
 ```bash
-python scripts/bump_version.py 0.7.0
+python scripts/bump_version.py X.Y.Z
 python scripts/release_contract.py
 ```
 
 Publishing is tag-driven and requires explicit maintainer review. The release
 workflows generate/check package contents before upload. No release is implied by
-a manifest bump. See [CONTRIBUTING](CONTRIBUTING.md) and
-[release migration](documentation/release-status.md).
+a manifest bump. See [RELEASES](https://github.com/rahulrajaram/sw4rm/blob/master/RELEASES.md), [CONTRIBUTING](https://github.com/rahulrajaram/sw4rm/blob/master/CONTRIBUTING.md) and
+[release migration](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md).
+
+## Security
+
+Report a vulnerability privately; see the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](https://github.com/rahulrajaram/sw4rm/blob/master/LICENSE).

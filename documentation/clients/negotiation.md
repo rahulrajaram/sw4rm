@@ -1,5 +1,11 @@
 # 6.13. Negotiation Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Negotiation Client talks to the `sw4rm.negotiation.NegotiationService` service. Use it to:
 
 - Open multi-agent negotiation sessions.
@@ -167,7 +173,7 @@ The service exposes six RPCs:
 ## 6.13.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a Negotiation server, which you supply"
     import grpc
     from sw4rm.clients import NegotiationClient
 
@@ -176,7 +182,7 @@ The service exposes six RPCs:
 
     client.open(
         negotiation_id="neg-design-001",
-        correlation_id="workflow-123",
+        correlation_id="e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",
         topic="API Design Review",
         participants=["architect-1", "security-agent", "reviewer-1"],
         intensity=3,
@@ -206,7 +212,7 @@ The service exposes six RPCs:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { NegotiationClient } from '@sw4rm/js-sdk';
 
     const client = new NegotiationClient({ address: 'localhost:50058' });
@@ -243,7 +249,7 @@ The service exposes six RPCs:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use std::time::Duration;
     use sw4rm_sdk::clients::NegotiationClient;
     use sw4rm_sdk::proto::sw4rm::common::DebateIntensity;
@@ -255,7 +261,7 @@ The service exposes six RPCs:
         client
             .open(
                 "neg-design-001",
-                "workflow-123",
+                "e9aa535e-4f6c-48ae-ad13-f93a99dcf4f1",
                 "API Design Review",
                 vec![
                     "architect-1".to_string(),

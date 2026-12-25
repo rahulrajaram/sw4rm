@@ -88,6 +88,29 @@ options), see the documentation handbook at `documentation/README.md` in the
 repository — it is excluded from the published site on purpose and lives only
 in the source tree.
 
+## Code samples
+
+`python scripts/check_samples.py` runs every Python sample in the README and on
+the website against the Python reference services, each in an empty directory. A
+sample that is not run needs a title that says why. Readers see the title too:
+
+| Title | Use it for |
+|---|---|
+| none | A complete Python sample. It must end with status 0 |
+| `Runs until stopped` | A complete program that keeps running |
+| `Fragment: needs channel, my_agent` | Code that uses names the reader supplies. The title lists all of them |
+| `Illustrative: from the SDK source` | A quotation. The check compares names and parameters with the source |
+| `Illustrative: <reason>` | Anything else, including every sample in another language |
+
+Labelled Python samples must still parse and import only names that the SDK has.
+In JavaScript, Rust, Elixir and Common Lisp samples, the names taken from the SDK
+must exist: imports, methods and RPCs. These samples are not compiled, so wrong
+arguments or types are not found. Shell samples need no title; only their syntax is checked. The first example in
+each SDK's README runs separately, against the installed package.
+
+The services use their documented ports. If these are taken on your machine, add
+`--private-network` (Linux). `--static` skips the runs.
+
 ## Additional techniques worth adopting next
 
 - **Change-focused review:** present the changed contract, affected SDKs,

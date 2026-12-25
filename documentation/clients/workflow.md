@@ -18,8 +18,9 @@ flowchart LR
 A node waits until all of its dependencies reach `COMPLETED`. Python's `execute()`
 runs nodes one at a time in the order given by `topological_sort()`;
 `get_execution_plan()` only shows which nodes could run together. The
-JavaScript/TypeScript and Rust clients do not run nodes: when you mark a node
-`COMPLETED`, they mark the nodes that were waiting for it `READY`.
+JavaScript/TypeScript and Rust clients do not run nodes. When you complete a node, they
+mark the nodes that were waiting only for it `READY`: JavaScript in `updateNodeState`, Rust
+in `resume_workflow`. Rust's `update_node_state` changes only the node that you name.
 
 ## 6.16.1. Service Overview
 
@@ -29,6 +30,10 @@ The service exposes four RPCs:
 - `StartWorkflow(StartWorkflowRequest) -> StartWorkflowResponse`
 - `GetWorkflowState(GetWorkflowStateRequest) -> GetWorkflowStateResponse`
 - `ResumeWorkflow(ResumeWorkflowRequest) -> ResumeWorkflowResponse`
+
+The reference service runs no node. `ResumeWorkflow` tells it that a node is done: it
+marks the node `COMPLETED`, and the nodes that waited only for it `READY`. No RPC reports
+a failed node.
 
 Field names are snake_case in Python/Rust and camelCase in JS/TS.
 
@@ -51,6 +56,9 @@ Field names are snake_case in Python/Rust and camelCase in JS/TS.
 | `SCHEDULE` | Triggered on a schedule (cron-like). |
 | `MANUAL` | Triggered by explicit user action. |
 | `DEPENDENCY` | Triggered by dependency completion (JS/TS + Rust). |
+
+The trigger type is only stored. No SDK or reference service starts a node because
+of an event, a schedule or a person's action: your code has to do that.
 
 ### WorkflowDefinition fields
 
@@ -138,6 +146,10 @@ Python's `WorkflowClient` is an engine for a single workflow definition, while J
 
 **Rust**
 `update_node_state(&self, instance_id: &str, node_id: &str, status: NodeStatus, output: Option<String>, error: Option<String>) -> Result<()>`
+
+### `resume_workflow` (Rust)
+
+`resume_workflow(&self, instance_id: &str, node_id: &str, output: Option<String>, workflow_data: Option<String>) -> Result<WorkflowInstance>`
 
 ### `get_workflow_definition` / `getWorkflowDefinition`
 
@@ -264,8 +276,12 @@ All mapping/metadata setters raise `WorkflowBuilderError` if the node is missing
         print(node_id, node_state.status)
     ```
 
+    This prints `COMPLETED` for both nodes, although no agent did anything: without
+    an executor, the engine only walks through the graph. Pass `executor=` to do the
+    work; see [Workflow Engine](workflow-engine.md).
+
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { WorkflowClient, TriggerType, NodeStatus } from '@sw4rm/js-sdk';
 
     const client = new WorkflowClient();
@@ -312,9 +328,9 @@ All mapping/metadata setters raise `WorkflowBuilderError` if the node is missing
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use std::collections::HashMap;
-    use sw4rm_sdk::clients::workflow::{NodeStatus, TriggerType, WorkflowClient, WorkflowDefinition, WorkflowNode};
+    use sw4rm_sdk::clients::workflow::{TriggerType, WorkflowClient, WorkflowDefinition, WorkflowNode};
 
     fn main() -> sw4rm_sdk::Result<()> {
         let client = WorkflowClient::new();
@@ -333,13 +349,14 @@ All mapping/metadata setters raise `WorkflowBuilderError` if the node is missing
         let workflow_id = client.create_workflow(definition)?;
         let instance = client.start_workflow(&workflow_id)?;
 
-        client.update_node_state(
+        // Marks draft COMPLETED and review READY.
+        let instance = client.resume_workflow(
             &instance.instance_id,
             "draft",
-            NodeStatus::Completed,
             Some("{\"draft\":\"ready\"}".to_string()),
             None,
         )?;
+        println!("{:?}", instance.node_states["review"].status);
 
         Ok(())
     }

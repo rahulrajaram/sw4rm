@@ -4,9 +4,8 @@ SW4RM defines messages and coordination rules for agents implemented in differen
 languages. This repository supplies five SDKs and a Python reference stack for
 registration, routing, scheduling, and negotiation-room state.
 
-The next release target is 0.7.0; published packages remain 0.6.0. Read
-[release status and migration](release-status.md) before mixing SDK and server
-versions.
+Read [release status and migration](release-status.md) before mixing SDK and
+server versions.
 
 ## 1.1 When it is useful
 
