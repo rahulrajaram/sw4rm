@@ -190,7 +190,15 @@ async function main() {
       }
       log('generate: invoking claude…');
       const resultObj = await runClaude(prompt);
-      const filesWritten = writeFrontendFiles(resultObj, prompt);
+      let filesWritten: string[];
+      try {
+        filesWritten = writeFrontendFiles(resultObj, prompt);
+      } catch (error) {
+        const problem = `files not written: ${(error as Error).message}`;
+        logError(problem);
+        await sendReport({ schema_version: 1, stage: 'generate', status: 'error', info: { error: problem } }, corr);
+        return;
+      }
       const report = { schema_version: 1, stage: 'generate', status: 'ok', files: filesWritten };
       await sendReport(report, corr);
       const preview = filesWritten.slice(0, 5).join(', ') + (filesWritten.length > 5 ? '…' : '');

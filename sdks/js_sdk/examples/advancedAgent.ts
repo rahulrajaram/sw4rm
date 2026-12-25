@@ -269,14 +269,10 @@ class AdvancedAgent {
       correlation_id: envelope.correlation_id,
     });
 
-    try {
-      const result = await this.router.sendMessage(responseEnvelope);
-      console.log(`[Data] Echo sent: accepted=${result.accepted}`);
-      return 'data_processed';
-    } catch (err) {
-      console.error('[Data] Echo failed:', err);
-      return 'data_echo_failed';
-    }
+    const result = await this.router.sendMessage(responseEnvelope);
+    console.log(`[Data] Echo sent: accepted=${result.accepted}`);
+    if (!result.accepted) throw new Error(`echo refused: ${result.reason}`);
+    return 'data_processed';
   }
 
   /**
@@ -472,9 +468,9 @@ class AdvancedAgent {
   }
 
   /**
-   * Process a single incoming message.
+   * Process a single incoming message. Returns false if its handler failed.
    */
-  private async processMessage(envelope: EnvelopeWire): Promise<void> {
+  private async processMessage(envelope: EnvelopeWire): Promise<boolean> {
     const messageId = envelope.message_id;
     const messageType = envelope.message_type;
 
@@ -488,7 +484,7 @@ class AdvancedAgent {
     if (!handler) {
       console.log(`[Process] No handler for type ${messageType}`);
       this.ackManager.mark(messageId, AckStage.REJECTED, 'no_handler');
-      return;
+      return true;
     }
 
     // Execute handler
@@ -497,9 +493,11 @@ class AdvancedAgent {
       const result = await handler(envelope);
       this.ackManager.mark(messageId, AckStage.FULFILLED, result);
       console.log(`[Process] Completed: ${result}`);
+      return true;
     } catch (err) {
       console.error('[Process] Handler failed:', err);
       this.ackManager.mark(messageId, AckStage.FAILED, String(err));
+      return false;
     }
   }
 
@@ -513,8 +511,8 @@ class AdvancedAgent {
 
     stream.on('data', async (item: StreamItem) => {
       if (this.stopRequested) return;
-      if (!isForAnother(item.msg.payload, this.agentId)) await this.processMessage(item.msg);
-      // After the work: until then the router would deliver it again.
+      // Without an acknowledgement the router delivers the message again.
+      if (!isForAnother(item.msg.payload, this.agentId) && !(await this.processMessage(item.msg))) return;
       await this.router.ackStreamItem(this.agentId, item)
         .catch((err) => console.error(`[Run] Will be delivered again: ${err.message}`));
     });
