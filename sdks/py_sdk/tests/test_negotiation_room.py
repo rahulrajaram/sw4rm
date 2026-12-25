@@ -21,6 +21,7 @@ from sw4rm.negotiation_types import (
     NegotiationProposal,
     NegotiationVote,
     NegotiationDecision,
+    AggregatedScore,
     aggregate_votes,
 )
 from sw4rm.policy_types import NegotiationPolicy
@@ -1101,3 +1102,55 @@ class TestNegotiationRoomSharedState:
         assert len(votes) == 10
         critic_ids = {v.critic_id for v in votes}
         assert critic_ids == {f"critic-{i}" for i in range(10)}
+
+
+# Decisions that must never be an approval (spec 17.5)
+
+
+def _votes(*passed_confidence, score=9.0):
+    return [
+        NegotiationVote(
+            artifact_id="a", critic_id=f"c{i}", score=score, confidence=confidence, passed=passed,
+            strengths=[], weaknesses=[], recommendations=[], negotiation_room_id="r",
+        )
+        for i, (passed, confidence) in enumerate(passed_confidence)
+    ]
+
+
+@pytest.mark.parametrize("votes, outcome", [
+    (_votes((False, 0.9), (False, 0.9)), DecisionOutcome.REVISION_REQUESTED),
+    (_votes((True, 0.9), (True, 0.9), (False, 0.9)), DecisionOutcome.REVISION_REQUESTED),
+    (_votes((True, 0.0)), DecisionOutcome.ESCALATED_TO_HITL),
+    (_votes((True, 0.9), (True, 0.29)), DecisionOutcome.ESCALATED_TO_HITL),
+    (_votes((True, 0.9), (True, 0.9), (True, 0.9), (True, 0.9), (False, 0.9)),
+     DecisionOutcome.APPROVED),
+])
+def test_high_scores_do_not_outweigh_the_votes(coordinator, sample_policy, votes, outcome):
+    from sw4rm.voting.strategies import ConfidenceWeightedAggregator, SimpleAverageAggregator
+
+    for aggregate in (
+        aggregate_votes, SimpleAverageAggregator().aggregate, ConfidenceWeightedAggregator().aggregate
+    ):
+        scores = aggregate(votes)
+        assert coordinator.apply_policy(scores, sample_policy) is outcome
+    reason = coordinator.generate_decision_reason(outcome, scores, votes, sample_policy)
+    assert reason.startswith(outcome.name) and "(9.00) below" not in reason
+
+
+def test_no_votes_are_not_an_approval(coordinator, sample_policy):
+    scores = AggregatedScore(10.0, 10.0, 10.0, 0.0, 10.0, vote_count=0)
+    assert coordinator.apply_policy(scores, sample_policy) is DecisionOutcome.ESCALATED_TO_HITL
+
+
+def test_a_decision_that_exists_is_returned_even_without_time(client, sample_proposal):
+    client.submit_proposal(sample_proposal)
+    with pytest.raises(TimeoutError):
+        client.wait_for_decision(sample_proposal.artifact_id, timeout_s=0)
+    votes = _votes((True, 0.9))
+    client.store_decision(NegotiationDecision(
+        artifact_id=sample_proposal.artifact_id, outcome=DecisionOutcome.APPROVED, votes=votes,
+        aggregated_score=aggregate_votes(votes), policy_version="1", reason="",
+        negotiation_room_id="r",
+    ))
+    decision = client.wait_for_decision(sample_proposal.artifact_id, timeout_s=0)
+    assert decision.outcome is DecisionOutcome.APPROVED

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class HitlClient:
     """Client for the SW4RM Human-in-the-Loop (HITL) Service.
@@ -10,20 +12,17 @@ class HitlClient:
     is low, risks are high, or policy requires human approval. The service
     manages invocation requests and captures human decisions.
 
+    ``timeout`` is how many seconds ``decide`` waits for the person. Without it
+    there is no limit, unlike in the other clients: a person may take long.
+
     Attributes:
         _channel: gRPC channel for service communication
         _stub: Generated gRPC stub for HitlService
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float | None = None) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import hitl_pb2, hitl_pb2_grpc  # type: ignore
-            self._pb2 = hitl_pb2
-            self._stub = hitl_pb2_grpc.HitlServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "hitl", "HitlService", timeout)
 
     def decide(self, invocation: Any) -> Any:
         """Submit a HITL invocation for human decision.
@@ -36,7 +35,12 @@ class HitlClient:
 
         Returns:
             HitlDecision with the human's decision (action,
-            decision_payload, rationale).
+            decision_payload, rationale). The action is approve, deny, modify
+            or defer. Only approve is an approval.
+
+        Raises:
+            TimeoutError: From sw4rm.exceptions, if nobody decided in time. This
+                and every other error is not an approval.
         """
         self._require()
         if not isinstance(invocation, self._pb2.HitlInvocation):
@@ -45,6 +49,4 @@ class HitlClient:
 
     def _require(self) -> None:
         if not self._stub:
-            raise RuntimeError(
-                "Protobuf stubs not generated for hitl. Run protoc to generate sw4rm/protos/*_pb2.py"
-            )
+            raise RuntimeError(STUBS_MISSING)

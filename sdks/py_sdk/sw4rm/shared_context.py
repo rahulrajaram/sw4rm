@@ -162,7 +162,9 @@ class SharedContextManager:
             context_id: The context identifier
 
         Returns:
-            The SharedContext instance if found, None otherwise
+            The SharedContext instance if found, None otherwise. It is the stored
+            object itself, so do not change its ``data``. Pass a changed copy to
+            ``update``, which checks the version.
 
         Example:
             >>> manager = SharedContextManager()
@@ -241,7 +243,9 @@ class SharedContextManager:
         """Acquire an exclusive lock on a shared context.
 
         Locks prevent other agents from updating the context until it's unlocked.
-        An agent can re-acquire a lock it already holds (idempotent).
+        An agent can re-acquire a lock it already holds (idempotent). A lock does
+        not expire. If its holder is gone, call ``unlock`` with the holder's ID,
+        which is in ``locked_by``.
 
         Args:
             context_id: The context identifier

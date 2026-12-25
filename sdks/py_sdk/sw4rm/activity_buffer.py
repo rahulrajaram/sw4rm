@@ -18,8 +18,65 @@ from .persistence import (
 
 logger = logging.getLogger(__name__)
 
+# AckStage.FAILED of common.proto. ``constants.FAILED`` is the agent state 10.
+_ACK_STAGE_FAILED = 5
+
 #: ACK stages after which a record needs no further ACK activity.
-FINISHED_ACK_STAGES = frozenset({C.FULFILLED, C.REJECTED, C.FAILED, C.TIMED_OUT})
+FINISHED_ACK_STAGES = frozenset({C.FULFILLED, C.REJECTED, _ACK_STAGE_FAILED, C.TIMED_OUT})
+
+
+_ACK_STAGE_NAMES = {
+    "ACK_STAGE_UNSPECIFIED": C.ACK_STAGE_UNSPECIFIED,
+    "RECEIVED": C.RECEIVED,
+    "READ": C.READ,
+    "FULFILLED": C.FULFILLED,
+    "REJECTED": C.REJECTED,
+    "FAILED": _ACK_STAGE_FAILED,
+    "TIMED_OUT": C.TIMED_OUT,
+}
+
+
+def _stage_number(stage: Any) -> int:
+    """Return the number of an ACK stage given by number or by name.
+
+    ``constants.FAILED`` is 10, an agent state. There is no ACK stage 10, and
+    releases up to 0.6.0 sent it for FAILED, so it means that.
+    """
+    if isinstance(stage, str) and stage in _ACK_STAGE_NAMES:
+        return _ACK_STAGE_NAMES[stage]
+    number = int(stage)
+    return _ACK_STAGE_FAILED if number == C.FAILED else number
+
+
+def _apply_ack(record: Any, stage: int, error_code: int, note: str) -> bool:
+    """Apply an ACK to a record. Returns False if it changes nothing.
+
+    A final stage stays as it is (spec 11.1), and progress never goes back.
+    Stage 0 stores only the error code and the note.
+    """
+    if stage not in _ACK_STAGE_NAMES.values():
+        problem = "its stage is unknown"
+    elif record.ack_stage in FINISHED_ACK_STAGES:
+        problem = f"the message already finished with stage {record.ack_stage}"
+    elif C.ACK_STAGE_UNSPECIFIED < stage < record.ack_stage:
+        problem = f"the message already reached stage {record.ack_stage}"
+    else:
+        record.ack(stage=stage or record.ack_stage, error_code=error_code, note=note)
+        if stage:
+            record.envelope["state"] = stage + 1  # EnvelopeState counts SENT too
+        return True
+    logger.warning(
+        "Ignored an ACK for %s at %d ms because %s: stage=%s error_code=%s note=%r (recorded at %d ms)",
+        record.message_id, int(time.time() * 1000), problem, stage, error_code, note, record.ts_ms,
+    )
+    return False
+
+
+def _apply_state(record: Any, state: int) -> None:
+    """Set the envelope state, and the ACK stage that means the same."""
+    record.envelope["state"] = state
+    if C.SENT < state <= C.TIMED_OUT_ENVELOPE:
+        record.ack_stage = state - 1
 
 
 def _drop_oldest_finished(
@@ -188,13 +245,15 @@ class ActivityBuffer:
         return rec
 
     def ack(self, ack: Dict[str, Any]) -> Optional[ActivityRecord]:
+        """Apply an ACK. Works as in :class:`PersistentActivityBuffer`."""
         target = str(ack.get("ack_for_message_id"))
         rec = self._by_id.get(target)
         if rec:
-            rec.ack(
-                stage=int(ack.get("ack_stage", C.ACK_STAGE_UNSPECIFIED)),
-                error_code=int(ack.get("error_code", C.ERROR_CODE_UNSPECIFIED)),
-                note=str(ack.get("note", "")),
+            _apply_ack(
+                rec,
+                _stage_number(ack.get("ack_stage", C.ACK_STAGE_UNSPECIFIED)),
+                int(ack.get("error_code", C.ERROR_CODE_UNSPECIFIED)),
+                str(ack.get("note", "")),
             )
         return rec
 
@@ -220,7 +279,7 @@ class ActivityBuffer:
         """
         rec = self._by_id.get(message_id)
         if rec:
-            rec.envelope["state"] = new_state
+            _apply_state(rec, new_state)
         return rec
 
     def get_by_idempotency_token(self, token: str) -> Optional[ActivityRecord]:
@@ -312,7 +371,7 @@ class PersistentActivityBuffer:
         A missing persistence file is a fresh start (no error). A corrupted or
         malformed one raises ActivityBufferLoadError by default; with
         load_failure_mode="empty" it logs loudly and starts degraded (never
-        silently), and the next save replaces it. Problems reaching the file,
+        silently), and keeps the damaged file under another name. Problems reaching it,
         such as missing permissions, always raise.
         """
         by_id: Dict[str, PersistentActivityRecord] = {}
@@ -331,9 +390,11 @@ class PersistentActivityBuffer:
         except ActivityBufferLoadError:
             if self.load_failure_mode != "empty":
                 raise
+            set_aside = getattr(self._persistence, "_set_aside", None)
             logger.exception(
                 "[ActivityBuffer] CORRUPTED persistence; starting DEGRADED "
-                "with an empty buffer — recovery state was not restored"
+                "with an empty buffer — recovery state was not restored. %s",
+                f"The damaged file is now {set_aside()}" if set_aside else "",
             )
             self._save_all = True
             return
@@ -473,15 +534,18 @@ class PersistentActivityBuffer:
         return self._record("out", envelope)
 
     def ack(self, ack: Dict[str, Any]) -> Optional[PersistentActivityRecord]:
-        """Process an acknowledgment for a previously recorded message."""
+        """Process an acknowledgment for a previously recorded message.
+
+        Returns the record if the message is known. An ACK that comes after the
+        final one, goes back, or has an unknown stage is logged and changes nothing.
+        """
         target = str(ack.get("ack_for_message_id"))
-        stage = int(ack.get("ack_stage", C.ACK_STAGE_UNSPECIFIED))
+        stage = _stage_number(ack.get("ack_stage", C.ACK_STAGE_UNSPECIFIED))
         error_code = int(ack.get("error_code", C.ERROR_CODE_UNSPECIFIED))
         note = str(ack.get("note", ""))
         with self._lock:
             rec = self._by_id.get(target)
-            if rec:
-                rec.ack(stage=stage, error_code=error_code, note=note)
+            if rec and _apply_ack(rec, stage, error_code, note):
                 self._changed[target] = None
         return rec
 
@@ -527,7 +591,7 @@ class PersistentActivityBuffer:
         with self._lock:
             rec = self._by_id.get(message_id)
             if rec:
-                rec.envelope["state"] = new_state
+                _apply_state(rec, new_state)
                 self._changed[message_id] = None
         return rec
 

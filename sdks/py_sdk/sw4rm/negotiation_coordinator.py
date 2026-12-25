@@ -40,10 +40,22 @@ class NegotiationCoordinator:
     def apply_policy(
         self, scores: AggregatedScore, policy: NegotiationPolicy
     ) -> DecisionOutcome:
-        """Apply score and variance thresholds to aggregated scores."""
-        return _sdk_decision(
+        """Apply score and variance thresholds to aggregated scores.
+
+        Scores that an aggregator of this SDK made from votes are not approved if
+        fewer than 80 % of the critics passed the artifact (REVISION_REQUESTED),
+        or if a vote has a confidence below 0.3 (ESCALATED_TO_HITL). No votes
+        are never an approval. Scores from elsewhere do not show how the critics
+        voted, so check ``should_escalate`` on the votes as well.
+        """
+        decision = _sdk_decision(
             apply_policy(scores.weighted_mean, scores.std_dev, _thresholds(policy))
         )
+        if decision is not DecisionOutcome.APPROVED:
+            return decision
+        if scores.vote_count == 0:
+            return DecisionOutcome.ESCALATED_TO_HITL
+        return scores._objection or decision
 
     def should_auto_approve(self, score: float, policy: NegotiationPolicy) -> bool:
         """Return whether a score meets the normalized approval threshold."""
@@ -72,13 +84,16 @@ class NegotiationCoordinator:
             )
         if outcome == DecisionOutcome.REVISION_REQUESTED:
             failed = sum(not vote.passed for vote in votes)
+            relation = "below" if scores.weighted_mean < threshold else "meets"
             return (
-                f"REVISION_REQUESTED: Weighted mean score ({scores.weighted_mean:.2f}) below "
+                f"REVISION_REQUESTED: Weighted mean score ({scores.weighted_mean:.2f}) {relation} "
                 f"threshold ({threshold:.2f}). {failed} of {scores.vote_count} critics "
                 f"marked as failed. Score range: {scores.min_score:.2f} to {scores.max_score:.2f}."
             )
         if outcome == DecisionOutcome.ESCALATED_TO_HITL:
             reasons = escalation_reasons(scores.std_dev, policy.diff_tolerance, votes)
+            if not reasons and any(vote.confidence < 0.3 for vote in votes):
+                reasons = ("a vote with confidence below 0.3",)
             reason = ", ".join(reasons) if reasons else "policy requirements"
             return (
                 f"ESCALATED_TO_HITL: {reason}. Score range: {scores.min_score:.2f} to "

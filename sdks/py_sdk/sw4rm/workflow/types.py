@@ -42,7 +42,9 @@ class NodeStatus(str, Enum):
 class TriggerType(str, Enum):
     """Trigger mechanism for node execution.
 
-    Defines how and when a node should be activated within the workflow.
+    Defines how and when a node should be activated within the workflow. This is
+    information for you: WorkflowEngine runs every node once its dependencies
+    have completed, whatever its trigger type.
     """
     EVENT = "event"          # Triggered by specific events
     SCHEDULE = "schedule"    # Triggered on a schedule (cron-like)
@@ -106,6 +108,10 @@ class WorkflowDefinition:
             raise ValueError("workflow_id must be a non-empty string")
         if not self.nodes:
             raise ValueError("workflow must contain at least one node")
+
+        for key, node in self.nodes.items():
+            if key != node.node_id:
+                raise ValueError(f"nodes[{key!r}] has the node_id {node.node_id!r}")
 
         # Validate all dependency references exist
         all_node_ids = set(self.nodes.keys())

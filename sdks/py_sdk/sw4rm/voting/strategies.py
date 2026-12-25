@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from sw4rm.negotiation_types import AggregatedScore, NegotiationVote
+from sw4rm.negotiation_types import AggregatedScore, NegotiationVote, _judged
 
 
 class AggregationStrategy(Protocol):
@@ -72,14 +72,14 @@ class SimpleAverageAggregator:
         std_dev = variance ** 0.5
 
         # For simple average, weighted_mean equals mean
-        return AggregatedScore(
+        return _judged(AggregatedScore(
             mean=mean,
             min_score=min_score,
             max_score=max_score,
             std_dev=std_dev,
             weighted_mean=mean,
             vote_count=len(votes),
-        )
+        ), votes)
 
 
 class ConfidenceWeightedAggregator:
@@ -127,14 +127,14 @@ class ConfidenceWeightedAggregator:
             # Fallback to simple mean if all confidences are zero
             weighted_mean = mean
 
-        return AggregatedScore(
+        return _judged(AggregatedScore(
             mean=mean,
             min_score=min_score,
             max_score=max_score,
             std_dev=std_dev,
             weighted_mean=weighted_mean,
             vote_count=len(votes),
-        )
+        ), votes)
 
 
 class MajorityVoteAggregator:
@@ -195,14 +195,14 @@ class MajorityVoteAggregator:
         variance = sum((s - mean) ** 2 for s in scores) / len(scores)
         std_dev = variance ** 0.5
 
-        return AggregatedScore(
+        return _judged(AggregatedScore(
             mean=mean,
             min_score=min_score,
             max_score=max_score,
             std_dev=std_dev,
             weighted_mean=majority_score,
             vote_count=len(votes),
-        )
+        ), votes)
 
 
 class BordaCountAggregator:
@@ -263,11 +263,11 @@ class BordaCountAggregator:
 
         borda_score = weighted / total_points
 
-        return AggregatedScore(
+        return _judged(AggregatedScore(
             mean=mean,
             min_score=min_score,
             max_score=max_score,
             std_dev=std_dev,
             weighted_mean=borda_score,
             vote_count=n,
-        )
+        ), votes)

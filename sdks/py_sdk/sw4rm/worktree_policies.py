@@ -13,6 +13,7 @@ the TTL expires.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time as _time
 from dataclasses import dataclass, asdict
@@ -21,6 +22,8 @@ from typing import Dict, Optional, Any, Protocol, Callable
 from enum import Enum
 
 from sw4rm._files import replace_file
+
+logger = logging.getLogger(__name__)
 
 
 class BindingAction(Enum):
@@ -151,20 +154,24 @@ class WorktreePersistence:
         replace_file(self.file_path, json.dumps(data, indent=2))
 
     def load_binding(self) -> Optional[WorktreeBinding]:
-        """Load binding from file."""
-        if not self.file_path.exists():
+        """Load binding from file.
+
+        Raises ValueError if the file is damaged. Treating it as empty would
+        erase it on the next save.
+        """
+        try:
+            content = self.file_path.read_bytes()
+        except FileNotFoundError:
             return None
 
         try:
-            with open(self.file_path) as f:
-                data = json.load(f)
-            
-            binding_data = data.get("binding")
-            if binding_data:
-                return WorktreeBinding.from_dict(binding_data)
-            return None
-        except (json.JSONDecodeError, KeyError, OSError):
-            return None
+            data = json.loads(content)
+            if data.get("version", "1.0") != "1.0":
+                raise ValueError(f"unknown version {data['version']!r}")
+            binding = data["binding"]
+            return None if binding is None else WorktreeBinding.from_dict(binding)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"Worktree file is damaged: {self.file_path}: {exc!r}") from exc
 
     def clear(self) -> None:
         """Remove the persistence file."""
@@ -186,6 +193,9 @@ class PersistentWorktreeState:
     When approve_switch is called with a TTL, a background timer automatically
     reverts the agent to its home worktree when the TTL expires, matching the
     JS SDK behavior.
+
+    Only the home binding is stored. After a restart the agent is back at home,
+    so a restart never extends a switch.
     """
 
     def __init__(
@@ -208,21 +218,24 @@ class PersistentWorktreeState:
         self._load_from_persistence()
 
     def _load_from_persistence(self) -> None:
-        """Load binding from persistent storage."""
-        try:
-            self._binding = self._persistence.load_binding()
-            if self._binding:
-                print(f"[Worktree] Restored binding to {self._binding.repo_id}/{self._binding.worktree_id}")
-        except Exception as e:
-            print(f"[Worktree] Failed to load binding from persistence: {e}")
-            self._binding = None
+        """Load the home binding. Raises ValueError if the file is damaged."""
+        self._binding = self._persistence.load_binding()
+        if self._binding:
+            self._home_binding = self._copy(self._binding)
+            self._set_state("BOUND_HOME")
 
-    def _save_to_persistence(self) -> None:
-        """Save current binding to persistent storage."""
-        try:
-            self._persistence.save_binding(self._binding)
-        except Exception as e:
-            print(f"[Worktree] Failed to save binding to persistence: {e}")
+    @staticmethod
+    def _copy(binding: WorktreeBinding) -> WorktreeBinding:
+        return WorktreeBinding(
+            repo_id=binding.repo_id,
+            worktree_id=binding.worktree_id,
+            bound_at=binding.bound_at,
+            metadata=dict(binding.metadata or {}),
+        )
+
+    def _set_state(self, state: str) -> None:
+        logger.info("[Worktree] %s -> %s (%s)", self._state, state, self._binding)
+        self._state = state
 
     def bind(self, repo_id: str, worktree_id: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
         """Bind to a worktree with policy validation (UNBOUND -> BOUND_HOME).
@@ -233,7 +246,9 @@ class PersistentWorktreeState:
             metadata: Optional metadata to attach to the binding.
 
         Returns:
-            True if binding succeeded, False if rejected by policy.
+            True if binding succeeded. False if the policy rejected it or it
+            failed, for example because it could not be saved. A failure also
+            goes to the policy's on_bind_error.
         """
         try:
             # Call before_bind hook
@@ -248,16 +263,12 @@ class PersistentWorktreeState:
                 metadata=metadata or {}
             )
 
-            # Update state
+            self._persistence.save_binding(new_binding)
+            self._clear_switch_timer()
+            self._switch_ttl_ms = None
             self._binding = new_binding
-            self._home_binding = WorktreeBinding(
-                repo_id=repo_id,
-                worktree_id=worktree_id,
-                bound_at=new_binding.bound_at,
-                metadata=dict(metadata) if metadata else {},
-            )
-            self._state = "BOUND_HOME"
-            self._save_to_persistence()
+            self._home_binding = self._copy(new_binding)
+            self._set_state("BOUND_HOME")
 
             # Call after_bind hook
             self._policy.after_bind(new_binding)
@@ -265,13 +276,18 @@ class PersistentWorktreeState:
             return True
 
         except Exception as e:
-            self._state = "BIND_FAILED"
+            logger.warning("[Worktree] Failed to bind to %s/%s: %s", repo_id, worktree_id, e)
+            self._set_state("BIND_FAILED")
             self._policy.on_bind_error(repo_id, worktree_id, e)
             return False
 
     def unbind(self) -> bool:
-        """Unbind from current worktree with policy validation (Any -> UNBOUND)."""
+        """Unbind from current worktree with policy validation (Any -> UNBOUND).
+
+        Returns False if the policy refuses or the change could not be saved.
+        """
         if not self._binding:
+            self._set_state("UNBOUND")
             return True
 
         try:
@@ -279,13 +295,13 @@ class PersistentWorktreeState:
             if not self._policy.before_unbind(self._binding):
                 return False
 
+            self._persistence.save_binding(None)
             self._clear_switch_timer()
             former_binding = self._binding
             self._binding = None
             self._home_binding = None
-            self._state = "UNBOUND"
+            self._set_state("UNBOUND")
             self._switch_ttl_ms = None
-            self._save_to_persistence()
 
             # Call after_unbind hook
             self._policy.after_unbind(former_binding)
@@ -293,7 +309,7 @@ class PersistentWorktreeState:
             return True
 
         except Exception as e:
-            print(f"[Worktree] Failed to unbind: {e}")
+            logger.warning("[Worktree] Failed to unbind: %s", e)
             return False
 
     def switch(self, repo_id: str, worktree_id: str, metadata: Optional[Dict[str, Any]] = None) -> bool:
@@ -322,7 +338,7 @@ class PersistentWorktreeState:
             return False
         self._pending_repo_id = target_repo_id
         self._pending_worktree_id = target_worktree_id
-        self._state = "SWITCH_PENDING"
+        self._set_state("SWITCH_PENDING")
         return True
 
     def approve_switch(self, ttl_ms: int = 300_000) -> bool:
@@ -342,15 +358,6 @@ class PersistentWorktreeState:
         if self._state != "SWITCH_PENDING":
             return False
 
-        # Save current binding as home
-        if self._binding and self._home_binding is None:
-            self._home_binding = WorktreeBinding(
-                repo_id=self._binding.repo_id,
-                worktree_id=self._binding.worktree_id,
-                bound_at=self._binding.bound_at,
-                metadata=dict(self._binding.metadata) if self._binding.metadata else {},
-            )
-
         # Bind to the pending target
         pending_repo = getattr(self, "_pending_repo_id", "")
         pending_wt = getattr(self, "_pending_worktree_id", "")
@@ -359,9 +366,8 @@ class PersistentWorktreeState:
             worktree_id=pending_wt,
             bound_at=int(_time.time()),
         )
-        self._state = "BOUND_NON_HOME"
+        self._set_state("BOUND_NON_HOME")
         self._switch_ttl_ms = ttl_ms
-        self._save_to_persistence()
 
         # Set up TTL auto-revert timer
         self._clear_switch_timer()
@@ -389,8 +395,7 @@ class PersistentWorktreeState:
         # Restore home binding
         if self._home_binding:
             self._binding = self._home_binding
-        self._state = "BOUND_HOME"
-        self._save_to_persistence()
+        self._set_state("BOUND_HOME")
         return True
 
     def revert_to_home(self) -> None:
@@ -401,9 +406,8 @@ class PersistentWorktreeState:
         self._clear_switch_timer()
         if self._state == "BOUND_NON_HOME" and self._home_binding:
             self._binding = self._home_binding
-            self._state = "BOUND_HOME"
+            self._set_state("BOUND_HOME")
             self._switch_ttl_ms = None
-            self._save_to_persistence()
 
     def _clear_switch_timer(self) -> None:
         """Cancel any pending TTL auto-revert timer."""
@@ -453,6 +457,6 @@ class PersistentWorktreeState:
         self._clear_switch_timer()
         self._binding = None
         self._home_binding = None
-        self._state = "UNBOUND"
+        self._set_state("UNBOUND")
         self._switch_ttl_ms = None
         self._persistence.clear()

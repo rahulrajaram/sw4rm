@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
@@ -36,7 +36,9 @@ class SecretKey:
 
 @dataclass(frozen=True)
 class SecretValue:
-    value: str
+    """A secret. Only ``value`` shows it; ``repr()`` and ``str()`` do not."""
+
+    value: str = field(repr=False)
 
     MAX_LEN = 8 * 1024  # 8KB default limit
 

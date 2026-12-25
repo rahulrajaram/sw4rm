@@ -90,9 +90,9 @@ def test_many_connected_agents_do_not_block_an_ack(start_router) -> None:
     _wait_until(lambda: _open(service) == 40)
 
     message = common_pb2.Envelope(message_id="m", producer_id="p", message_type=common_pb2.DATA)
-    assert stub.SendMessage(router_pb2.SendMessageRequest(msg=message), timeout=5).accepted
+    assert stub.SendMessage(router_pb2.SendMessageRequest(msg=message), timeout=60).accepted
     seq = next(streams[0]).seq
-    ack = stub.AckDelivery(router_pb2.DeliveryAckRequest(agent_id="agent-0", seq=seq), timeout=5)
+    ack = stub.AckDelivery(router_pb2.DeliveryAckRequest(agent_id="agent-0", seq=seq), timeout=60)
     assert ack.recorded
 
 

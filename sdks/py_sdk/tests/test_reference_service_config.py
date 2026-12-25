@@ -156,3 +156,18 @@ def test_reference_service_config_watcher_refreshes_file_changes(monkeypatch, tm
         assert config.registry_heartbeat_timeout_seconds == 24.0
     finally:
         watcher.close()
+
+
+def test_a_bad_reload_keeps_the_settings(monkeypatch, tmp_path: Path, caplog) -> None:
+    config_path = tmp_path / "config.json"
+    _write_config(config_path, {"global": {"heartbeat_timeout_seconds": 12, "reload_seconds": 0.1}})
+    monkeypatch.setenv("REFERENCE_CONFIG_FILE", str(config_path))
+    watcher = start_reference_service_config_watcher("registry")
+    try:
+        for bad in ('{"global": {"heartbeat_timeout_seconds": "soon"}}', "{"):
+            caplog.clear()
+            config_path.write_text(bad)
+            assert _wait_for_reload(lambda: "Failed to refresh registry" in caplog.text, 20)
+            assert watcher.config.registry_heartbeat_timeout_seconds == 12.0
+    finally:
+        watcher.close()

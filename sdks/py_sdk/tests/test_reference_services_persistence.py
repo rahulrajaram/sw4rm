@@ -27,6 +27,9 @@ class _ActiveContext:
     def add_callback(self, callback) -> bool:
         return True
 
+    def send_initial_metadata(self, metadata) -> None:
+        pass
+
 
 def _disk_full(*args, **kwargs):
     raise sqlite3.OperationalError("disk full")

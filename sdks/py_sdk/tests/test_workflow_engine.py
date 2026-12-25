@@ -29,7 +29,9 @@ from sw4rm.workflow import (
     WorkflowEngine,
     WorkflowDefinition,
     WorkflowNode,
+    NodeState,
     NodeStatus,
+    WorkflowState,
     TriggerType,
     CycleDetectedError,
     WorkflowBuilderError,
@@ -611,3 +613,58 @@ class TestNodeState:
 
         state.end_time = 3500
         assert state.duration_ms == 2500
+
+
+def _chain(count, order):
+    nodes = {
+        f"n{i}": WorkflowNode(f"n{i}", "agent", frozenset({f"n{i - 1}"} if i else ()))
+        for i in order(range(count))
+    }
+    return WorkflowDefinition("chain", nodes)
+
+
+@pytest.mark.parametrize("order", [list, reversed])
+def test_a_long_chain_is_validated_and_runs(order):
+    engine = WorkflowEngine(_chain(10_000, order))
+    assert engine.topological_sort() == [f"n{i}" for i in range(10_000)]
+
+
+def test_the_cycle_is_named():
+    nodes = {
+        name: WorkflowNode(name, "agent", frozenset(deps))
+        for name, deps in {"a": ["b"], "b": ["c"], "c": ["d"], "d": ["b"]}.items()
+    }
+    with pytest.raises(CycleDetectedError) as caught:
+        WorkflowEngine(WorkflowDefinition("w", nodes))
+    assert caught.value.cycle_path == ["b", "c", "d", "b"]
+
+
+def test_a_node_under_another_name_is_refused():
+    with pytest.raises(ValueError, match="nodes\\['x'\\] has the node_id 'a'"):
+        WorkflowDefinition("w", {"x": WorkflowNode("a", "agent")})
+
+
+def test_a_failed_run_continues_from_the_failed_node():
+    ran = []
+
+    def execute(node, data):
+        ran.append(node.node_id)
+        if node.node_id == "n2" and ran.count("n2") == 1:
+            raise RuntimeError("once")
+        return {}
+
+    engine = WorkflowEngine(_chain(4, list), executor=execute)
+    state = WorkflowState("chain")
+    with pytest.raises(RuntimeError, match="once"):
+        engine.resume_from_checkpoint(state)
+    assert state.get_failed_nodes() == {"n2"}
+    engine.resume_from_checkpoint(state)
+    assert ran == ["n0", "n1", "n2", "n2", "n3"]
+    assert state.is_completed() and not state.has_failures()
+
+
+def test_a_node_that_ran_when_the_process_ended_runs_again():
+    state = WorkflowState("chain")
+    state.node_states["n0"] = NodeState("n0", status=NodeStatus.RUNNING)
+    WorkflowEngine(_chain(2, list)).resume_from_checkpoint(state)
+    assert state.get_completed_nodes() == {"n0", "n1"}

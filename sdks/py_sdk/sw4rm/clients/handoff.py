@@ -9,6 +9,7 @@ consistency with other service clients.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any, Optional
 from collections import defaultdict
@@ -21,7 +22,25 @@ from sw4rm.handoff.types import HandoffRequest, HandoffResponse, HandoffStatus
 # In production, this would be replaced by a distributed service
 _shared_handoffs: dict[str, tuple[HandoffRequest, HandoffResponse]] = {}
 _shared_pending_by_agent: dict[str, list[str]] = defaultdict(list)
+_shared_deadlines: dict[str, float] = {}
 _shared_lock = Lock()
+
+
+def _lookup(handoff_id: str) -> tuple[HandoffRequest, HandoffResponse]:
+    """Return a stored handoff, expired if its time is over. Needs the lock."""
+    if handoff_id not in _shared_handoffs:
+        raise ValueError(f"Handoff {handoff_id} not found")
+    request, response = _shared_handoffs[handoff_id]
+    deadline = _shared_deadlines.get(handoff_id)
+    if (
+        response.status is HandoffStatus.PENDING
+        and deadline is not None
+        and time.monotonic() >= deadline
+    ):
+        response.accepted = False
+        response.status = HandoffStatus.EXPIRED
+        _shared_pending_by_agent[request.to_agent].remove(handoff_id)
+    return request, response
 
 
 class HandoffClient:
@@ -60,9 +79,15 @@ class HandoffClient:
 
         Returns:
             HandoffResponse with accepted=True (pending acceptance), handoff_id,
-            and status=PENDING
+            and status=PENDING. The status becomes EXPIRED if nobody answers
+            within ``request.timeout`` seconds. Read it with get_handoff_status.
 
-"""
+        Raises:
+            ValueError: If to_agent is empty. This helper does not choose an agent
+                by its capabilities, so nobody would ever see the request.
+        """
+        if not request.to_agent:
+            raise ValueError("to_agent is empty, and HandoffClient does not route by capability")
 
         # In-memory implementation
         handoff_id = str(uuid.uuid4())
@@ -75,6 +100,8 @@ class HandoffClient:
 
         with _shared_lock:
             _shared_handoffs[handoff_id] = (request, response)
+            if request.timeout is not None:
+                _shared_deadlines[handoff_id] = time.monotonic() + request.timeout
             _shared_pending_by_agent[request.to_agent].append(handoff_id)
 
         return response
@@ -87,6 +114,8 @@ class HandoffClient:
         Args:
             handoff_id: Unique identifier of the handoff to accept
 
+        The helper does not know who calls it. Only the target agent may accept.
+
         Returns:
             Updated HandoffResponse with accepted=True and status=ACCEPTED
 
@@ -95,10 +124,7 @@ class HandoffClient:
         """
 
         with _shared_lock:
-            if handoff_id not in _shared_handoffs:
-                raise ValueError(f"Handoff {handoff_id} not found")
-
-            request, response = _shared_handoffs[handoff_id]
+            request, response = _lookup(handoff_id)
 
             if response.status != HandoffStatus.PENDING:
                 raise ValueError(
@@ -135,10 +161,7 @@ class HandoffClient:
         """
 
         with _shared_lock:
-            if handoff_id not in _shared_handoffs:
-                raise ValueError(f"Handoff {handoff_id} not found")
-
-            request, response = _shared_handoffs[handoff_id]
+            request, response = _lookup(handoff_id)
 
             if response.status != HandoffStatus.PENDING:
                 raise ValueError(
@@ -175,10 +198,7 @@ class HandoffClient:
         """
 
         with _shared_lock:
-            if handoff_id not in _shared_handoffs:
-                raise ValueError(f"Handoff {handoff_id} not found")
-
-            request, response = _shared_handoffs[handoff_id]
+            request, response = _lookup(handoff_id)
 
             if response.status != HandoffStatus.ACCEPTED:
                 raise ValueError(
@@ -203,18 +223,13 @@ class HandoffClient:
 
         Returns:
             List of HandoffRequest objects in PENDING status for this agent
-
-"""
+        """
 
         with _shared_lock:
-            pending_ids = _shared_pending_by_agent.get(agent_id, [])
-            requests = []
-            for handoff_id in pending_ids:
-                if handoff_id in _shared_handoffs:
-                    request, response = _shared_handoffs[handoff_id]
-                    if response.status == HandoffStatus.PENDING:
-                        requests.append(request)
-            return requests
+            found = [_lookup(i) for i in list(_shared_pending_by_agent.get(agent_id, []))]
+            return [
+                request for request, response in found if response.status is HandoffStatus.PENDING
+            ]
 
     def get_handoff_status(self, handoff_id: str) -> Optional[HandoffResponse]:
         """Get the current status of a handoff.
@@ -224,13 +239,11 @@ class HandoffClient:
 
         Returns:
             HandoffResponse if found, None otherwise
-
-"""
+        """
 
         with _shared_lock:
             if handoff_id in _shared_handoffs:
-                _, response = _shared_handoffs[handoff_id]
-                return response
+                return _lookup(handoff_id)[1]
             return None
 
     def _get_timestamp(self) -> str:
@@ -252,3 +265,4 @@ class HandoffClient:
         with _shared_lock:
             _shared_handoffs.clear()
             _shared_pending_by_agent.clear()
+            _shared_deadlines.clear()

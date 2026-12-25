@@ -63,12 +63,12 @@ def test_total_bytes_written_stay_proportional_to_the_changes(tmp_path: Path, mo
     real = os.replace
     monkeypatch.setattr(os, "replace", lambda a, b: (replaced.append(b), real(a, b)))
     for i in range(2000):
-        _ack(buffer, f"m{i % 500}")
+        _ack(buffer, f"m{i % 500}", C.READ)
         if _journal(path).exists():  # a new snapshot removes it
             assert _journal(path).stat().st_size < 2 * snapshot_size
     # Rewriting per ACK would replace the snapshot 2,000 times.
     assert 1 <= len(replaced) <= 10
-    assert set(_stages(_open(JSONFilePersistence, path)).values()) == {C.FULFILLED}
+    assert set(_stages(_open(JSONFilePersistence, path)).values()) == {C.READ}
 
 
 def test_changes_restore_exactly_what_the_buffer_held(backend, tmp_path: Path) -> None:
@@ -112,8 +112,9 @@ def test_every_cut_in_the_log_loses_only_the_unfinished_save(tmp_path: Path) -> 
         done = sum(end <= cut for end in ends)
         assert list(_stages(restored).values()) == [C.FULFILLED] * done + [0] * (3 - done)
         # Saving must work again after the damage, and must not follow half a line.
-        _ack(restored, "m2", C.REJECTED)
-        assert _stages(_open(JSONFilePersistence, copy))["m2"] == C.REJECTED
+        restored.record_incoming({"message_id": "later"})
+        _ack(restored, "later", C.REJECTED)
+        assert _stages(_open(JSONFilePersistence, copy))["later"] == C.REJECTED
 
 
 def test_damage_inside_the_log_is_reported(tmp_path: Path) -> None:
@@ -233,11 +234,11 @@ def test_a_save_during_a_send_does_not_lose_the_send_result(tmp_path: Path) -> N
 
     def send(envelope):
         buffer.flush()  # as another thread finishing its own message would
-        return SimpleNamespace(accepted=True, reason="")
+        return SimpleNamespace(accepted=False, reason="no room")
 
     manager = ACKLifecycleManager(SimpleNamespace(send_message=send), buffer, "agent")
     manager.send_message_with_ack({"message_id": "sent"})
-    assert _stages(_open(JSONFilePersistence, path))["sent"] == C.FULFILLED
+    assert _stages(_open(JSONFilePersistence, path))["sent"] == C.REJECTED
 
 
 def test_a_rejected_record_leaves_the_store_usable(backend, tmp_path: Path) -> None:

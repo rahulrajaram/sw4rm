@@ -5,7 +5,8 @@ from typing import Any, Optional, Iterable, ContextManager
 import contextlib
 import threading
 
-from ..state_transitions import _VALID_TRANSITIONS
+from ..exceptions import StateTransitionError as _StateTransitionError
+from ..state_transitions import _VALID_TRANSITIONS, valid_transitions
 
 
 # ---------------------------------------------------------------------------
@@ -58,11 +59,26 @@ class AgentState:
         return cls._NAMES.get(state, f"UNKNOWN({state})")
 
 
-class StateTransitionError(Exception):
+class _State(int):
+    """A state in an error. It equals its number and its name, as both are documented."""
+
+    def __eq__(self, other: object) -> bool:
+        return str(self) == other if isinstance(other, str) else int(self) == other
+
+    __hash__ = int.__hash__
+
+    def __str__(self) -> str:
+        return AgentState.name(int(self))
+
+    def __format__(self, spec: str) -> str:
+        return format(str(self), spec)
+
+
+class StateTransitionError(_StateTransitionError):
     """Raised when an invalid state transition is attempted.
 
-    This exception indicates that the requested state transition is not
-    allowed according to the agent lifecycle state machine.
+    ``except sw4rm.exceptions.StateTransitionError`` catches it too. The states
+    compare equal to their number and to their name.
     """
 
     def __init__(
@@ -78,14 +94,18 @@ class StateTransitionError(Exception):
             target_state: The state that was attempted.
             message: Optional additional context message.
         """
-        self.current_state = current_state
-        self.target_state = target_state
-        current_name = AgentState.name(current_state)
-        target_name = AgentState.name(target_state)
-        base_msg = f"Invalid state transition: {current_name} -> {target_name}"
-        if message:
-            base_msg = f"{base_msg}: {message}"
-        super().__init__(base_msg)
+        current, target = _State(current_state), _State(target_state)
+        text = f"Invalid state transition: {current} -> {target}"
+        super().__init__(
+            f"{text}: {message}" if message else text,
+            current,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            [AgentState.name(state) for state in valid_transitions(current_state)],
+        )
+        self.target_state = target
+
+    def __str__(self) -> str:
+        return self.message
 
 
 @dataclass
@@ -128,6 +148,12 @@ class Agent:
         >>> agent.start()
         >>> agent.state == AgentState.RUNNABLE
         True
+
+    A refused transition changes nothing and runs no hook. on_startup, on_suspend
+    and on_shutdown run before the state changes, so if one of them raises, the
+    state stays. The other hooks run after the change. An exception from any hook
+    reaches the caller. The class has no timers: call fail() yourself when a state
+    lasts longer than you allow.
     """
 
     # Current state -> valid target states (spec section 8)
@@ -167,6 +193,11 @@ class Agent:
         """
         return AgentState.name(self._state)
 
+    def _check(self, new_state: int, *, only_from: Optional[int] = None) -> None:
+        """Refuse an invalid transition. Methods call it before any hook runs."""
+        if not self.can_transition_to(new_state) or only_from not in (None, self._state):
+            raise StateTransitionError(self._state, new_state)
+
     def _transition_to(self, new_state: int) -> None:
         """Transition to a new state with validation.
 
@@ -181,11 +212,7 @@ class Agent:
             StateTransitionError: If the transition is not valid.
         """
         old_state = self._state
-
-        # Check if transition is valid
-        valid_targets = self._VALID_TRANSITIONS.get(old_state, set())
-        if new_state not in valid_targets:
-            raise StateTransitionError(old_state, new_state)
+        self._check(new_state)
 
         # Perform the transition
         self._state = new_state
@@ -367,6 +394,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in INITIALIZING state.
         """
+        self._check(AgentState.RUNNABLE, only_from=AgentState.INITIALIZING)
         self.on_startup()
         self._transition_to(AgentState.RUNNABLE)
 
@@ -381,6 +409,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in RUNNABLE state.
         """
+        self._check(AgentState.SCHEDULED)
         self._current_task_id = task_id
         self._transition_to(AgentState.SCHEDULED)
         self.on_scheduled(task_id)
@@ -427,6 +456,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in RUNNING state.
         """
+        self._check(AgentState.SUSPENDED)
         self.on_suspend()
         self._transition_to(AgentState.SUSPENDED)
 
@@ -463,8 +493,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in COMPLETED state.
         """
-        if self._state != AgentState.COMPLETED:
-            raise StateTransitionError(self._state, AgentState.RUNNABLE)
+        self._check(AgentState.RUNNABLE, only_from=AgentState.COMPLETED)
         self._preemption = PreemptionState()
         self._transition_to(AgentState.RUNNABLE)
 
@@ -481,15 +510,13 @@ class Agent:
             StateTransitionError: If transition to FAILED is not valid
                 from the current state.
         """
-        self._failure_reason = reason
-        # We need to check if FAILED is a valid target from current state
-        valid_targets = self._VALID_TRANSITIONS.get(self._state, set())
-        if AgentState.FAILED not in valid_targets:
+        if not self.can_transition_to(AgentState.FAILED):
             raise StateTransitionError(
                 self._state,
                 AgentState.FAILED,
                 f"Cannot fail from {self.state_name}: {reason}"
             )
+        self._failure_reason = reason
         self._transition_to(AgentState.FAILED)
 
     def shutdown(self) -> None:
@@ -502,6 +529,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in RUNNING or RECOVERING state.
         """
+        self._check(AgentState.SHUTTING_DOWN)
         self.on_shutdown()
         self._transition_to(AgentState.SHUTTING_DOWN)
 
@@ -527,6 +555,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in RECOVERING state.
         """
+        self._check(AgentState.RUNNABLE, only_from=AgentState.RECOVERING)
         self._failure_reason = None
         self._transition_to(AgentState.RUNNABLE)
         self.on_recovery_complete(success=True)
@@ -543,6 +572,7 @@ class Agent:
         Raises:
             StateTransitionError: If not in RECOVERING state.
         """
+        self._check(AgentState.FAILED, only_from=AgentState.RECOVERING)
         self._failure_reason = reason
         self._transition_to(AgentState.FAILED)
         self.on_recovery_complete(success=False)
@@ -658,8 +688,8 @@ class Agent:
             ...     to_agent="specialist-agent-123",
             ...     reason="Task requires specialized knowledge"
             ... )
-            >>> if response.accepted:
-            ...     print(f"Handoff accepted: {response.handoff_id}")
+            >>> response.status  # the target has not answered yet
+            <HandoffStatus.PENDING: 'PENDING'>
         """
         from sw4rm.handoff import HandoffRequest
         from sw4rm.clients import HandoffClient

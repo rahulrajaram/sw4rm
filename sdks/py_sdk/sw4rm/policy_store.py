@@ -9,6 +9,8 @@ timestamp-based UUIDs to ensure uniqueness and provide chronological ordering.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
 import time
@@ -16,9 +18,13 @@ import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Protocol, Optional
+from urllib.parse import quote
 
 from sw4rm._files import replace_file
 from sw4rm.policy_types import EffectivePolicy
+
+# Leaves room for what replace_file() adds to the name while it writes.
+_MAX_NAME_BYTES = 200
 
 
 def generate_policy_version() -> str:
@@ -127,6 +133,11 @@ class PolicyStoreABC(ABC):
         pass
 
 
+def _copy(policy: EffectivePolicy) -> EffectivePolicy:
+    """Return a copy that shares nothing with ``policy``, so neither can change the other."""
+    return EffectivePolicy.from_dict(copy.deepcopy(policy.to_dict()))
+
+
 class InMemoryPolicyStore(PolicyStoreABC):
     """In-memory implementation of PolicyStore.
 
@@ -156,7 +167,7 @@ class InMemoryPolicyStore(PolicyStoreABC):
         """
         if policy_id not in self._policies:
             raise KeyError(f"Policy not found: {policy_id}")
-        return self._policies[policy_id][-1]
+        return _copy(self._policies[policy_id][-1])
 
     def save_policy(self, policy: EffectivePolicy) -> str:
         """Save a policy snapshot and return its policy_id.
@@ -179,8 +190,7 @@ class InMemoryPolicyStore(PolicyStoreABC):
         if not policy.policy_id:
             policy.policy_id = f"policy_{str(uuid.uuid4())}"
 
-        # Create a snapshot by converting to/from dict (ensures immutability)
-        snapshot = EffectivePolicy.from_dict(policy.to_dict())
+        snapshot = _copy(policy)
 
         # Store in history
         if policy.policy_id not in self._policies:
@@ -218,7 +228,7 @@ class InMemoryPolicyStore(PolicyStoreABC):
         """
         if policy_id not in self._policies:
             raise KeyError(f"Policy not found: {policy_id}")
-        return list(self._policies[policy_id])
+        return [_copy(policy) for policy in self._policies[policy_id]]
 
 
 def _read_policy_file(path: Path) -> Optional[dict]:
@@ -249,7 +259,8 @@ class JSONFilePolicyStore(PolicyStoreABC):
     """File-based implementation of PolicyStore using JSON.
 
     Persists policies to disk as JSON files with full version history.
-    Each policy is stored in a separate file named {policy_id}.json.
+    Each policy is stored in a separate file named {policy_id}.json, with
+    "_" for each slash. If that name is taken or too long, it has a hash instead.
 
     Storage format:
         {
@@ -280,17 +291,26 @@ class JSONFilePolicyStore(PolicyStoreABC):
         self.storage_dir.mkdir(parents=True, exist_ok=True)
 
     def _get_policy_file(self, policy_id: str) -> Path:
-        """Get the file path for a policy ID.
+        """Return the file that holds a policy, or that a new policy should use.
 
-        Args:
-            policy_id: The policy identifier.
-
-        Returns:
-            Path to the JSON file for this policy.
+        IDs that differ can share the plain name, for example "a/b" and "a_b".
+        The first one keeps it, and the others get a name with a hash.
         """
-        # Sanitize policy_id for filesystem safety
-        safe_id = policy_id.replace("/", "_").replace("\\", "_")
-        return self.storage_dir / f"{safe_id}.json"
+        digest = hashlib.sha256(policy_id.encode("utf-8")).hexdigest()
+        hashed = self.storage_dir / f"{quote(policy_id, safe='')[:100]}-{digest}.json"
+        name = policy_id.replace("/", "_").replace("\\", "_") + ".json"
+        if "\0" in name or len(os.fsencode(name)) > _MAX_NAME_BYTES:
+            return hashed
+        plain = self.storage_dir / name
+        stored = _read_policy_file(plain)
+        if stored is not None and stored["policy_id"] == policy_id:
+            return plain
+        return plain if stored is None and not hashed.exists() else hashed
+
+    def _read(self, policy_id: str) -> Optional[dict]:
+        """Return the contents of a policy's file, or None if there is none."""
+        data = _read_policy_file(self._get_policy_file(policy_id))
+        return data if data is not None and data["policy_id"] == policy_id else None
 
     def get_policy(self, policy_id: str) -> EffectivePolicy:
         """Retrieve the latest version of a policy by ID.
@@ -305,7 +325,7 @@ class JSONFilePolicyStore(PolicyStoreABC):
             KeyError: If no policy with the given ID exists.
             ValueError: If the policy file is damaged.
         """
-        data = _read_policy_file(self._get_policy_file(policy_id))
+        data = self._read(policy_id)
         if data is None:
             raise KeyError(f"Policy not found: {policy_id}")
 
@@ -339,9 +359,8 @@ class JSONFilePolicyStore(PolicyStoreABC):
         if not policy.policy_id:
             policy.policy_id = f"policy_{str(uuid.uuid4())}"
 
-        policy_file = self._get_policy_file(policy.policy_id)
-
         # Load existing versions or create new structure
+        policy_file = self._get_policy_file(policy.policy_id)
         stored = _read_policy_file(policy_file)
         versions = stored["versions"] if stored is not None else []
 
@@ -398,7 +417,7 @@ class JSONFilePolicyStore(PolicyStoreABC):
             KeyError: If no policy with the given ID exists.
             ValueError: If the policy file is damaged.
         """
-        data = _read_policy_file(self._get_policy_file(policy_id))
+        data = self._read(policy_id)
         if data is None:
             raise KeyError(f"Policy not found: {policy_id}")
 

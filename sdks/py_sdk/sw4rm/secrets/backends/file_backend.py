@@ -56,11 +56,18 @@ class FileBackend:
     def _load(self) -> Dict[str, Dict[str, str]]:
         try:
             with self._path.open("r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except FileNotFoundError:
             return {}
-        except json.JSONDecodeError as e:
-            raise SecretBackendError("secrets file is corrupted; fix or delete it") from e
+        except ValueError:  # not JSON, or not UTF-8
+            # The cause is left out, because it holds the file's contents.
+            raise SecretBackendError("secrets file is corrupted; fix or delete it") from None
+        if not isinstance(data, dict) or not all(
+            isinstance(bucket, dict) and all(isinstance(v, str) for v in bucket.values())
+            for bucket in data.values()
+        ):
+            raise SecretBackendError("secrets file is corrupted; fix or delete it")
+        return data
 
     def _safe_write(self, data: Dict[str, Dict[str, str]]) -> None:
         replace_file(self._path, json.dumps(data, indent=2), private=True)

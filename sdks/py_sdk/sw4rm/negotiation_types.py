@@ -225,6 +225,9 @@ class AggregatedScore:
         weighted_mean: Confidence-weighted mean (higher confidence votes weighted more)
         vote_count: Number of votes included in aggregation
     """
+    # What the votes say against an approval. The scores alone do not show it.
+    _objection = None
+
     mean: float
     min_score: float
     max_score: float
@@ -343,6 +346,15 @@ class NegotiationDecision:
         )
 
 
+def _judged(score: AggregatedScore, votes: List[NegotiationVote]) -> AggregatedScore:
+    """Note on ``score`` what forbids an approval by spec 17.5, whatever the mean."""
+    if any(vote.confidence < 0.3 for vote in votes):
+        score._objection = DecisionOutcome.ESCALATED_TO_HITL
+    elif sum(vote.passed for vote in votes) < 0.8 * len(votes):
+        score._objection = DecisionOutcome.REVISION_REQUESTED
+    return score
+
+
 def aggregate_votes(votes: List[NegotiationVote]) -> AggregatedScore:
     """Aggregate multiple critic votes into statistical summary.
 
@@ -360,11 +372,11 @@ def aggregate_votes(votes: List[NegotiationVote]) -> AggregatedScore:
         ValueError: If votes list is empty
     """
     summary = _aggregate_neutral(votes)
-    return AggregatedScore(
+    return _judged(AggregatedScore(
         mean=summary.mean,
         min_score=summary.min_score,
         max_score=summary.max_score,
         std_dev=summary.std_dev,
         weighted_mean=summary.weighted_mean,
         vote_count=summary.vote_count,
-    )
+    ), votes)

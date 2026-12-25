@@ -11,14 +11,22 @@ requires-python = ">=3.9"
 authors = [{ name = "SW4RM Devs" }]
 license = { text = "Apache-2.0" }
 dependencies = [
-  "protobuf>=4.23,<5",
+  "protobuf>=4.23,<7; python_version < '3.14'",
+  "protobuf>=5.27.5,<7; python_version >= '3.14'",
   "grpcio>=1.56,<2",
   "googleapis-common-protos>=1.60,<2",
 ]
 
 [project.optional-dependencies]
+# Quote the extras in a shell: pip install "sw4rm-sdk[groq]"
+groq = ["groq>=0.8"]
+anthropic = ["anthropic>=0.26; python_version < '3.14'", "anthropic>=0.60; python_version >= '3.14'"]
+llm = ["groq>=0.8", "anthropic>=0.26; python_version < '3.14'", "anthropic>=0.60; python_version >= '3.14'"]
 dev = [
-  "grpcio-tools>=1.56,<2",
+  # Bindings from newer generators refuse older grpcio and protobuf, so releases
+  # are built on Python 3.12 or older. There is no 1.62 wheel for 3.13.
+  "grpcio-tools>=1.62,<1.63; python_version < '3.13'",
+  "grpcio-tools>=1.66.2,<2; python_version >= '3.13'",
   "build>=1.0,<2",
   "twine>=6.1,<7",
   "pkginfo>=1.12,<2",
@@ -26,8 +34,8 @@ dev = [
 test = [
   "pytest>=7.0,<9",
   "pytest-asyncio",
-  "groq>=0.4",
-  "anthropic>=0.18",
+  "groq>=0.8",
+  "anthropic>=0.26; python_version < '3.14'", "anthropic>=0.60; python_version >= '3.14'",
 ]
 docs = [
   "mkdocs>=1.5.0",

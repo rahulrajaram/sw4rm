@@ -3,17 +3,13 @@ from __future__ import annotations
 from typing import Any, Optional
 from datetime import timedelta
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class SchedulerClient:
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import scheduler_pb2, scheduler_pb2_grpc  # type: ignore
-            self._pb2 = scheduler_pb2
-            self._stub = scheduler_pb2_grpc.SchedulerServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "scheduler", "SchedulerService", timeout)
 
     def submit_task(
         self,
@@ -38,7 +34,7 @@ class SchedulerClient:
             SubmitTaskResponse
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         if not -19 <= priority <= 20:
             raise ValueError(f"Priority must be between -19 and 20, got {priority}")
         req = self._pb2.SubmitTaskRequest(
@@ -63,7 +59,7 @@ class SchedulerClient:
             PreemptResponse
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.PreemptRequest(agent_id=agent_id, task_id=task_id, reason=reason)
         return self._stub.RequestPreemption(req)
 
@@ -78,7 +74,7 @@ class SchedulerClient:
             ShutdownAgentResponse
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
 
         from google.protobuf.duration_pb2 import Duration
         grace_duration = None
@@ -100,7 +96,7 @@ class SchedulerClient:
             PollActivityBufferResponse with list of ActivityEntry
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.PollActivityBufferRequest(agent_id=agent_id)
         return self._stub.PollActivityBuffer(req)
 
@@ -115,7 +111,7 @@ class SchedulerClient:
             PurgeActivityResponse with count of purged entries
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.PurgeActivityRequest(agent_id=agent_id, task_ids=task_ids)
         return self._stub.PurgeActivity(req)
 

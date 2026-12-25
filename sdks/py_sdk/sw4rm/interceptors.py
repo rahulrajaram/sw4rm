@@ -3,6 +3,16 @@ from __future__ import annotations
 from typing import Any
 
 from . import tracing
+from .config import AgentConfig
+
+# How long a server may take to answer a keepalive ping.
+_KEEPALIVE_TIMEOUT_MS = 20_000
+
+
+def _version() -> str:
+    from . import __version__
+
+    return __version__
 
 
 def _grpc_required():
@@ -67,7 +77,7 @@ class CorrelationIdClientInterceptor(_MetadataInterceptor):
         if grpc is None:
             _grpc_required()
         self._correlation_id = correlation_id
-        self._user_agent = user_agent or "sw4rm-protocol-sdk/0.1"
+        self._user_agent = user_agent or f"sw4rm-protocol-sdk/{_version()}"
 
     def _metadata(self) -> list[tuple[str, str]]:
         metadata = [("user-agent", self._user_agent)]
@@ -96,7 +106,12 @@ class _ClientCallDetails(object if grpc is None else grpc.ClientCallDetails):  #
         self.compression = compression
 
 
-def channel_with_interceptors(target: str, *interceptors: Any, secure: bool = False) -> Any:
+def channel_with_interceptors(
+    target: str,
+    *interceptors: Any,
+    secure: bool = False,
+    stream_keepalive_s: float = AgentConfig.stream_keepalive_s,
+) -> Any:
     """Create a channel with the provided client interceptors attached.
 
     Example:
@@ -107,18 +122,32 @@ def channel_with_interceptors(target: str, *interceptors: Any, secure: bool = Fa
 
     ``target`` can have an ``http://`` prefix, or ``https://`` with ``secure``.
     Raises ValueError if the prefix and ``secure`` disagree.
+
+    While a call is open, the channel pings the server every ``stream_keepalive_s``
+    seconds. Without an answer within 20 seconds the call fails with UNAVAILABLE,
+    so a stream does not wait for ever on a connection that died silently.
     """
     if grpc is None:
         _grpc_required()
     scheme, separator, rest = target.partition("://")
     if separator and scheme.lower() in ("http", "https"):
         if secure != (scheme.lower() == "https"):
-            raise ValueError(f"{target!r} does not match secure={secure}")
+            raise ValueError(
+                f"{target!r} asks for {'TLS' if not secure else 'plaintext'}, but "
+                f"secure={secure}. Use secure=True with https:// only."
+            )
         target = rest.rstrip("/")
     options = [
         ("grpc.primary_user_agent", interceptor._user_agent)
         for interceptor in interceptors
         if isinstance(interceptor, CorrelationIdClientInterceptor)
+    ]
+    options += [
+        ("grpc.keepalive_time_ms", int(stream_keepalive_s * 1000)),
+        ("grpc.keepalive_timeout_ms", _KEEPALIVE_TIMEOUT_MS),
+        ("grpc.http2.ping_timeout_ms", _KEEPALIVE_TIMEOUT_MS),  # what newer gRPC uses
+        # Otherwise gRPC stops pinging a stream that carries no messages.
+        ("grpc.http2.max_pings_without_data", 0),
     ]
     base = (
         grpc.secure_channel(target, grpc.ssl_channel_credentials(), options=options)

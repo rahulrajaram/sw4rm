@@ -21,7 +21,8 @@ def parse_negotiation_event(raw: bytes | str) -> Dict[str, Any]:
 
 
 def decode_b64(s: str | None) -> bytes | None:
+    """Decode base64. Raises ValueError if ``s`` is not valid base64."""
     if not s:
         return None
-    return base64.b64decode(s)
+    return base64.b64decode(s, validate=True)
 

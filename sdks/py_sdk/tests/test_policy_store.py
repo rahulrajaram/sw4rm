@@ -417,6 +417,44 @@ class TestJSONFilePolicyStore:
             assert retrieved.escalation.escalation_reasons == ["timeout", "budget_exceeded"]
 
 
+class TestPolicyIds:
+    """An ID never reaches another policy, or a file outside the directory."""
+
+    IDS = [
+        "a/b", "a_b", "a\\b", "a%2Fb", "../../x", "..", "/etc/x", "nul\0byte", "with space",
+        "\u00e9", "e\u0301", "\U0001f600", "x" * 300, "x" * 299 + "y", "\u4e2d" * 90,
+    ]
+
+    def test_every_id_has_its_own_policy(self, tmp_path):
+        directory = tmp_path / "policies"
+        store = JSONFilePolicyStore(directory)
+        for number, policy_id in enumerate(self.IDS):
+            store.save_policy(EffectivePolicy(policy_id=policy_id, version=f"v{number}"))
+        assert [p.name for p in tmp_path.iterdir()] == ["policies"]
+        store = JSONFilePolicyStore(directory)
+        assert store.list_policies() == sorted(self.IDS)
+        for number, policy_id in enumerate(self.IDS):
+            assert [p.version for p in store.get_policy_history(policy_id)] == [f"v{number}"]
+
+    def test_a_file_named_by_an_older_release_is_still_used(self, tmp_path):
+        old = {"policy_id": "a/b", "versions": [EffectivePolicy("a/b", version="old").to_dict()]}
+        (tmp_path / "a_b.json").write_text(json.dumps(old))
+        store = JSONFilePolicyStore(tmp_path)
+        with pytest.raises(KeyError):
+            store.get_policy("a_b")
+        store.save_policy(EffectivePolicy(policy_id="a_b", version="other"))
+        store.save_policy(EffectivePolicy(policy_id="a/b", version="new"))
+        assert [p.version for p in store.get_policy_history("a/b")] == ["old", "new"]
+        assert [p.version for p in store.get_policy_history("a_b")] == ["other"]
+
+    def test_stored_versions_do_not_change_with_a_returned_object(self):
+        store = InMemoryPolicyStore()
+        store.save_policy(EffectivePolicy(policy_id="p", version="v1"))
+        for policy in (store.get_policy("p"), store.get_policy_history("p")[0]):
+            policy.negotiation.max_rounds = 99
+        assert store.get_policy("p").negotiation.max_rounds != 99
+
+
 class TestPolicyStoreComparison:
     """Tests comparing behavior between different store implementations."""
 

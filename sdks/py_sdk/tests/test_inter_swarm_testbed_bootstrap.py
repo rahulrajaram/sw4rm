@@ -64,7 +64,7 @@ def test_compose_scaffold_covers_all_manifest_hosts_and_ports() -> None:
         swarm_key = host["swarm_id"].replace("-", "_")
         for service_name, port in host["services"].items():
             assert f"{swarm_key}_{service_name}:" in compose_text
-            assert f"\"{port}:{port}\"" in compose_text
+            assert f"\"127.0.0.1:{port}:{port}\"" in compose_text
 
     assert "inter_swarm_testbed" in compose_text
     assert "grpc.insecure_channel" in compose_text

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class NegotiationClient:
     """Client for managing multi-agent negotiation sessions.
@@ -33,20 +35,15 @@ class NegotiationClient:
         ... )
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         """Initialize the NegotiationClient.
 
         Args:
             channel: gRPC channel connected to the NegotiationService.
+            timeout: Deadline in seconds for each call (default: 30.0)
         """
         self._channel = channel
-        try:
-            from sw4rm.protos import negotiation_pb2, negotiation_pb2_grpc  # type: ignore
-            self._pb2 = negotiation_pb2
-            self._stub = negotiation_pb2_grpc.NegotiationServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "negotiation", "NegotiationService", timeout)
 
     def open(
         self,
@@ -89,7 +86,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         duration = None
         if debate_timeout_seconds is not None:
             duration = self._pb2.google_dot_protobuf_dot_duration__pb2.Duration(
@@ -142,7 +139,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.Proposal(
             negotiation_id=negotiation_id,
             from_agent=from_agent,
@@ -188,7 +185,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.CounterProposal(
             negotiation_id=negotiation_id,
             from_agent=from_agent,
@@ -232,7 +229,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.Evaluation(
             negotiation_id=negotiation_id,
             from_agent=from_agent,
@@ -277,7 +274,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.Decision(
             negotiation_id=negotiation_id,
             decided_by=decided_by,
@@ -311,7 +308,7 @@ class NegotiationClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         # Updated to match proto rename: AbortRequest
         req = self._pb2.AbortRequest(negotiation_id=negotiation_id, reason=reason)
         return self._stub.Abort(req)

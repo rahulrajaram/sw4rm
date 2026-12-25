@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Mapping, Protocol, Type, Optional
 from . import constants as C
+from .exceptions import SW4RMError
 
 
 class ErrorCodeMapper(Protocol):
@@ -53,6 +54,8 @@ class DictErrorCodeMapper:
         for cls in type(exc).mro():
             if cls in self.mapping:
                 return self.mapping[cls]
+        if isinstance(exc, SW4RMError):
+            return exc.error_code
         return self.default
 
 
