@@ -16,7 +16,11 @@ for arg in "$@"; do
     --local) MODE="local" ;;
     --stop)
       echo "Stopping SW4RM services..."
-      docker compose down -v 2>/dev/null || true
+      # Compose requires the gateway key for every command, but down does not use it.
+      if ! A2A_API_KEY="${A2A_API_KEY:-unused}" docker compose down -v; then
+        echo "Error: could not stop the services." >&2
+        exit 1
+      fi
       echo "Done."
       exit 0
       ;;
@@ -43,8 +47,25 @@ if [[ "$MODE" == "docker" ]]; then
     exit 1
   fi
 
+  # The A2A gateway needs a bearer token. A key in the environment or .env wins.
+  GENERATED_KEY=""
+  if [[ -z "${A2A_API_KEY:-}" ]] && ! grep -Eqs '^[[:space:]]*(export[[:space:]]+)?A2A_API_KEY=.' .env; then
+    GENERATED_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    export A2A_API_KEY="$GENERATED_KEY"
+  fi
+
   echo "[1/3] Starting SW4RM services (Docker)..."
   docker compose up --build -d
+
+  if [[ -n "$GENERATED_KEY" ]]; then
+    echo ""
+    echo "  Generated a key for the A2A gateway (http://localhost:8080). It is not saved."
+    echo "  To call the gateway or run docker compose yourself, first run:"
+    echo "    export A2A_API_KEY=$GENERATED_KEY"
+    echo "  and send this header with POST requests:"
+    echo "    Authorization: Bearer \$A2A_API_KEY"
+    echo ""
+  fi
 
   echo "[2/3] Waiting for services to be healthy..."
   RETRIES=30

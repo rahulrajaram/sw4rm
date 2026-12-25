@@ -1,85 +1,71 @@
 # SW4RM Python Reference Services
 
-Minimal but functional Registry and Router services implemented in Python.
+Registry, Router, Scheduler and coordination servers implemented in Python.
 
 ## Quick Start
 
-- Local
+Commands start from the repository root unless a step says otherwise. A local
+checkout needs the generated protobuf stubs first: run `make protos`.
+
+- Docker (Registry, Router, Scheduler)
   ```bash
-  cd examples/reference-services/python
-  ./start_services_local.sh
-  python test_complete_setup.py
-  ./stop_services_local.sh
+  cd sdks/py_sdk/reference-services
+  ./start_services.sh
+  ./stop_services.sh
   ```
 
-- Two agents talking (ping/pong)
+- Local Python processes (`--no-wait` returns to the shell)
   ```bash
-  cd examples/reference-services/python
-  ./start_services_local.sh
-  python two_agent_demo.py
-  ./stop_services_local.sh
+  cd sdks/py_sdk/reference-services
+  ./start_services.sh --local --no-wait
+  ./stop_services.sh --local
   ```
 
-## LLM Client/Server Demo
-
-This demo runs a Scheduler plus two agents (frontend, backend). All orchestration is via CONTROL messages and all LLM calls use the local `claude` CLI.
-
-Paths
-- Code: `examples/reference-services/python/client_server_llm/`
-- Generated outputs: `examples/reference-services/python/client_server_llm/generated_app/{backend,frontend}` (ignored by Git)
-
-Behavior (CONTROL-only)
-- Plan/prompt: Send CONTROL `stage: prompt` (or `plan`) with free-form text using `prompter.py`. The scheduler calls the LLM, extracts two prompts (frontend/backend), and dispatches `generate` to agents. If the LLM also returns `{commands}`, the scheduler auto-runs after both agents finish generate.
-- Run: Send CONTROL `stage: run`. The scheduler ALWAYS calls the LLM to produce canonical `{commands}` and then dispatches run to agents. Each agent consults the LLM again to confirm/adjust its own `run_cmd` before executing.
-
-Ports and CORS
-- Backend: fixed port 8000, binds `0.0.0.0`, GET `/hello` returns JSON with CORS headers, OPTIONS 204.
-- Frontend: serves static files on port 5173; reads `backend_url` from query and calls `${backend_url}/hello`.
-
-Run (local)
-- Start services (Router, Registry, Scheduler):
+- Multi-agent code review, with the services running. It uses the SDK's LLM client.
   ```bash
-  cd examples/reference-services/python
-  ./start_services.sh --local
+  cd sdks/py_sdk/reference-services
+  python sw4rm_multi_agent.py
   ```
 
-- In two terminals, start agents:
+- Coordination server (handoff, workflow, negotiation room; port 50060, which is
+  also the SDKs' default logging port: set `COORDINATION_PORT` to run both)
   ```bash
-  # Terminal A
-  python client_server_llm/backend_agent.py
-
-  # Terminal B
-  python client_server_llm/frontend_agent.py
+  cd sdks/py_sdk/reference-services
+  python -m coordination.server
   ```
 
-- Plan/prompt with a file:
-  ```bash
-  python client_server_llm/prompter.py --file client_server_llm/plan_prompt.txt
-  ```
+Ports: Router 50051, Registry 50052, Scheduler 50053 (env-overridable). Run one
+language's services at a time.
 
-- Run (suggestions JSON or free-form guidance):
-  ```bash
-  python client_server_llm/prompter.py --file client_server_llm/run_trigger.txt
-  ```
+## Scheduler and demo agents
 
-Run request (CONTROL, stage=run)
-- Content-Type: `application/vnd.sw4rm.scheduler.command+json;v=1`
-- Payload shape:
-  - Required: `{ "schema_version":1, "to":"scheduler", "stage":"run", "params": { ... } }`
-  - Optional in `params`:
-    - `commands`: suggested run commands (LLM may confirm or adjust):
-      `{ "backend": {"run_cmd": "cd backend && python3 server.py"},
-         "frontend": {"run_cmd": "cd frontend && python3 -m http.server 5173"} }`
-    - `prompt`: free-form run guidance.
-- Scheduler always consults the LLM to produce canonical commands:
-  JSON ONLY `{ "commands": { backend:{run_cmd}, frontend:{run_cmd} } }`.
-- Agents consult the LLM again to confirm/adjust their command before executing.
-- CWD is `./generated_app`; use `cd backend` and `cd frontend` (do not include `generated_app`).
+The Scheduler plans with the local `claude` CLI, which must be installed and
+authenticated. It sends `generate` and `run` commands to agents named `frontend`
+and `backend`, and starts no commands itself. This directory has no such agents.
+The [JavaScript](../../js_sdk/reference-services/README.md) and
+[Rust](../../rust_sdk/reference-services/README.md) reference services include
+them, with instructions for running the whole demo. Those agents run commands
+only if `SW4RM_DEMO_ALLOW_RUN=1` is set in the agent's own environment.
 
-Requirements
-- Install the Python SDK locally if not already: `pip install -e sdks/py_sdk`
-- Install and authenticate the `claude` CLI; agents and scheduler invoke:
-  `claude -p "<prompt>" --output-format stream-json --verbose`
+A run command is one program with arguments (`python3`, `python`, `node`, or
+`npm` with `start`, `test` or `run <script>`), without shell syntax, `cd`,
+absolute paths or `..`. The agent runs it in its `generated_app` directory, for
+example `python3 backend/server.py`. The Scheduler checks both commands first. If
+either is not allowed, it logs the reason and sends neither.
+
+The Scheduler accepts CONTROL messages with content type
+`application/vnd.sw4rm.scheduler.command+json;v=1`:
+`{"schema_version": 1, "to": "scheduler", "stage": ..., "params": {...}}`
+
+- `plan` or `prompt`: `params.prompt` is free-form text. The Scheduler asks the
+  LLM for a frontend and a backend prompt and sends both as `generate`. If the
+  answer also has run commands for both, it sends `run` once both agents report
+  success.
+- `run`: `params.commands` (suggestions, as
+  `{"backend": {"run_cmd": ...}, "frontend": {"run_cmd": ...}}`) and
+  `params.prompt` (guidance) are optional. The LLM decides the commands sent.
+
+## Service options
 
 Optional JWT auth for reference services
 - Enable with:
@@ -101,7 +87,7 @@ Optional per-agent SendMessage rate limiting for the reference services
   - `REFERENCE_RATE_LIMIT_MESSAGES_PER_SECOND=10`
   - `REFERENCE_RATE_LIMIT_BURST_SIZE=10`
   - `REFERENCE_RATE_LIMIT_TARGET_METHODS=SendMessage`
-- Limits apply before auth decisions in the gRPC interceptor chain; each actor is keyed by JWT `sub` when available, otherwise request actor fields (`producer_id` for `SendMessage`).
+- Limits apply after authentication. With authentication on, each actor is keyed by its verified JWT `sub`. With it off, the key is a valid JWT `sub` if there is one, otherwise the request's actor field (`producer_id` for `SendMessage`).
 
 Structured logging and correlation IDs
 - By default, all reference services emit JSON logs for aggregation.
@@ -138,19 +124,6 @@ Prometheus metrics exporter
   - `REFERENCE_METRICS_PORT` (service default fallback)
   - `<SERVICE>_METRICS_PORT` (`REGISTRY_METRICS_PORT`, `ROUTER_METRICS_PORT`, `SCHEDULER_METRICS_PORT`)
 
-Notes
-- Ports: Router 50051, Registry 50052, Scheduler 50053 (env-overridable).
-- Generated outputs are ignored by Git; purge `generated_app/` if you want a fresh run.
-
-- Docker
-  ```bash
-  cd examples/reference-services/python
-  ./start_services.sh
-  ./stop_services.sh
-  ```
-
-Ports: Router 50051, Registry 50052. Run one language at a time.
-
 ## Containerized deployment
 
 ### Docker images and compose
@@ -161,19 +134,19 @@ The Python reference services are packaged as Docker images through these build 
 - `Dockerfile.router` → `sw4rm-reference-router`
 - `Dockerfile.scheduler` → `sw4rm-reference-scheduler`
 
-Build all three images from repository root:
+Build all three images. The build context is the repository root:
 
 ```bash
-cd /home/rahul/Documents/sigagent/sdks/py_sdk/reference-services
-docker build -t sw4rm/reference-registry:0.6.0 -f docker/Dockerfile.registry .
-docker build -t sw4rm/reference-router:0.6.0 -f docker/Dockerfile.router .
-docker build -t sw4rm/reference-scheduler:0.6.0 -f docker/Dockerfile.scheduler .
+for service in registry router scheduler; do
+  docker build -t "sw4rm/reference-$service:0.6.0" \
+    -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
+done
 ```
 
 Run the packaged services with compose:
 
 ```bash
-cd /home/rahul/Documents/sigagent/sdks/py_sdk/reference-services
+cd sdks/py_sdk/reference-services
 SW4RM_REFERENCE_REGISTRY_IMAGE=sw4rm/reference-registry:0.6.0 \
 SW4RM_REFERENCE_ROUTER_IMAGE=sw4rm/reference-router:0.6.0 \
 SW4RM_REFERENCE_SCHEDULER_IMAGE=sw4rm/reference-scheduler:0.6.0 \
@@ -183,8 +156,8 @@ docker compose -f docker/docker-compose.yml up --build -d
 Stop stack:
 
 ```bash
-cd /home/rahul/Documents/sigagent/sdks/py_sdk/reference-services
-docker compose -f docker/docker-compose.yml down -v
+cd sdks/py_sdk/reference-services
+docker compose -f docker/docker-compose.yml down  # add -v to delete the stored state
 ```
 
 ### Kubernetes Helm chart
@@ -192,7 +165,7 @@ docker compose -f docker/docker-compose.yml down -v
 Install or upgrade the reference control-plane stack with Helm:
 
 ```bash
-cd /home/rahul/Documents/sigagent/sdks/py_sdk/reference-services
+cd sdks/py_sdk/reference-services
 helm install sw4rm-reference-services helm/sw4rm-reference-services \
   --namespace sw4rm-reference --create-namespace
 
@@ -247,8 +220,7 @@ Port conflicts and overrides
 - Default ports may be busy if another stack is running.
 - Local scripts now preflight ports and exit with a clear message.
 - Override ports via environment variables:
-  - `REGISTRY_PORT=55052 ROUTER_PORT=55051 ./start_services_local.sh`
-  - `ROUTER_HOST`/`ROUTER_PORT` are respected by `test_complete_setup.py`.
+  - `REGISTRY_PORT=55052 ROUTER_PORT=55051 ./start_services.sh --local`
 
 ## Configuration and hot-reload
 
@@ -272,6 +244,7 @@ Supported environment variables:
 - `REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS`
 - `REFERENCE_REGISTRY_CLEANUP_INTERVAL_SECONDS`
 - `REFERENCE_ROUTER_MAX_QUEUE_SIZE`
+- `REFERENCE_ROUTER_MAX_STREAMS`
 - `REFERENCE_SHUTDOWN_GRACE_SECONDS`
 - `REGISTRY_HOST`, `ROUTER_HOST`, `SCHEDULER_HOST`
 - `REGISTRY_PORT`, `ROUTER_PORT`, `SCHEDULER_PORT`
@@ -299,6 +272,7 @@ Example config file (`reference-config.json`):
     "router": {
       "port": 50051,
       "max_queue_size": 200,
+      "max_streams": 200,
       "host": "127.0.0.1",
       "db_path": "/var/lib/sw4rm/router.sqlite3"
     }
@@ -312,19 +286,35 @@ Example config file (`reference-config.json`):
 
 `etcd` and `consul` backends are accepted as placeholders and currently log a warning while falling back to file-backed config.
 
+### Connection limits
+
+Every open `StreamIncoming` call occupies a Router thread, and so does every
+`WaitForDecision` call that is waiting on the coordination server. Both are
+limited, and other calls such as `AckDelivery` have threads of their own. A call
+above the limit fails with `RESOURCE_EXHAUSTED`.
+
+| Limit | Default | Setting |
+|---|---|---|
+| Open Router streams, one per connected agent | 200 | `REFERENCE_ROUTER_MAX_STREAMS` or `max_streams` |
+| Waiting `WaitForDecision` calls | 200 | `COORDINATION_MAX_WAITERS` or `--max-waiters` |
+
+Changing either needs a restart.
+
 ## What’s Included
 
-- Services: `registry_service.py`, `router_service.py`
+- Services: `hive/registry_service.py`, `hive/router_service.py`, `hive/scheduler_service.py`
+- Coordination server: `coordination/server.py`
+- Example: `sw4rm_multi_agent.py`
 - Compose: `docker/docker-compose.yml`
 - Dockerfiles: `docker/Dockerfile.registry`, `docker/Dockerfile.router`, `docker/Dockerfile.scheduler`
 - Helm chart: `helm/sw4rm-reference-services`
-- Helpers: `start_services*.sh`, `stop_services*.sh`, `test_complete_setup.py`
+- Helpers: `start_services.sh`, `stop_services.sh`
 
 ## Notes
 
-- Stubs: Imports prefer `sw4rm.protos` from the SDK. Dockerfiles install the
-  local SDK from `sdks/py_sdk`, so no network needed. Local scripts install the
-  SDK in editable mode if missing.
+- The protobuf stubs are not in Git. `make protos` generates them for a local
+  checkout, and the Docker build generates its own. `start_services.sh --local`
+  installs the SDK in editable mode if it is missing.
 
 ## Persistence
 
@@ -338,9 +328,20 @@ Example config file (`reference-config.json`):
   - `ROUTER_DB_PATH`
   - `SCHEDULER_DB_PATH`
 
+- The Router keeps each queued message in its database until the consumer
+  acknowledges it with `AckDelivery`. A message that is not acknowledged within
+  `SW4RM_DELIVERY_LEASE_SECONDS` (default 30) is delivered again, as it is when
+  the consumer opens a new stream or the Router restarts. Consumers must expect
+  repeats, and should acknowledge a message they cannot process with
+  `DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE` so it is not retried.
+- `REFERENCE_ROUTER_MAX_QUEUE_SIZE` limits how many messages may wait for one
+  agent. New messages above the limit are dropped for that agent; messages
+  already accepted are kept.
+
 ## Troubleshooting
 
-- ImportError (sw4rm): install SDK locally
+- ImportError (`sw4rm`, or a `_pb2` module): run `make protos` and install the SDK
   ```bash
-  cd sdks/py_sdk && pip install -e .
+  make protos
+  pip install -e sdks/py_sdk
   ```

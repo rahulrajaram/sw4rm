@@ -1,6 +1,7 @@
 #!/usr/bin/env tsx
 
 import * as grpc from '@grpc/grpc-js';
+import { onShutdown } from './shutdown.ts';
 import { RegistryClient } from '@sw4rm/js-sdk';
 
 // Import the generated protobuf types
@@ -154,15 +155,13 @@ async function serve(): Promise<void> {
   });
 
   // Handle graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n🛑 Received SIGINT, shutting down...');
+  onShutdown(() => {
     const agents = registryService.getRegisteredAgents();
     console.log(`Final state: ${agents.length} registered agents`);
     agents.forEach(agent => {
       console.log(`  - ${agent.agent_id}: ${agent.name}`);
     });
     server.forceShutdown();
-    process.exit(0);
   });
 }
 

@@ -15,8 +15,10 @@ import {
   RegistryClient,
   RouterClient,
   buildEnvelope,
+  createResilientIncomingStream,
   MessageType,
 } from '../../../../sdks/js_sdk/src/index.ts';
+import { createClaudeRunner } from './claude_cli.ts';
 import { executeRunStage } from './run_policy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -44,106 +46,7 @@ function ensureWorkspace() {
   fs.mkdirSync(GEN_ROOT, { recursive: true });
 }
 
-function ts(): string { return new Date().toISOString().replace(/\..+$/, ''); }
-
-function readSessionId(): string | undefined {
-  try { return fs.existsSync(SESSION_FILE) ? fs.readFileSync(SESSION_FILE, 'utf8').trim() : undefined; } catch { return undefined; }
-}
-function writeSessionId(sid: string) {
-  try { fs.writeFileSync(SESSION_FILE, sid, 'utf8'); } catch {}
-}
-
-let SESSION_READY = false;
-
-function extractFirstJsonObject(text: string): any | undefined {
-  const s = (text || '').trim();
-  if (!s) return undefined;
-  try { const obj = JSON.parse(s); if (obj && typeof obj === 'object') return obj; } catch {}
-  if (s.startsWith('```')) {
-    const lines = s.split(/\r?\n/);
-    let inner = lines.slice(1).join('\n');
-    if (inner.trim().endsWith('```')) inner = inner.split(/\r?\n/).slice(0, -1).join('\n');
-    try { const obj = JSON.parse(inner); if (obj && typeof obj === 'object') return obj; } catch {}
-  }
-  const start = s.indexOf('{');
-  if (start !== -1) {
-    let depth = 0;
-    for (let i = start; i < s.length; i++) {
-      const ch = s[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0) { try { return JSON.parse(s.slice(start, i + 1)); } catch {} break; } }
-    }
-  }
-  return undefined;
-}
-
-async function runClaude(prompt: string): Promise<any> {
-  log(`${ts()} claude prompt (first 400):\n${prompt.slice(0, 400)}`);
-  const cli = process.env.CLAUDE_CLI || 'claude';
-  const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
-  const sid = readSessionId();
-  if (sid && SESSION_READY) { args.push('--session-id', sid); }
-  log(`LLM invoke: cli=${cli} pass_sid=${Boolean(sid && SESSION_READY)} sid=${sid || '-'}`);
-
-  return await new Promise((resolve) => {
-    const proc = spawn(cli, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let textBuf = '';
-    let resultObj: any | undefined;
-    let seenSession: string | undefined;
-    let lastResultText = '';
-    const onLine = (line: string) => {
-      line = line.trim();
-      if (!line) return;
-      try {
-        const obj = JSON.parse(line);
-        const typ = obj?.type;
-        if (typ === 'content_block_delta') {
-          const delta = obj?.delta;
-          if (delta?.type === 'text_delta' && typeof delta?.text === 'string') textBuf += delta.text;
-        } else if (typ === 'content_block_start') {
-          const cb = obj?.content_block;
-          if (cb?.type === 'text' && typeof cb?.text === 'string' && cb.text) textBuf += cb.text;
-        } else if (typ === 'message_delta') {
-          const pj = obj?.delta?.partial_json;
-          if (typeof pj === 'string') textBuf += pj;
-        }
-        if (typ === 'result') {
-          if (typeof obj?.session_id === 'string') { seenSession = obj.session_id; writeSessionId(seenSession); }
-          const res = obj?.result;
-          if (typeof res === 'string') {
-            let s = res.trim();
-            if (s.startsWith('```')) { s = s.split(/\r?\n/).slice(1).join('\n'); if (s.trim().endsWith('```')) s = s.split(/\r?\n/).slice(0, -1).join('\n'); }
-            lastResultText = s;
-            const parsed = extractFirstJsonObject(s);
-            if (parsed && typeof parsed === 'object') resultObj = parsed;
-          } else if (res && typeof res === 'object') {
-            resultObj = res;
-            try { lastResultText = JSON.stringify(res); } catch { lastResultText = ''; }
-          }
-        }
-      } catch {}
-    };
-    proc.stdout?.on('data', (buf: Buffer) => {
-      const s = buf.toString('utf8');
-      for (const line of s.split(/\r?\n/)) onLine(line);
-    });
-    proc.on('close', () => {
-      const fullText = textBuf.trim();
-      if (!resultObj && fullText) resultObj = extractFirstJsonObject(fullText) ?? {};
-      if ((lastResultText || fullText).includes('Invalid API key')) {
-        logError('Claude CLI reports Invalid API key. Run `claude login` and retry.');
-      }
-      const excerpt = (lastResultText || fullText || '').slice(0, 400);
-      log(`${ts()} claude session=${seenSession || '-'}, result_excerpt (first 400):\n${excerpt}`);
-      if (seenSession) SESSION_READY = true;
-      resolve(resultObj ?? {});
-    });
-    proc.on('error', () => {
-      logError('claude CLI not found on PATH. Please install and authenticate it.');
-      resolve({});
-    });
-  });
-}
+const runClaude = createClaudeRunner({ sessionFile: SESSION_FILE, log, logError });
 
 function writeBackendFiles(resultObj: any, fallbackPrompt: string): string[] {
   fs.mkdirSync(GEN_ROOT, { recursive: true });
@@ -240,7 +143,7 @@ async function main() {
 
   log('waiting for commands…');
   const processed = new Set<string>();
-  const stream = router.streamIncoming(agentId);
+  const stream = createResilientIncomingStream(router, agentId);
   stream.on('data', async (item: any) => {
     const msg = item?.msg;
     if (!msg) return;
@@ -274,19 +177,15 @@ async function main() {
       logSuccess(`completed generate: status=ok files=${filesWritten.length} [${preview}]`);
       processed.add(key);
     } else if (stage === 'run') {
-      // Campaign R2: no shell, no unmediated fallback, explicit confirmation.
+      // Runs only if the operator allowed it in this agent's environment.
       const baseDir = path.join(ROOT, 'generated_app');
       const logPath = path.join(GEN_ROOT, 'service.log');
       const result = await executeRunStage(params, {
         runClaude,
-        spawnFn: (program, args, options) => {
-          const out = fs.createWriteStream(logPath, { flags: 'a' });
-          return spawn(program, args, { cwd: options.cwd, stdio: ['ignore', out, out] });
-        },
+        spawnFn: (program, args, options) => spawn(program, args, options),
         baseDir,
         logPath,
         writePid: (pid) => fs.writeFileSync(path.join(GEN_ROOT, '.service.pid'), pid, 'utf8'),
-        appendLog: () => fs.createWriteStream(logPath, { flags: 'a' }),
       });
       const status = result.status;
       const info = result.info;
@@ -304,8 +203,9 @@ async function main() {
       processed.add(key);
     }
   });
-  stream.on('error', (err: any) => { logError(`stream error: ${err?.message || String(err)}`); });
-  stream.on('end', () => { log('stream ended'); });
+  stream.on('reconnecting', (_nextDelay, err) => {
+    logError(`stream ended (${err?.message ?? 'closed by the router'}); reconnecting`);
+  });
 }
 
 main().catch(err => { logError(String(err?.stack || err)); process.exit(1); });

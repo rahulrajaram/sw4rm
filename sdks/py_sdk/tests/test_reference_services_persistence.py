@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
+
+import pytest
 
 HIVE_DIR = Path(__file__).resolve().parents[1] / "reference-services" / "hive"
 if str(HIVE_DIR) not in sys.path:
@@ -15,6 +18,59 @@ from scheduler_service import SchedulerServiceImpl
 
 def _state_db(tmp_path: Path, name: str) -> str:
     return str(tmp_path / name)
+
+
+class _ActiveContext:
+    def is_active(self) -> bool:
+        return True
+
+    def add_callback(self, callback) -> bool:
+        return True
+
+
+def _disk_full(*args, **kwargs):
+    raise sqlite3.OperationalError("disk full")
+
+
+def test_failed_registry_write_changes_nothing_in_memory(tmp_path: Path, monkeypatch) -> None:
+    registry = RegistryServiceImpl(db_path=_state_db(tmp_path, "registry.sqlite3"))
+
+    def register(agent_id):
+        registry.RegisterAgent(
+            registry_pb2.RegisterAgentRequest(
+                agent=registry_pb2.AgentDescriptor(agent_id=agent_id)
+            ),
+            None,
+        )
+
+    register("agent-1")
+    before = registry.get_registered_agents()["agent-1"].copy()
+    monkeypatch.setattr(registry.state, "save_agent", _disk_full)
+    monkeypatch.setattr(registry.state, "delete_agent", _disk_full)
+
+    with pytest.raises(sqlite3.OperationalError):
+        register("agent-2")
+    with pytest.raises(sqlite3.OperationalError):
+        registry.Heartbeat(
+            registry_pb2.HeartbeatRequest(agent_id="agent-1", state=5, health={"a": "b"}), None
+        )
+    with pytest.raises(sqlite3.OperationalError):
+        registry.DeregisterAgent(registry_pb2.DeregisterAgentRequest(agent_id="agent-1"), None)
+    assert registry.get_registered_agents() == {"agent-1": before}
+
+
+def test_failed_scheduler_write_changes_nothing_in_memory(tmp_path: Path, monkeypatch) -> None:
+    scheduler = SchedulerServiceImpl(db_path=_state_db(tmp_path, "scheduler.sqlite3"))
+    scheduler.SubmitTask(scheduler_pb2.SubmitTaskRequest(agent_id="a", task_id="t-1"), None)
+    monkeypatch.setattr(scheduler.state, "submit_task", _disk_full)
+    monkeypatch.setattr(scheduler.state, "update_task_status", _disk_full)
+
+    with pytest.raises(sqlite3.OperationalError):
+        scheduler.SubmitTask(scheduler_pb2.SubmitTaskRequest(agent_id="a", task_id="t-2"), None)
+    with pytest.raises(sqlite3.OperationalError):
+        scheduler.RequestPreemption(scheduler_pb2.PreemptRequest(task_id="t-1"), None)
+    assert {task: record["status"] for task, record in scheduler.tasks.items()} == {"t-1": "pending"}
+    assert len(scheduler.activity["a"]) == 1
 
 
 def test_registry_service_persists_agents(tmp_path: Path) -> None:
@@ -63,11 +119,10 @@ def test_router_service_persists_pending_messages(tmp_path: Path) -> None:
     first.SendMessage(router_pb2.SendMessageRequest(msg=payload), None)
 
     second = RouterServiceImpl(db_path=db_path)
-    assert "worker-a" in second.agent_queues
-    assert "worker-b" in second.agent_queues
-    assert not second.agent_queues["worker-a"].empty()
-    _, first_item = second.agent_queues["worker-a"].get_nowait()
-    assert first_item.message_id == "msg-1"
+    assert second.get_status()["queue_sizes"] == {"worker-a": 1, "worker-b": 1}
+    stream = second.StreamIncoming(router_pb2.StreamRequest(agent_id="worker-a"), _ActiveContext())
+    assert next(stream).msg.message_id == "msg-1"
+    stream.close()
 
 
 def test_scheduler_service_persists_tasks_and_activity(tmp_path: Path) -> None:

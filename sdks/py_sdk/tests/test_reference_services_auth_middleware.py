@@ -56,6 +56,13 @@ def test_auth_policy_rejects_impostor_sender() -> None:
     assert policy.authorize("SendMessage", "agent-beta", request) is False
 
 
+def test_agent_may_acknowledge_only_its_own_deliveries() -> None:
+    policy = ReferenceAuthPolicy.with_defaults(secret="secret")
+    request = router_pb2.DeliveryAckRequest(agent_id="agent-alpha", seq=1)
+    assert policy.authorize("AckDelivery", "agent-alpha", request) is True
+    assert policy.authorize("AckDelivery", "agent-beta", request) is False
+
+
 def test_auth_policy_restricts_admin_methods_to_admin_agents() -> None:
     policy = ReferenceAuthPolicy.with_defaults(secret="secret")
     request = scheduler_pb2.ShutdownAgentRequest(agent_id="agent-alpha")

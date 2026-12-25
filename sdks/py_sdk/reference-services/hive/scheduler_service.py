@@ -12,13 +12,14 @@ Minimal, stateless Scheduler Service for the Python reference stack.
   dispatches CONTROL generate commands to agents.
 - On receiving a CONTROL run trigger addressed to the scheduler
   (content_type "application/vnd.sw4rm.scheduler.command+json;v=1", stage="run"),
-  it does not read or persist any plan. Instead, it accepts inline
-  {params: {plan: {...}}} or {params: {commands: {...}}} to compute run commands
-  and fans them out to agents. If absent, it falls back to safe defaults.
+  it does not read or persist any plan. It asks the LLM for one run command per
+  agent, passing on any {params: {commands: {...}}} or {params: {prompt: ...}} as
+  guidance. Nothing is sent unless both commands follow run_policy.
 """
 
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -63,6 +64,7 @@ from reference_config import (
 from graceful_shutdown import (
     ReferenceServiceShutdownCoordinator,
 )
+from run_policy import parse_run_command
 
 _DEFAULT_DB_DIR = os.getenv(
     "REFERENCE_SERVICE_DB_DIR",
@@ -79,6 +81,13 @@ _SESSION_READY: bool = False
 
 # How long `claude` may take to exit after it has given its answer
 _CLAUDE_EXIT_TIMEOUT_SECONDS = 5.0
+
+# Pause before reopening a router stream that ended
+_RECONNECT_SECONDS = 2.0
+# Attempts at a message whose handling fails before it is given up
+_MAX_ATTEMPTS = 3
+# Finished deliveries remembered, so that a repeat is not handled twice
+_FINISHED_REMEMBERED = 1000
 
 _REPORT_CONTENT_TYPE = "application/vnd.sw4rm.agent.report+json;v=1"
 _COMMAND_CONTENT_TYPE = "application/vnd.sw4rm.scheduler.command+json;v=1"
@@ -132,6 +141,13 @@ def _transcript_path() -> Path:
 # removed per-cleanup: avoid writing raw stream jsonl logs
 
 
+# One program with arguments, run by the agent in ./generated_app; see run_policy.
+_EXAMPLE_RUN_COMMANDS = {
+    "backend": "python3 backend/server.py",
+    "frontend": "python3 -m http.server 5173 --directory frontend",
+}
+
+
 def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
     """Coerce planner output into normalized dict with prompt/run_cmd/expected_artifacts.
 
@@ -142,11 +158,11 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
     defaults = {
         "backend": {
             "expected_artifacts": ["backend/server.py"],
-            "run_cmd": "cd backend && python3 server.py",
+            "run_cmd": _EXAMPLE_RUN_COMMANDS["backend"],
         },
         "frontend": {
             "expected_artifacts": ["frontend/index.html", "frontend/index.js"],
-            "run_cmd": "cd frontend && python3 -m http.server 5173",
+            "run_cmd": _EXAMPLE_RUN_COMMANDS["frontend"],
         },
     }
     d = defaults.get(role, {})
@@ -163,7 +179,7 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
         prompt = plan.get("prompt") or plan.get("instructions") or plan.get("text")
         if not isinstance(prompt, str) or not prompt.strip():
             return None
-        out = dict(plan)
+        out = {**plan, "prompt": prompt}
         out.setdefault("expected_artifacts", d.get("expected_artifacts", []))
         out.setdefault("run_cmd", d.get("run_cmd", ""))
         return out
@@ -212,9 +228,9 @@ def _plan_and_dispatch_generate(
     sess["plan"] = {"frontend": plan_front, "backend": plan_back}
 
     # Optional run commands from the planner result.
-    backend_cmd, frontend_cmd = _planner_run_commands(result) or ("", "")
-    if backend_cmd and frontend_cmd:
-        sess["run_cmds"] = {"backend": backend_cmd, "frontend": frontend_cmd}
+    commands = _llm_run_commands(result)
+    if commands is not None:
+        sess["run_argvs"] = _check_run_commands(commands, corr)
 
     for role, plan in (("frontend", plan_front), ("backend", plan_back)):
         prompt = plan.get("prompt", "") + _GENERATE_FOOTER
@@ -379,13 +395,13 @@ class _ClaudeStream:
         return (parsed, text) if isinstance(parsed, dict) else None
 
 
+_CODE_FENCE = re.compile(r"```[\w+-]*\s*(.*?)\s*(?:```)?", re.DOTALL)
+
+
 def _strip_code_fence(text: str) -> str:
     text = text.strip()
-    if text.startswith("```"):
-        text = "\n".join(text.splitlines()[1:])
-        if text.rstrip().endswith("```"):
-            text = "\n".join(text.splitlines()[:-1])
-    return text
+    fenced = _CODE_FENCE.fullmatch(text)
+    return fenced.group(1) if fenced else text
 
 
 def _event_text(kind: str, event: dict) -> list[str]:
@@ -418,11 +434,12 @@ _TEXT_BLOCKS = {
 def _claude_command(prompt: str) -> list[str]:
     cli_path = shutil.which("claude") or "claude"
     cmd = [cli_path, "-p", prompt, "--output-format", "stream-json", "--verbose"]
-    # Only pass a session id after the first successful call in this process
+    # Continue the conversation only after a successful call in this process.
+    # `--session-id` would name a new conversation; `--resume` continues one.
     sid = _read_session_id()
     passing_sid = bool(sid and _SESSION_READY)
     if passing_sid:
-        cmd += ["--session-id", sid]
+        cmd += ["--resume", sid]
     _log(f"LLM invoke: cli={cli_path} pass_sid={passing_sid} sid={sid or '-'}")
     return cmd
 
@@ -458,21 +475,48 @@ def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
 
     assert proc.stdout is not None
     stream = _ClaudeStream()
+    answer = None
     for line in proc.stdout:
         answer = stream.feed(line)
         if answer is not None:
-            _reap(proc)
-            return answer
-    # Wait only after the pipe is drained: waiting earlier can deadlock once
-    # the pipe buffer fills (R30).
-    proc.wait()
-    return _answer_from_streamed_text(prompt, stream)
+            break
+    if answer is not None:
+        _reap(proc)
+    else:
+        # Wait only after the pipe is drained: waiting earlier can deadlock
+        # once the pipe buffer fills.
+        proc.wait()
+        answer = _answer_from_streamed_text(stream)
+    _record_call(prompt, stream, answer)
+    return answer
 
 
-def _answer_from_streamed_text(
-    prompt: str, stream: _ClaudeStream
-) -> tuple[Optional[dict], str]:
+def _record_call(
+    prompt: str, stream: _ClaudeStream, answer: tuple[Optional[dict], str]
+) -> None:
+    """Keep the session for the next call and add this call to the transcript."""
     global _SESSION_READY
+    obj, text = answer
+    if stream.session_id:
+        _write_session_id(stream.session_id)
+    if obj is None:
+        _SESSION_READY = False  # do not continue a conversation that failed
+    elif stream.session_id:
+        _SESSION_READY = True
+    session_id = stream.session_id or _read_session_id() or ""
+    excerpt = (stream.last_result_text or text)[:400]
+    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={session_id or '-'}, result_excerpt (first 400):\n{excerpt}")
+    _transcript_append({
+        "event": "llm_call",
+        "agent": "scheduler",
+        "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
+        "session_id": session_id,
+        "prompt_excerpt": prompt[:800],
+        "result_excerpt": excerpt,
+    })
+
+
+def _answer_from_streamed_text(stream: _ClaudeStream) -> tuple[Optional[dict], str]:
     full_text = "".join(stream.text).strip()
     summary = {
         "event": "llm_stream_summary",
@@ -489,6 +533,7 @@ def _answer_from_streamed_text(
                 _log(line)
         _transcript_append(summary)
         return None, ""
+    _transcript_append({**summary, "full_text_excerpt": full_text[:400]})
 
     if "Invalid API key" in full_text:
         _log("Claude CLI reports Invalid API key. Run `claude login` or fix auth.")
@@ -503,22 +548,6 @@ def _answer_from_streamed_text(
     if obj is None:
         _log("Fallback JSON object extraction failed. Text excerpt (first 400 chars):")
         _log(full_text[:400])
-    _transcript_append({**summary, "full_text_excerpt": full_text[:400]})
-
-    if stream.session_id:
-        _write_session_id(stream.session_id)
-        _SESSION_READY = True
-    session_id = stream.session_id or _read_session_id() or ""
-    excerpt = (stream.last_result_text or full_text)[:400]
-    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={session_id or '-'}, result_excerpt (first 400):\n{excerpt}")
-    _transcript_append({
-        "event": "llm_call",
-        "agent": "scheduler",
-        "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
-        "session_id": session_id,
-        "prompt_excerpt": prompt[:800],
-        "result_excerpt": excerpt,
-    })
     return obj, full_text
 
 
@@ -629,26 +658,18 @@ class SchedulerServiceImpl:
                     "status": "pending",
                     "submitted_at": time.time(),
                 }
-                self.tasks[task_id] = task_record
-                self.state.save_task(task_id, task_record)
-
-                # Record activity
-                if request.agent_id not in self.activity:
-                    self.activity[request.agent_id] = []
                 activity_entry = scheduler_pb2.ActivityEntry(
                     task_id=task_id,
                     description=f"Task submitted: {request.scope or 'default'}",
                     timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ'),
                 )
-                self.activity[request.agent_id].append(activity_entry)
-                self.state.append_activity(request.agent_id, {
-                    "task_id": task_id,
-                    "repo_id": "",
-                    "worktree_id": "",
-                    "branch": "",
+                # Store first: a failed write must leave memory unchanged.
+                self.state.submit_task(task_id, task_record, {
                     "description": activity_entry.description,
                     "timestamp": activity_entry.timestamp,
                 })
+                self.tasks[task_id] = task_record
+                self.activity.setdefault(request.agent_id, []).append(activity_entry)
 
                 logging.info(f"Task {task_id} submitted for agent {request.agent_id}")
                 return scheduler_pb2.SubmitTaskResponse(
@@ -665,9 +686,9 @@ class SchedulerServiceImpl:
             with self.lock:
                 task_id = request.task_id
                 if task_id in self.tasks:
+                    self.state.update_task_status(task_id, "preempted", request.reason)
                     self.tasks[task_id]["status"] = "preempted"
                     self.tasks[task_id]["preempt_reason"] = request.reason
-                    self.state.update_task_status(task_id, "preempted", request.reason)
                     logging.info(f"Task {task_id} marked for preemption: {request.reason}")
                     return scheduler_pb2.PreemptResponse(enqueued=True)
                 else:
@@ -732,25 +753,39 @@ def _new_session() -> dict:
     }
 
 
-def _planner_run_commands(result: dict) -> Optional[tuple[str, str]]:
-    """The (backend, frontend) run commands in an LLM result; empty when absent.
-
-    Returns None when the result has no commands object at all.
-    """
+def _llm_run_commands(result: dict) -> Optional[dict]:
+    """The commands object in an LLM result, or None when it has none."""
     commands = result.get("commands") or result.get("run_commands") or result.get("run_cmds")
-    if not isinstance(commands, dict):
+    return commands if isinstance(commands, dict) else None
+
+
+def _check_run_commands(commands: dict, corr: Optional[str]) -> Optional[dict[str, list[str]]]:
+    """Both agents' commands as argument lists.
+
+    Returns None, after reporting why, unless both follow the run policy.
+    """
+    argvs, errors = {}, {}
+    for role in ("backend", "frontend"):
+        command = commands.get(role)
+        run_cmd = command.get("run_cmd") if isinstance(command, dict) else None
+        try:
+            argvs[role] = parse_run_command(run_cmd)
+        except ValueError as e:
+            errors[role] = str(e)
+            _log_error(f"[scheduler] run command for {role} rejected, not sent: {e} (command: {run_cmd!r})")
+    if errors:
+        _transcript_append({"event": "run_rejected", "corr": corr, "errors": errors})
         return None
-    backend, frontend = (
-        str((commands.get(role) or {}).get("run_cmd") or "") for role in ("backend", "frontend")
-    )
-    return backend, frontend
+    return argvs
 
 
-def _decode_json(payload: bytes, fallback: Any) -> Any:
+def _decode_object(payload: bytes, fallback: dict) -> dict:
+    """The JSON object in a message, or the fallback for anything else."""
     try:
-        return json.loads(payload.decode("utf-8", errors="replace"))
-    except Exception:
+        decoded = json.loads(payload.decode("utf-8", errors="replace"))
+    except ValueError:
         return fallback
+    return decoded if isinstance(decoded, dict) else fallback
 
 
 def _run_prompt(params: object) -> str:
@@ -761,7 +796,11 @@ def _run_prompt(params: object) -> str:
         "  \"backend\":{\"run_cmd\":string},",
         "  \"frontend\":{\"run_cmd\":string}}}",
         "Constraints: backend must run on port 8000; frontend serves static files on 5173.",
-        "Execution cwd is ./generated_app. Use 'cd backend' and 'cd frontend' (do NOT include generated_app in paths).",
+        "Execution cwd is ./generated_app (do NOT include generated_app in paths).",
+        "Each command is a single program with arguments: python3, python, node, or npm start/test/run <script>.",
+        "No shell syntax, no quotes, no cd, no absolute paths, no '..'.",
+        f"Backend example: {_EXAMPLE_RUN_COMMANDS['backend']}",
+        f"Frontend example: {_EXAMPLE_RUN_COMMANDS['frontend']}",
     ]
     if not isinstance(params, dict):
         return "\n".join(lines)
@@ -791,16 +830,53 @@ class SchedulerStreamHandler:
         self._agent_id = agent_id
         # In-memory progress per correlation id; see _new_session().
         self.sessions: dict[str, dict] = {}
+        # Per delivery: failed attempts so far, and finished ones with whether
+        # they failed for good. The router may deliver a message again.
+        self._failures: Counter = Counter()
+        self._finished: dict[tuple[int, str], bool] = {}
+
+    def serve(self, stop: threading.Event) -> None:
+        """Handle messages until stopped, reopening the stream when it ends."""
+        while not stop.is_set():
+            try:
+                self.run()
+            except Exception as e:
+                _log_error(f"[scheduler] router stream ended: {e}")
+            stop.wait(_RECONNECT_SECONDS)
 
     def run(self) -> None:
         for item in self._router.stream_incoming(self._agent_id):
-            # Returning means the message was used or deliberately ignored, so
-            # it is acknowledged. An exception leaves it for redelivery.
+            self._process(item.seq, item.msg)
+
+    def _process(self, seq: int, msg: "common_pb2.Envelope") -> None:
+        """Handle one delivery and acknowledge it.
+
+        Returning from handle() means the message was used or deliberately
+        ignored. After an exception the router delivers the message again, but
+        not for ever: the last attempt is acknowledged as a permanent failure.
+        """
+        delivery = (seq, msg.message_id)
+        if delivery not in self._finished:
             try:
-                self.handle(item.msg)
-                self._router.ack_delivery(self._agent_id, item.seq, item.msg.message_id)
+                self.handle(msg)
+                failed = False
             except Exception as e:
-                _log_error(f"[scheduler] stream error: {e}")
+                self._failures[delivery] += 1
+                attempt = self._failures[delivery]
+                _log_error(f"[scheduler] attempt {attempt} at message {msg.message_id} failed: {e}")
+                if attempt < _MAX_ATTEMPTS:
+                    return
+                failed = True
+            self._failures.pop(delivery, None)
+            self._finished[delivery] = failed
+            if len(self._finished) > _FINISHED_REMEMBERED:
+                del self._finished[next(iter(self._finished))]
+        try:
+            self._router.ack_delivery(
+                self._agent_id, seq, msg.message_id, permanent_failure=self._finished[delivery]
+            )
+        except Exception as e:
+            _log_error(f"[scheduler] ack failed, the router will deliver again: {e}")
 
     def handle(self, msg: "common_pb2.Envelope") -> None:
         payload = getattr(msg, "payload", b"") or b""
@@ -821,8 +897,8 @@ class SchedulerStreamHandler:
                 self._on_seed(payload, corr)
 
     def _on_report(self, from_id: str, payload: bytes, corr: Optional[str]) -> None:
-        report = _decode_json(
-            payload, {"stage": "?", "status": "error", "logs": "<invalid json>"}
+        report = _decode_object(
+            payload, {"stage": "?", "status": "error", "logs": "<not a JSON object>"}
         )
         stage = report.get("stage")
         status = report.get("status")
@@ -850,9 +926,9 @@ class SchedulerStreamHandler:
         """Record one agent's progress and start the next stage once both are ready."""
         if stage == "generate":
             session["generate_ok"][role] = ok
-            commands = session.get("run_cmds")
-            if all(session["generate_ok"].values()) and commands:
-                self._dispatch_run(commands["backend"], commands["frontend"], corr)
+            argvs = session.get("run_argvs")
+            if all(session["generate_ok"].values()) and argvs:
+                self._dispatch_run(argvs, corr)
                 _log(f"dispatched run to frontend/backend corr={corr} (from LLM plan)")
         elif stage == "run":
             session["run_ok"][role] = ok
@@ -862,8 +938,8 @@ class SchedulerStreamHandler:
                 _log_success(f"completed session: both agents running (corr={corr})")
 
     def _on_command(self, payload: bytes, corr: Optional[str]) -> None:
-        command = _decode_json(payload, {})
-        if not isinstance(command, dict) or command.get("to") not in (None, "scheduler"):
+        command = _decode_object(payload, {})
+        if command.get("to") not in (None, "scheduler"):
             return
         params = command.get("params") or {}
         stage = command.get("stage")
@@ -883,6 +959,9 @@ class SchedulerStreamHandler:
             seed = json.loads(payload.decode("utf-8", errors="replace")).get("seed", "")
         except Exception:
             seed = payload.decode("utf-8", errors="replace")
+        if not isinstance(seed, str):
+            _log_error("[scheduler] seed is not text; ignoring")
+            return
         _log(f"[scheduler] received seed ({len(seed)} bytes)")
         self._plan_from_seed(seed, corr)
 
@@ -902,23 +981,26 @@ class SchedulerStreamHandler:
         if not isinstance(result, dict):
             _log_error("run LLM did not return a JSON object; aborting run dispatch")
             return
-        commands = _planner_run_commands(result)
+        commands = _llm_run_commands(result)
         if commands is None:
             _log_error("run LLM response missing 'commands' object; aborting run dispatch")
             return
-        backend, frontend = commands
-        if not backend or not frontend:
-            _log_error("run LLM response missing backend/frontend run_cmd; aborting run dispatch")
+        argvs = _check_run_commands(commands, corr)
+        if argvs is None:
             return
-        self._dispatch_run(backend, frontend, corr)
-        _log_success("dispatched run (via LLM) to frontend/backend")
-        _log(f"run cmds: backend='{backend}', frontend='{frontend}'")
+        self._dispatch_run(argvs, corr)
+        _log_success(f"dispatched run (via LLM) to frontend/backend: {argvs}")
 
-    def _dispatch_run(self, backend: str, frontend: str, corr: Optional[str]) -> None:
-        for role, cmd in (("backend", backend), ("frontend", frontend)):
-            payload = json.dumps(
-                {"schema_version": 1, "to": role, "stage": "run", "params": {"cmd": cmd}}
-            ).encode("utf-8")
+    def _dispatch_run(self, argvs: dict[str, list[str]], corr: Optional[str]) -> None:
+        for role, argv in argvs.items():
+            # `confirm` says the LLM reviewed it. The agent's operator still has
+            # to allow running commands at all.
+            payload = json.dumps({
+                "schema_version": 1,
+                "to": role,
+                "stage": "run",
+                "params": {"cmd_argv": argv, "confirm": True},
+            }).encode("utf-8")
             _send(
                 self._router,
                 self._agent_id,
@@ -989,7 +1071,8 @@ def main() -> int:
     _start_heartbeats(registry, agent_id)
 
     handler = SchedulerStreamHandler(router, agent_id)
-    threading.Thread(target=handler.run, daemon=True).start()
+    stream_stop = threading.Event()
+    threading.Thread(target=handler.serve, args=(stream_stop,), daemon=True).start()
 
     def signal_handler(signum, frame):
         logging.info(f"Received signal {signum}, shutting down...")
@@ -1012,6 +1095,7 @@ def main() -> int:
             pre_stop_hook=lambda: logging.info("Scheduler service entering graceful drain mode"),
         )
     finally:
+        stream_stop.set()
         config_watcher.close()
         if _CONFIG_WATCHER is config_watcher:
             _CONFIG_WATCHER = None

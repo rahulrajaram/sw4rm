@@ -1,6 +1,6 @@
 use clap::Parser;
 use std::process::{Command, Stdio};
-use tokio::signal;
+use sw4rm_services::shutdown::stop_requested;
 use tracing::info;
 use tracing_subscriber;
 
@@ -60,7 +60,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Press Ctrl+C to stop all services...");
     
     // Wait for shutdown signal
-    signal::ctrl_c().await?;
+    stop_requested().await?;
     
     info!("");
     info!("🛑 Stopping services...");

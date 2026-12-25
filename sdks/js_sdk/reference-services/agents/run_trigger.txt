@@ -4,8 +4,8 @@
   "stage": "run",
   "params": {
     "commands": {
-      "backend": {"run_cmd": "cd backend && python3 server.py"},
-      "frontend": {"run_cmd": "cd frontend && python3 -m http.server 5173"}
+      "backend": {"run_cmd": "python3 backend/server.py"},
+      "frontend": {"run_cmd": "python3 -m http.server 5173 --directory frontend"}
     }
   }
 }

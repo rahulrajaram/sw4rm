@@ -205,6 +205,7 @@ class ReferenceAuthPolicy:
             "DeregisterAgent": {"*"},
             "SendMessage": {"*"},
             "StreamIncoming": {"*"},
+            "AckDelivery": {"*"},
             "SubmitTask": {"*"},
             "RequestPreemption": {"scheduler"},
             "ShutdownAgent": {"scheduler"},
@@ -224,6 +225,7 @@ class ReferenceAuthPolicy:
             "DeregisterAgent",
             "SendMessage",
             "StreamIncoming",
+            "AckDelivery",
             "SubmitTask",
             "PollActivityBuffer",
             "PurgeActivity",
@@ -325,7 +327,7 @@ class ReferenceAuthPolicy:
         if method_name == "SendMessage":
             envelope = getattr(request, "msg", None)
             return getattr(envelope, "producer_id", None)
-        if method_name in {"StreamIncoming", "SubmitTask", "PollActivityBuffer", "PurgeActivity", "RequestPreemption", "ShutdownAgent"}:
+        if method_name in {"StreamIncoming", "AckDelivery", "SubmitTask", "PollActivityBuffer", "PurgeActivity", "RequestPreemption", "ShutdownAgent"}:
             return getattr(request, "agent_id", None)
         return None
 

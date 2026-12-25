@@ -69,7 +69,7 @@ except Exception:
 PY
 then
   echo "📦 Installing local SDK (editable)"
-  python -m pip install -e ../../sdks/py_sdk
+  python -m pip install -e ..
 fi
 
 echo "📦 Installing service requirements"

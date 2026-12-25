@@ -1,19 +1,21 @@
 #!/usr/bin/env tsx
 
 import * as grpc from '@grpc/grpc-js';
+import { onShutdown } from './shutdown.ts';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
 // Load the scheduler proto definitions  
 import protoLoader from '@grpc/proto-loader';
-import { spawn } from 'node:child_process';
 import path from 'node:path';
-import fs from 'node:fs';
-import { validateRunCmdString } from '../agents/run_policy.ts';
+import { createClaudeRunner } from '../agents/claude_cli.ts';
+import { dispatchRunCommands } from '../agents/run_policy.ts';
 
 // SDK clients and helpers
-import { RegistryClient, RouterClient, buildEnvelope, MessageType } from '@sw4rm/js-sdk';
+import {
+  RegistryClient, RouterClient, buildEnvelope, createResilientIncomingStream, MessageType, type ResilientStream,
+} from '@sw4rm/js-sdk';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -151,6 +153,8 @@ class SchedulerServiceImpl {
   }
 }
 
+let controlStream: ResilientStream | undefined;
+
 async function serve(): Promise<void> {
   console.log('🚀 Starting SW4RM Scheduler Service (JavaScript)');
   console.log('================================================');
@@ -196,12 +200,11 @@ async function serve(): Promise<void> {
   });
 
   // Handle graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n🛑 Received SIGINT, shutting down...');
+  onShutdown(() => {
     const status = schedulerService.getStatus();
     console.log('Final state:', status);
+    controlStream?.stop();
     server.forceShutdown();
-    process.exit(0);
   });
 
   // Kick off CONTROL orchestrator (non-blocking)
@@ -217,88 +220,11 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 const DEMO_ROOT = path.resolve(path.join(__dirname, '..', 'agents'));
 const SCHED_SESSION_FILE = path.join(DEMO_ROOT, '.scheduler_session_id');
 
-function readSessionId(): string | undefined {
-  try { return fs.existsSync(SCHED_SESSION_FILE) ? fs.readFileSync(SCHED_SESSION_FILE, 'utf8').trim() : undefined; } catch { return undefined; }
-}
-function writeSessionId(sid: string) { try { fs.writeFileSync(SCHED_SESSION_FILE, sid, 'utf8'); } catch {} }
-
-let SESSION_READY = false;
-
-function extractFirstJsonObject(text: string): any | undefined {
-  const s = (text || '').trim();
-  if (!s) return undefined;
-  try { const obj = JSON.parse(s); if (obj && typeof obj === 'object') return obj; } catch {}
-  if (s.startsWith('```')) {
-    const lines = s.split(/\r?\n/);
-    let inner = lines.slice(1).join('\n');
-    if (inner.trim().endsWith('```')) inner = inner.split(/\r?\n/).slice(0, -1).join('\n');
-    try { const obj = JSON.parse(inner); if (obj && typeof obj === 'object') return obj; } catch {}
-  }
-  const start = s.indexOf('{');
-  if (start !== -1) {
-    let depth = 0;
-    for (let i = start; i < s.length; i++) {
-      const ch = s[i];
-      if (ch === '{') depth++;
-      else if (ch === '}') { depth--; if (depth === 0) { try { return JSON.parse(s.slice(start, i + 1)); } catch {} break; } }
-    }
-  }
-  return undefined;
-}
-
-async function runClaudeStreamJson(prompt: string): Promise<any> {
-  console.log(`[scheduler] claude prompt (first 400)\n${prompt.slice(0, 400)}`);
-  const cli = process.env.CLAUDE_CLI || 'claude';
-  const args = ['-p', prompt, '--output-format', 'stream-json', '--verbose'];
-  const sid = readSessionId();
-  if (sid && SESSION_READY) { args.push('--session-id', sid); }
-  console.log(`[scheduler] LLM invoke: cli=${cli} pass_sid=${Boolean(sid && SESSION_READY)} sid=${sid || '-'}`);
-  return await new Promise((resolve) => {
-    const proc = spawn(cli, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    let textBuf = '';
-    let resultObj: any | undefined;
-    let seenSession: string | undefined;
-    let lastResultText = '';
-    const onLine = (line: string) => {
-      line = line.trim(); if (!line) return;
-      try {
-        const obj = JSON.parse(line);
-        const typ = obj?.type;
-        if (typ === 'content_block_delta') {
-          const delta = obj?.delta; if (delta?.type === 'text_delta' && typeof delta?.text === 'string') textBuf += delta.text;
-        } else if (typ === 'content_block_start') {
-          const cb = obj?.content_block; if (cb?.type === 'text' && typeof cb?.text === 'string' && cb.text) textBuf += cb.text;
-        } else if (typ === 'message_delta') {
-          const pj = obj?.delta?.partial_json; if (typeof pj === 'string') textBuf += pj;
-        }
-        if (typ === 'result') {
-          if (typeof obj?.session_id === 'string') { seenSession = obj.session_id; writeSessionId(obj.session_id); }
-          const res = obj?.result;
-          if (typeof res === 'string') {
-            let s = res.trim();
-            if (s.startsWith('```')) { s = s.split(/\r?\n/).slice(1).join('\n'); if (s.trim().endsWith('```')) s = s.split(/\r?\n/).slice(0, -1).join('\n'); }
-            lastResultText = s;
-            const parsed = extractFirstJsonObject(s);
-            if (parsed && typeof parsed === 'object') resultObj = parsed;
-          } else if (res && typeof res === 'object') {
-            resultObj = res; try { lastResultText = JSON.stringify(res); } catch { lastResultText = ''; }
-          }
-        }
-      } catch {}
-    };
-    proc.stdout?.on('data', (buf: Buffer) => { const s = buf.toString('utf8'); for (const line of s.split(/\r?\n/)) onLine(line); });
-    proc.on('close', () => {
-      const fullText = textBuf.trim();
-      if (!resultObj && fullText) resultObj = extractFirstJsonObject(fullText) ?? {};
-      if ((lastResultText || fullText).includes('Invalid API key')) { console.error('[scheduler] Claude CLI: Invalid API key. Run `claude login`.'); }
-      const excerpt = (lastResultText || fullText || '').slice(0, 400);
-      console.log(`[scheduler] claude session=${seenSession || '-'}, result_excerpt (first 400)\n${excerpt}`);
-      if (seenSession) SESSION_READY = true;
-      resolve(resultObj ?? {});
-    });
-    proc.on('error', () => { console.error('[scheduler] claude CLI not found on PATH'); resolve({}); });
-  });
-}
+const runClaudeStreamJson = createClaudeRunner({
+  sessionFile: SCHED_SESSION_FILE,
+  log: (message) => console.log(`[scheduler] ${message}`),
+  logError: (message) => console.error(`[scheduler] ${message}`),
+});
 
 async function orchestrateControlFlow(): Promise<void> {
   // Create clients
@@ -326,7 +252,8 @@ async function orchestrateControlFlow(): Promise<void> {
   setInterval(() => { registry.heartbeat(agentId, 'AGENT_STATE_UNSPECIFIED', { role: 'scheduler' }).catch(()=>{}); }, 30_000);
 
   console.log('[scheduler] waiting for CONTROL...');
-  const stream = router.streamIncoming(agentId);
+  const stream = createResilientIncomingStream(router, agentId);
+  controlStream = stream;
   stream.on('data', async (item: any) => {
     try {
       const msg = item?.msg; if (!msg) return;
@@ -374,24 +301,6 @@ async function orchestrateControlFlow(): Promise<void> {
           commands = runObj?.commands;
         }
         if (!commands) { console.warn('[scheduler] no commands derived for run'); return; }
-        const resolveArgv = (rawCmd: unknown): { argv?: string[]; error?: string } => {
-          if (typeof rawCmd === 'string' && rawCmd.trim()) {
-            const parsed = validateRunCmdString(rawCmd);
-            return parsed.ok ? { argv: parsed.argv } : { error: parsed.error };
-          }
-          return { error: 'missing run_cmd' };
-        };
-        const backendResolved = resolveArgv(commands?.backend?.run_cmd);
-        const frontendResolved = resolveArgv(commands?.frontend?.run_cmd);
-        if (!backendResolved.argv || !frontendResolved.argv) {
-          console.warn('[scheduler] run command rejected by allowlist:', {
-            backend: backendResolved.error, frontend: frontendResolved.error,
-          });
-          return;
-        }
-        const mkRun = (to: string, argv: string[]) => ({
-          schema_version: 1, to, stage: 'run', params: { cmd_argv: argv, confirm: true },
-        });
         const send = async (to: string, cmd: any) => {
           const env = buildEnvelope({
             producer_id: agentId, message_type: MessageType.CONTROL,
@@ -400,14 +309,18 @@ async function orchestrateControlFlow(): Promise<void> {
           });
           await router.sendMessage(env).catch(()=>{});
         };
-        await send('backend', mkRun('backend', backendResolved.argv));
-        await send('frontend', mkRun('frontend', frontendResolved.argv));
+        const errors = await dispatchRunCommands(commands, send);
+        if (Object.keys(errors).length > 0) {
+          console.warn('[scheduler] run command rejected by allowlist:', errors);
+          return;
+        }
         console.log('[scheduler] dispatched run commands to agents');
       }
     } catch (e: any) {
       console.warn('[scheduler] control handling error:', e?.message || e);
     }
   });
-  stream.on('error', err => console.warn('[scheduler] stream error', err?.message || err));
-  stream.on('end', () => console.log('[scheduler] stream ended'));
+  stream.on('reconnecting', (_nextDelay, err) => {
+    console.warn(`[scheduler] stream ended (${err?.message ?? 'closed by the router'}); reconnecting`);
+  });
 }

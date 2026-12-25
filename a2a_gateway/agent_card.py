@@ -14,10 +14,13 @@ A2A_PROTOCOL_VERSION = "0.3"
 # Default gateway version
 GATEWAY_VERSION = "0.6.0"
 
+# Where the gateway answers when started with its default options
+DEFAULT_GATEWAY_URL = "http://localhost:8080"
+
 
 def agent_descriptor_to_card(
     descriptor: dict[str, Any],
-    gateway_url: str = "http://localhost:50054",
+    gateway_url: str = DEFAULT_GATEWAY_URL,
 ) -> dict[str, Any]:
     """Convert a SW4RM AgentDescriptor dict to an A2A AgentCard dict.
 
@@ -52,7 +55,8 @@ def agent_descriptor_to_card(
     return {
         "name": name,
         "description": description,
-        "url": f"{gateway_url}/agents/{agent_id}",
+        # The gateway has one endpoint; sw4rm.target_agent selects the agent.
+        "url": gateway_url,
         "version": GATEWAY_VERSION,
         "protocolVersion": A2A_PROTOCOL_VERSION,
         "capabilities": {
@@ -66,7 +70,7 @@ def agent_descriptor_to_card(
 
 
 def make_gateway_card(
-    gateway_url: str = "http://localhost:50054",
+    gateway_url: str = DEFAULT_GATEWAY_URL,
     agents: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Create an A2A Agent Card for the SW4RM gateway itself.
@@ -98,8 +102,8 @@ def make_gateway_card(
         "name": "SW4RM Gateway",
         "description": (
             "A2A-compatible gateway to a SW4RM agent swarm. "
-            "Routes tasks to registered agents with scheduling, "
-            "negotiation, and crash recovery guarantees."
+            "Name the agent that should act on a message in its "
+            "sw4rm.target_agent metadata."
         ),
         "url": gateway_url,
         "version": GATEWAY_VERSION,

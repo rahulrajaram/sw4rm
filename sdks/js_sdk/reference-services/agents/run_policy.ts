@@ -7,18 +7,20 @@
 //   - strict validation of every argument,
 //   - fail-closed behavior when LLM confirmation is unavailable or its output
 //     is unusable (the raw suggestion is never executed),
-//   - an explicit operator-confirmation flag required before any spawn.
+//   - an operator opt-in in the agent's own environment. The `confirm` flag in
+//     a message is not approval, because any producer can send one.
 //
 // Legacy single-string commands are accepted only when they survive a strict
 // tokenizer plus the same allowlist — shell compounds like
 // "cd backend && python3 server.py" are rejected, never re-interpreted.
+
+import { closeSync, openSync } from 'node:fs';
 
 export const ALLOWED_INTERPRETERS: ReadonlySet<string> = new Set([
   'python3',
   'python',
   'node',
   'npm',
-  'npx',
 ]);
 
 // Characters that make an argument shell- or path-hostile. The argv form is
@@ -27,6 +29,22 @@ export const ALLOWED_INTERPRETERS: ReadonlySet<string> = new Set([
 const FORBIDDEN = /[;&|`$<>(){}*"'\n\r\\]/;
 const MAX_ARGV_LENGTH = 16;
 const MAX_ARG_LENGTH = 512;
+
+/** Set to `1` in an agent's environment to let it run commands. */
+export const ALLOW_RUN_VARIABLE = 'SW4RM_DEMO_ALLOW_RUN';
+
+/** The parts of an argument that a program may read as a path. */
+function pathCandidates(arg: string): string[] {
+  const candidates = arg.split('='); // --flag=value
+  if (/^-[^-]/.test(arg)) candidates.push(arg.slice(2)); // -dvalue
+  return candidates;
+}
+
+/** npm may only run the project's own scripts: `exec` and `x` run any package. */
+function isAllowedNpmCommand([command, script]: string[]): boolean {
+  if (command === 'run') return script !== undefined && !script.startsWith('-');
+  return command === 'start' || command === 'test';
+}
 
 export type RunArgv = { ok: true; argv: string[] };
 export type RunRejection = { ok: false; error: string };
@@ -49,10 +67,11 @@ export function validateRunArgv(argv: unknown): RunResolution {
     if (FORBIDDEN.test(raw)) {
       return { ok: false, error: `run command argument contains forbidden characters: ${JSON.stringify(raw)}` };
     }
-    if (raw.startsWith('/')) {
+    const paths = pathCandidates(raw);
+    if (paths.some(part => part.startsWith('/'))) {
       return { ok: false, error: `absolute paths are not allowed in run commands: ${JSON.stringify(raw)}` };
     }
-    if (raw === '..' || raw.startsWith('../') || raw.includes('/../') || raw.endsWith('/..')) {
+    if (paths.some(part => part.split('/').includes('..'))) {
       return { ok: false, error: `path traversal is not allowed in run commands: ${JSON.stringify(raw)}` };
     }
   }
@@ -62,6 +81,9 @@ export function validateRunArgv(argv: unknown): RunResolution {
       ok: false,
       error: `interpreter ${JSON.stringify(interpreter)} is not in the allowlist (${[...ALLOWED_INTERPRETERS].join(', ')})`,
     };
+  }
+  if (interpreter === 'npm' && !isAllowedNpmCommand(argv.slice(1))) {
+    return { ok: false, error: 'npm is allowed only as "npm start", "npm test" or "npm run <script>"' };
   }
   return { ok: true, argv: argv as string[] };
 }
@@ -79,6 +101,30 @@ export function validateRunCmdString(raw: string): RunResolution {
   return parseRunCommand(raw);
 }
 
+const RUN_TARGETS = ['backend', 'frontend'] as const;
+
+/**
+ * Validate the scheduler's `commands` and send each agent its run command.
+ * Nothing is sent unless every command is valid; the errors are returned.
+ */
+export async function dispatchRunCommands(
+  commands: any,
+  send: (to: string, command: unknown) => Promise<unknown>,
+): Promise<Record<string, string>> {
+  const resolved = RUN_TARGETS.map(to => ({ to, result: parseRunCommand(commands?.[to]?.run_cmd) }));
+  const errors: Record<string, string> = {};
+  for (const { to, result } of resolved) {
+    if (!result.ok) errors[to] = result.error;
+  }
+  if (Object.keys(errors).length > 0) return errors;
+  for (const { to, result } of resolved) {
+    await send(to, {
+      schema_version: 1, to, stage: 'run', params: { cmd_argv: (result as RunArgv).argv, confirm: true },
+    });
+  }
+  return {};
+}
+
 export interface RunStageParams {
   cmd?: unknown;
   cmd_argv?: unknown;
@@ -92,12 +138,12 @@ export interface RunStageDeps {
   spawnFn: (
     program: string,
     args: string[],
-    options: { cwd: string; stdio: ['ignore', unknown, unknown] },
-  ) => { pid?: number };
+    options: { cwd: string; stdio: ['ignore', number, number] },
+  ) => { pid?: number; once(event: 'error', listener: (error: Error) => void): unknown };
   baseDir: string;
+  /** The command's output is appended to this file. */
   logPath: string;
   writePid: (pid: string) => void;
-  appendLog: () => unknown;
 }
 
 export interface RunStageResult {
@@ -106,13 +152,21 @@ export interface RunStageResult {
 }
 
 /**
- * Execute the confirmed run stage, or fail closed. Never spawns a shell and
- * never falls back to the raw suggestion when LLM confirmation is missing.
+ * Execute the confirmed run stage, or fail closed. Does nothing unless the
+ * operator set {@link ALLOW_RUN_VARIABLE} for this process. Never spawns a
+ * shell and never falls back to the raw suggestion when LLM confirmation is
+ * missing.
  */
 export async function executeRunStage(
   params: RunStageParams,
   deps: RunStageDeps,
 ): Promise<RunStageResult> {
+  if (process.env[ALLOW_RUN_VARIABLE] !== '1') {
+    return {
+      status: 'error',
+      info: { error: 'run_disabled', detail: `set ${ALLOW_RUN_VARIABLE}=1 in the agent's environment to run commands` },
+    };
+  }
   if (params.confirm !== true) {
     return { status: 'error', info: { error: 'run_not_confirmed' } };
   }
@@ -143,12 +197,18 @@ export async function executeRunStage(
 
   const argv = (resolution as RunArgv).argv;
   try {
-    const out = deps.appendLog();
-    const child = deps.spawnFn(argv[0], argv.slice(1), {
-      cwd: deps.baseDir,
-      stdio: ['ignore', out, out] as ['ignore', unknown, unknown],
-    });
-    deps.writePid(String(child.pid ?? ''));
+    const log = openSync(deps.logPath, 'a');
+    let child: ReturnType<RunStageDeps['spawnFn']>;
+    try {
+      child = deps.spawnFn(argv[0], argv.slice(1), { cwd: deps.baseDir, stdio: ['ignore', log, log] });
+    } finally {
+      closeSync(log); // The command has its own copy.
+    }
+    if (child.pid === undefined) {
+      const error = await new Promise<Error>(resolve => { child.once('error', resolve); });
+      return { status: 'error', info: { error: error.message, argv } };
+    }
+    deps.writePid(String(child.pid));
     return { status: 'ok', info: { cmd: argv.join(' '), argv, pid: child.pid } };
   } catch (e: any) {
     return { status: 'error', info: { error: String(e?.message || e), argv } };

@@ -38,7 +38,9 @@ Usage:
 
 Environment variables:
     COORDINATION_PORT: gRPC server port (default: 50060)
-    COORDINATION_WORKERS: Max thread pool workers (default: 10)
+    COORDINATION_WORKERS: Worker threads for calls that do not wait (default: 10)
+    COORDINATION_MAX_WAITERS: WaitForDecision calls that may wait at once
+        (default: 200); each has a thread of its own
 """
 
 import argparse
@@ -64,7 +66,10 @@ from sw4rm.protos import (
 
 from coordination.handoff_service import HandoffServiceImpl
 from coordination.workflow_service import WorkflowServiceImpl
-from coordination.negotiation_room_service import NegotiationRoomServiceImpl
+from coordination.negotiation_room_service import (
+    DEFAULT_MAX_WAITERS,
+    NegotiationRoomServiceImpl,
+)
 
 # Configure logging
 logging.basicConfig(
@@ -95,14 +100,17 @@ class CoordinationServer:
     def __init__(
         self,
         port: int = DEFAULT_PORT,
-        max_workers: int = DEFAULT_WORKERS
+        max_workers: int = DEFAULT_WORKERS,
+        max_waiters: int = DEFAULT_MAX_WAITERS,
     ):
         """
         Initialize the coordination server.
 
         Args:
             port: Port number to listen on
-            max_workers: Maximum number of thread pool workers
+            max_workers: Worker threads for calls that do not wait
+            max_waiters: WaitForDecision calls that may wait at once; they get
+                threads of their own, so they cannot block other calls
         """
         self.port = port
         self.max_workers = max_workers
@@ -112,7 +120,7 @@ class CoordinationServer:
         # Initialize services
         self.handoff_service = HandoffServiceImpl()
         self.workflow_service = WorkflowServiceImpl()
-        self.negotiation_room_service = NegotiationRoomServiceImpl()
+        self.negotiation_room_service = NegotiationRoomServiceImpl(max_waiters=max_waiters)
 
         logger.info(f"CoordinationServer initialized (port={port}, workers={max_workers})")
 
@@ -124,7 +132,9 @@ class CoordinationServer:
         listening on the configured port.
         """
         self._server = grpc.server(
-            futures.ThreadPoolExecutor(max_workers=self.max_workers),
+            futures.ThreadPoolExecutor(
+                max_workers=self.max_workers + self.negotiation_room_service.max_waiters
+            ),
             options=[
                 ('grpc.max_send_message_length', 50 * 1024 * 1024),
                 ('grpc.max_receive_message_length', 50 * 1024 * 1024),
@@ -146,8 +156,8 @@ class CoordinationServer:
         )
 
         # Bind to port
+        self.port = self._server.add_insecure_port(f"0.0.0.0:{self.port}")
         address = f"0.0.0.0:{self.port}"
-        self._server.add_insecure_port(address)
 
         # Start server
         self._server.start()
@@ -210,7 +220,8 @@ Examples:
 
 Environment Variables:
   COORDINATION_PORT    Port number (default: 50060)
-  COORDINATION_WORKERS Max worker threads (default: 10)
+  COORDINATION_WORKERS Worker threads for calls that do not wait (default: 10)
+  COORDINATION_MAX_WAITERS WaitForDecision calls that may wait at once (default: 200)
         """
     )
 
@@ -225,7 +236,14 @@ Environment Variables:
         "--workers", "-w",
         type=int,
         default=int(os.getenv("COORDINATION_WORKERS", str(DEFAULT_WORKERS))),
-        help=f"Max thread pool workers (default: {DEFAULT_WORKERS})"
+        help=f"Worker threads for calls that do not wait (default: {DEFAULT_WORKERS})"
+    )
+
+    parser.add_argument(
+        "--max-waiters",
+        type=int,
+        default=int(os.getenv("COORDINATION_MAX_WAITERS", str(DEFAULT_MAX_WAITERS))),
+        help=f"WaitForDecision calls that may wait at once (default: {DEFAULT_MAX_WAITERS})"
     )
 
     parser.add_argument(
@@ -247,7 +265,8 @@ def main() -> int:
     # Create and start server
     server = CoordinationServer(
         port=args.port,
-        max_workers=args.workers
+        max_workers=args.workers,
+        max_waiters=args.max_waiters,
     )
 
     # Set up signal handlers for graceful shutdown

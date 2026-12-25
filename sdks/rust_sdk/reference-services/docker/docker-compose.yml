@@ -1,10 +1,9 @@
-version: '3.8'
-
+# In-memory services: registrations and messages are lost on restart.
 services:
   registry:
     build:
-      context: ../..
-      dockerfile: examples/reference-services/rust/docker/Dockerfile.registry
+      context: ../../../..
+      dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.registry
     ports:
       - "50052:50052"
     networks:
@@ -17,8 +16,8 @@ services:
 
   router:
     build:
-      context: ../..
-      dockerfile: examples/reference-services/rust/docker/Dockerfile.router
+      context: ../../../..
+      dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.router
     ports:
       - "50051:50051"
     networks:
@@ -31,8 +30,18 @@ services:
 
   scheduler:
     build:
-      context: ../..
-      dockerfile: examples/reference-services/rust/docker/Dockerfile.scheduler
+      context: ../../../..
+      dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.scheduler
+    environment:
+      ROUTER_HOST: router
+      REGISTRY_HOST: registry
+    depends_on:
+      registry:
+        condition: service_healthy
+      router:
+        condition: service_healthy
+    # The scheduler exits when its router stream ends.
+    restart: unless-stopped
     ports:
       - "50053:50053"
     networks:
@@ -46,4 +55,3 @@ services:
 networks:
   sw4rm-rust:
     driver: bridge
-

@@ -1,22 +1,24 @@
 """A2A Gateway Server — exposes SW4RM agents via A2A protocol.
 
 Usage:
-    python -m a2a_gateway.server [--port 50054] [--http-port 8080] \
+    python -m a2a_gateway.server [--http-port 8080] [--public-url URL] \
         [--registry localhost:50052] [--router localhost:50051]
 
-This server implements both:
-  - A gRPC servicer for A2A operations (port 50054)
-  - An HTTP server with .well-known/agent.json and JSON-RPC 2.0 (port 8080)
+This serves .well-known/agent.json and JSON-RPC 2.0 over HTTP (port 8080).
 """
 
 import argparse
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import re
 import signal
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
 
 import grpc
 
@@ -26,85 +28,9 @@ from sw4rm.clients.router import RouterClient
 from sw4rm.clients.scheduler import SchedulerClient
 
 from a2a_gateway.adapter import A2AToSW4RMAdapter
+from a2a_gateway.agent_card import DEFAULT_GATEWAY_URL
 
 logger = logging.getLogger("a2a-gateway")
-
-
-# --- gRPC Servicer ---
-
-class A2AServicer:
-    """gRPC servicer implementing the A2A protocol via SW4RM adapter.
-
-    This is a pure-Python servicer that does NOT depend on generated
-    protobuf stubs. It uses the generic gRPC service handler pattern
-    to avoid requiring `protoc` compilation of a2a.proto.
-
-    For production use, compile a2a.proto and use generated stubs.
-    """
-
-    def __init__(self, adapter: A2AToSW4RMAdapter):
-        self.adapter = adapter
-
-    def GetAgentCard(self, request_json: dict, context) -> dict:
-        """Return the gateway's A2A Agent Card."""
-        return self.adapter.get_agent_card()
-
-    def SendMessage(self, request_json: dict, context) -> dict:
-        """Handle A2A SendMessage — route to SW4RM agent."""
-        message = request_json.get("message", {})
-        metadata = message.get("metadata", {})
-
-        # Determine target agent from metadata or default routing
-        target_agent = metadata.get("sw4rm.target_agent")
-        if not target_agent:
-            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-            context.set_details(
-                "Missing sw4rm.target_agent in message metadata. "
-                "Specify which SW4RM agent should handle this task."
-            )
-            return {}
-
-        context_id = message.get("context_id")
-
-        task = self.adapter.send_message(
-            message=message,
-            target_agent_id=target_agent,
-            context_id=context_id,
-        )
-
-        return {"task": task}
-
-    def GetTask(self, request_json: dict, context) -> dict:
-        """Handle A2A GetTask — return task state."""
-        task_id = request_json.get("task_id")
-        if not task_id:
-            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-            context.set_details("task_id is required")
-            return {}
-
-        task = self.adapter.get_task(task_id)
-        if task is None:
-            context.set_code(grpc.StatusCode.NOT_FOUND)
-            context.set_details(f"Task {task_id} not found")
-            return {}
-
-        return {"task": task}
-
-    def CancelTask(self, request_json: dict, context) -> dict:
-        """Handle A2A CancelTask — preempt via SW4RM."""
-        task_id = request_json.get("task_id")
-        if not task_id:
-            context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
-            context.set_details("task_id is required")
-            return {}
-
-        task = self.adapter.cancel_task(task_id)
-        if task is None:
-            context.set_code(grpc.StatusCode.NOT_FOUND)
-            context.set_details(f"Task {task_id} not found")
-            return {}
-
-        return {"task": task}
 
 
 # --- HTTP / JSON-RPC 2.0 Handler ---
@@ -128,14 +54,19 @@ def resolve_subject(
     ``auth_tokens`` maps bearer tokens to subjects. A single-token setup
     (``A2A_API_KEY``) maps to DEFAULT_PRODUCER_ID. Returns None when the
     header is missing or the token is unknown. Comparison is constant-time.
+
+    http.server decodes headers as ISO-8859-1, so encoding the token the same
+    way recovers the bytes the client sent.
     """
     if not auth_header or not auth_header.startswith("Bearer "):
         return None
-    token = auth_header[len("Bearer "):].strip()
+    # Only strip HTTP whitespace: a bare strip() also removes bytes such as
+    # 0xA0, which can end a UTF-8 token.
+    token = auth_header[len("Bearer "):].strip(" \t").encode("latin-1")
     if not token or not auth_tokens:
         return None
     for candidate, subject in auth_tokens.items():
-        if hmac.compare_digest(candidate, token):
+        if hmac.compare_digest(candidate.encode("utf-8", "surrogateescape"), token):
             return subject
     return None
 
@@ -151,6 +82,8 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
     # Set by the factory; shared across all requests
     adapter: A2AToSW4RMAdapter = None  # type: ignore[assignment]
     auth_tokens: dict[str, str] | None = None
+    # Only start_http_server sets this, for a loopback bind without tokens.
+    allow_anonymous: bool = False
 
     def log_message(self, format, *args):
         logger.debug("HTTP %s", format % args)
@@ -163,7 +96,35 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _reject_browser_request(self) -> bool:
+        """Without tokens, refuse requests a web page could have caused.
+
+        Browsers send Origin on cross-site POSTs. A DNS-rebinding page is
+        same-origin, but its Host header still names the attacker's domain.
+        """
+        if not self.allow_anonymous:
+            return False
+        hosts = self.headers.get_all("Host", [])
+        if (
+            self.headers.get("Origin") is None
+            and len(hosts) == 1
+            and is_loopback_host_header(hosts[0])
+        ):
+            return False
+        self._send_json(403, {
+            "error": "Forbidden: without bearer tokens the gateway only accepts "
+                     "requests with a loopback Host and no Origin header",
+        })
+        return True
+
+    def _authenticate(self) -> str | None:
+        if self.allow_anonymous:
+            return DEFAULT_PRODUCER_ID
+        return resolve_subject(self.headers.get("Authorization"), self.auth_tokens)
+
     def do_GET(self):
+        if self._reject_browser_request():
+            return
         if self.path == "/.well-known/agent.json":
             card = self.adapter.get_agent_card()
             self._send_json(200, card)
@@ -171,15 +132,14 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not Found"})
 
     def do_POST(self):
+        if self._reject_browser_request():
+            return
         if self.path != "/":
             self._send_json(404, {"error": "Not Found"})
             return
 
         # Authenticate before reading or dispatching anything.
-        subject = resolve_subject(
-            self.headers.get("Authorization"),
-            type(self).auth_tokens,
-        )
+        subject = self._authenticate()
         if subject is None:
             self.send_response(401)
             self.send_header("WWW-Authenticate", "Bearer")
@@ -213,14 +173,20 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
 
         raw = self.rfile.read(content_length)
         try:
-            request = json.loads(raw)
-        except json.JSONDecodeError:
+            # Decode here: json.loads(bytes) would also accept UTF-16 and UTF-32.
+            request = json.loads(raw.decode("utf-8-sig"))
+        except (ValueError, RecursionError):  # Bad UTF-8, bad JSON or too deeply nested.
             self._send_json(200, _jsonrpc_error(
                 None, -32700, "Parse error: invalid JSON",
             ))
             return
 
         # Validate JSON-RPC envelope
+        if isinstance(request, list):
+            self._send_json(200, _jsonrpc_error(
+                None, -32600, "Invalid Request: batch requests are not supported",
+            ))
+            return
         if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
             self._send_json(200, _jsonrpc_error(
                 request.get("id") if isinstance(request, dict) else None,
@@ -232,7 +198,15 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
         method = request.get("method", "")
         params = request.get("params", {})
 
-        result = _dispatch(self.adapter, method, params, producer_id=subject)
+        try:
+            result = _dispatch(self.adapter, method, params, producer_id=subject)
+        except InvalidParams as error:
+            self._send_json(200, _jsonrpc_error(req_id, -32602, f"Invalid params: {error}"))
+            return
+        except Exception:
+            logger.exception("A2A method %r failed", method)
+            self._send_json(200, _jsonrpc_error(req_id, -32603, "Internal error"))
+            return
         if result is None:
             self._send_json(200, _jsonrpc_error(
                 req_id, -32601, f"Method not found: {method}",
@@ -254,6 +228,20 @@ def _jsonrpc_error(req_id, code: int, message: str) -> dict:
     }
 
 
+class InvalidParams(ValueError):
+    """A JSON-RPC parameter has the wrong type."""
+
+
+def _param(params: dict, name: str, kind: type, default=None):
+    """Read an optional parameter; a present value must have the given type."""
+    value = params.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, kind):
+        raise InvalidParams(f"{name} must be {'an object' if kind is dict else 'a string'}")
+    return value
+
+
 def _dispatch(
     adapter: A2AToSW4RMAdapter,
     method: str,
@@ -264,23 +252,27 @@ def _dispatch(
 
     ``producer_id`` is the authenticated subject supplied by the server;
     caller-supplied metadata never chooses the SW4RM producer identity.
+    Raises InvalidParams when a parameter has the wrong type.
     """
+    if not isinstance(params, dict):
+        raise InvalidParams("params must be an object")
+
     if method == "SendMessage":
-        message = params.get("message", {})
-        metadata = message.get("metadata", {})
-        target_agent = metadata.get("sw4rm.target_agent")
+        message = _param(params, "message", dict, {})
+        metadata = _param(message, "metadata", dict, {})
+        target_agent = _param(metadata, "sw4rm.target_agent", str)
         if not target_agent:
             return {"error": "Missing sw4rm.target_agent in message metadata"}
         task = adapter.send_message(
             message=message,
             target_agent_id=target_agent,
-            context_id=message.get("context_id"),
+            context_id=_param(message, "context_id", str),
             producer_id=producer_id,
         )
         return {"task": task}
 
     if method == "GetTask":
-        task_id = params.get("task_id")
+        task_id = _param(params, "task_id", str)
         if not task_id:
             return {"error": "task_id is required"}
         task = adapter.get_task(task_id)
@@ -289,7 +281,7 @@ def _dispatch(
         return {"task": task}
 
     if method == "CancelTask":
-        task_id = params.get("task_id")
+        task_id = _param(params, "task_id", str)
         if not task_id:
             return {"error": "task_id is required"}
         task = adapter.cancel_task(task_id)
@@ -298,7 +290,7 @@ def _dispatch(
         return {"task": task}
 
     if method == "GetAgentCard":
-        agent_id = params.get("agent_id")
+        agent_id = _param(params, "agent_id", str)
         return adapter.get_agent_card(agent_id=agent_id)
 
     return None  # Unknown method
@@ -307,6 +299,7 @@ def _dispatch(
 def make_http_handler(
     adapter: A2AToSW4RMAdapter,
     auth_tokens: dict[str, str] | None = None,
+    allow_anonymous: bool = False,
 ):
     """Create an A2AHTTPHandler class bound to the given adapter."""
 
@@ -315,6 +308,7 @@ def make_http_handler(
 
     BoundHandler.adapter = adapter
     BoundHandler.auth_tokens = auth_tokens
+    BoundHandler.allow_anonymous = allow_anonymous
     return BoundHandler
 
 
@@ -329,10 +323,13 @@ def load_auth_tokens() -> dict[str, str] | None:
     raw = os.environ.get("A2A_AUTH_TOKENS")
     if raw:
         parsed = json.loads(raw)
-        if not isinstance(parsed, dict) or not all(
+        # An empty object is an error, not a request to turn authentication off.
+        if not isinstance(parsed, dict) or not parsed or not all(
             isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()
         ):
-            raise ValueError("A2A_AUTH_TOKENS must be a JSON object of token->subject strings")
+            raise ValueError(
+                "A2A_AUTH_TOKENS must be a non-empty JSON object of token->subject strings"
+            )
         return parsed
     api_key = os.environ.get("A2A_API_KEY")
     if api_key:
@@ -341,7 +338,22 @@ def load_auth_tokens() -> dict[str, str] | None:
 
 
 def is_loopback(host: str) -> bool:
-    return host in ("127.0.0.1", "localhost", "::1", "lo")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_host_header(value: str) -> bool:
+    """Whether a Host header (name, optional port, bracketed IPv6) is loopback."""
+    match = re.fullmatch(r"(?:\[([^\]]+)\]|([^:]+))(?::\d+)?", value.strip())
+    return match is not None and is_loopback(match[1] or match[2])
+
+
+class _HTTPServerV6(HTTPServer):
+    address_family = socket.AF_INET6
 
 
 def start_http_server(
@@ -352,9 +364,9 @@ def start_http_server(
 ) -> HTTPServer:
     """Start the A2A HTTP server in a background daemon thread.
 
-    Binds to loopback by default. Binding a non-loopback address without at
-    least one configured bearer token is refused: the gateway must not be
-    published unauthenticated.
+    Binds to loopback by default. Without bearer tokens, a loopback bind
+    accepts local requests as DEFAULT_PRODUCER_ID and any other bind is
+    refused: the gateway must not be published unauthenticated.
     """
     if not is_loopback(host) and not auth_tokens:
         raise SystemExit(
@@ -362,8 +374,11 @@ def start_http_server(
             "without authentication. Set A2A_API_KEY (single token) or "
             "A2A_AUTH_TOKENS (JSON token->subject map) to publish externally."
         )
-    handler_class = make_http_handler(adapter, auth_tokens=auth_tokens)
-    server = HTTPServer((host, port), handler_class)
+    handler_class = make_http_handler(
+        adapter, auth_tokens=auth_tokens, allow_anonymous=not auth_tokens,
+    )
+    server_class = _HTTPServerV6 if ":" in host else HTTPServer
+    server = server_class((host, port), handler_class)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     if auth_tokens:
@@ -383,7 +398,7 @@ def create_adapter(
     registry_addr: str = "localhost:50052",
     router_addr: str = "localhost:50051",
     scheduler_addr: str = "localhost:50053",
-    gateway_url: str = "http://localhost:50054",
+    gateway_url: str = DEFAULT_GATEWAY_URL,
 ) -> A2AToSW4RMAdapter:
     """Create an A2A adapter with SW4RM client connections."""
     reg_channel = grpc.insecure_channel(registry_addr)
@@ -398,23 +413,40 @@ def create_adapter(
     )
 
 
+def local_url(host: str, port: int) -> str:
+    """The URL that reaches a server bound to host from the same machine."""
+    if host in ("", "0.0.0.0", "::"):
+        host = "localhost"
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def public_url(value: str) -> str:
+    """Check a --public-url value."""
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an http(s) URL")
+    return value
+
+
 def serve(
-    port: int = 50054,
     http_port: int = 8080,
     http_host: str = "127.0.0.1",
     registry_addr: str = "localhost:50052",
     router_addr: str = "localhost:50051",
     scheduler_addr: str = "localhost:50053",
+    gateway_url: str | None = None,
 ):
-    """Start the A2A gateway (gRPC adapter + HTTP server)."""
+    """Start the A2A gateway.
+
+    ``gateway_url`` is the address the Agent Card gives to clients. By default
+    it is the bind address, which only works for clients on the same machine.
+    """
     adapter = create_adapter(
         registry_addr=registry_addr,
         router_addr=router_addr,
         scheduler_addr=scheduler_addr,
-        gateway_url=f"http://localhost:{port}",
+        gateway_url=gateway_url or local_url(http_host, http_port),
     )
-
-    servicer = A2AServicer(adapter)
 
     logger.info(
         "A2A Gateway adapter created. "
@@ -430,19 +462,25 @@ def serve(
     # Print agent card
     card = adapter.get_agent_card()
     logger.info("Agent Card: %s", json.dumps(card, indent=2))
-    logger.info("A2A Gateway ready — gRPC port %d, HTTP port %d", port, http_port)
+    logger.info("A2A Gateway ready — HTTP port %d", http_port)
 
-    return adapter, servicer, http_server
+    return adapter, http_server
 
 
 def main():
     parser = argparse.ArgumentParser(description="A2A Gateway for SW4RM")
-    parser.add_argument("--port", type=int, default=50054)
     parser.add_argument("--http-port", type=int, default=8080)
     parser.add_argument(
         "--http-host",
         default=os.environ.get("A2A_HTTP_HOST", "127.0.0.1"),
-        help="HTTP bind address (default 127.0.0.1; non-loopback requires A2A_API_KEY)",
+        help="HTTP bind address (default 127.0.0.1; non-loopback requires A2A_API_KEY or A2A_AUTH_TOKENS)",
+    )
+    parser.add_argument(
+        "--public-url",
+        type=public_url,
+        # argparse checks a string default too. An empty variable means unset.
+        default=os.environ.get("A2A_PUBLIC_URL") or None,
+        help="URL clients use to reach the gateway, for the Agent Card (default: the bind address)",
     )
     parser.add_argument("--registry", default=os.environ.get("REGISTRY_ADDR", "localhost:50052"))
     parser.add_argument("--router", default=os.environ.get("ROUTER_ADDR", "localhost:50051"))
@@ -454,13 +492,13 @@ def main():
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
 
-    adapter, servicer, http_server = serve(
-        port=args.port,
+    adapter, http_server = serve(
         http_port=args.http_port,
         http_host=args.http_host,
         registry_addr=args.registry,
         router_addr=args.router,
         scheduler_addr=args.scheduler,
+        gateway_url=args.public_url,
     )
 
     # Block until interrupted

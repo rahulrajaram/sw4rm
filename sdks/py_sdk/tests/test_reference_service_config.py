@@ -38,6 +38,7 @@ def test_load_reference_service_config_reads_environment_overrides(monkeypatch, 
     monkeypatch.setenv("REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS", "15")
     monkeypatch.setenv("REFERENCE_REGISTRY_CLEANUP_INTERVAL_SECONDS", "90")
     monkeypatch.setenv("REFERENCE_ROUTER_MAX_QUEUE_SIZE", "256")
+    monkeypatch.setenv("REFERENCE_ROUTER_MAX_STREAMS", "300")
     monkeypatch.setenv("REFERENCE_SHUTDOWN_GRACE_SECONDS", "11")
 
     config = load_reference_service_config("registry")
@@ -52,6 +53,7 @@ def test_load_reference_service_config_reads_environment_overrides(monkeypatch, 
     assert config.registry_heartbeat_timeout_seconds == 15.0
     assert config.registry_cleanup_interval_seconds == 90.0
     assert config.router_max_queue_size == 256
+    assert config.router_max_streams == 300
     assert config.shutdown_grace_seconds == 11.0
 
 
@@ -105,6 +107,7 @@ def test_load_reference_service_config_from_file(monkeypatch, tmp_path: Path) ->
     assert config.registry_db_path == str(tmp_path / "registry.sqlite3")
     assert config.router_db_path == str(tmp_path / "shared.sqlite3")
     assert config.router_max_queue_size == 128
+    assert config.router_max_streams == 200
     assert config.registry_heartbeat_timeout_seconds == 11.0
     assert config.registry_cleanup_interval_seconds == 22.0
     assert config.shutdown_grace_seconds == 7.0

@@ -27,5 +27,6 @@ pub mod proto {
 pub mod registry;
 pub mod router;
 pub mod scheduler;
+pub mod shutdown;
 pub mod agents;
 pub mod coordination;

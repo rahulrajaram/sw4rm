@@ -1,19 +1,26 @@
-FROM node:20-alpine
+# Build from the repository root:
+#   docker build -f sdks/js_sdk/reference-services/docker/Dockerfile.router .
+FROM node:20-slim AS build
 
-WORKDIR /app/examples/reference-services/js
+WORKDIR /app/sdks/js_sdk
+COPY sdks/js_sdk/package.json sdks/js_sdk/package-lock.json ./
+RUN npm ci --ignore-scripts
 
-# Copy SDK and example sources
-COPY sdks/js_sdk /app/sdks/js_sdk
-COPY examples/reference-services/js/package*.json ./
-COPY examples/reference-services/js/tsconfig.json ./
-COPY examples/reference-services/js/src ./src
 COPY protos /app/protos
+COPY sdks/js_sdk ./
+RUN npm run build:esm && npm run copy:protos && npm prune --omit=dev --ignore-scripts
 
-# Install dependencies
-RUN npm ci
+WORKDIR /app/sdks/js_sdk/reference-services
+RUN npm ci --ignore-scripts && chmod -R a+rX /app
 
-# Expose router port
+FROM node:20-slim
+
+COPY --from=build /app /app
+WORKDIR /app/sdks/js_sdk/reference-services
+USER node
+
 EXPOSE 50051
 
-# Start router service via tsx
-CMD ["npx", "tsx", "src/router-service-proper.ts"]
+# The services shut down on SIGINT only. Run node itself so the signal reaches it.
+STOPSIGNAL SIGINT
+CMD ["node", "--import", "tsx", "src/router-service-proper.ts"]

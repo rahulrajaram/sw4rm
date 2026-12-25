@@ -1,4 +1,4 @@
-use sw4rm_services::scheduler;
+use sw4rm_services::{scheduler, shutdown};
 use sw4rm_services::agents::scheduler as control;
 use tonic::transport::Server;
 use tracing::info;
@@ -18,9 +18,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Scheduler service started on {}", addr);
 
-    let grpc = Server::builder()
-        .add_service(scheduler_service)
-        .serve(addr);
+    let services = Server::builder().add_service(scheduler_service);
+    let grpc = shutdown::serve(services, addr);
 
     // Run gRPC server and CONTROL loop concurrently
     tokio::select! {

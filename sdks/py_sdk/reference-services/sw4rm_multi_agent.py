@@ -125,11 +125,26 @@ class AsyncRouterClient:
             if e.code() != grpc.StatusCode.CANCELLED:
                 self.logger.error(f"Stream error: {e.code()}")
 
-
-    async def ack_delivery(self, agent_id: str, seq: int, message_id: str):
-        return await self._stub.AckDelivery(router_pb2.DeliveryAckRequest(
-            agent_id=agent_id, seq=seq, message_id=message_id,
-        ))
+    async def ack_delivery(
+        self, agent_id: str, seq: int, message_id: str, permanent_failure: bool = False
+    ) -> bool:
+        """Release a delivered message; the router repeats it when this fails."""
+        req = router_pb2.DeliveryAckRequest(
+            agent_id=agent_id,
+            seq=seq,
+            message_id=message_id,
+            outcome=(
+                router_pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE
+                if permanent_failure
+                else router_pb2.DELIVERY_ACK_OUTCOME_DELIVERED
+            ),
+        )
+        try:
+            response = await self._stub.AckDelivery(req)
+            return response.recorded
+        except grpc.aio.AioRpcError as e:
+            self.logger.error(f"Ack failed: {e.code()}")
+            return False
 
 
 class AsyncRegistryClient:
@@ -217,6 +232,12 @@ class AsyncSchedulerClient:
         self.logger.debug(f"Task {task_id} {status}")
 
 
+# Pause before reopening a router stream that ended
+RECONNECT_SECONDS = 2.0
+# Handled deliveries remembered, so that a repeat is not handled twice
+HANDLED_REMEMBERED = 1000
+
+
 # =============================================================================
 # BASE AGENT
 # =============================================================================
@@ -266,6 +287,9 @@ class SW4RMAgent(ABC):
         self.running = False
         self._stream_task: Optional[asyncio.Task] = None
         self._sequence = 0
+        # Handled deliveries, with whether handling failed. The router may
+        # deliver a message again; it is then acknowledged, not handled again.
+        self._handled: dict[tuple[int, str], bool] = {}
 
     def _next_sequence(self) -> int:
         self._sequence += 1
@@ -324,40 +348,48 @@ class SW4RMAgent(ABC):
         self.logger.info(f"{self.name} stopped")
 
     async def _message_loop(self):
-        """Process incoming messages from gRPC stream."""
+        """Process incoming messages, reopening the stream when it ends."""
         try:
-            async for envelope in self.router.stream_incoming(self.agent_id):
-                if not self.running:
-                    break
-
-                # Parse payload
-                payload = envelope.get("payload", b"")
-                if isinstance(payload, bytes):
-                    try:
-                        envelope["payload"] = json.loads(payload.decode())
-                    except:
-                        envelope["payload"] = payload.decode()
-
-                # Check for shutdown
-                if isinstance(envelope.get("payload"), dict):
-                    if envelope["payload"].get("command") == "shutdown":
-                        await self.router.ack_delivery(self.agent_id, envelope["delivery_seq"], envelope["message_id"])
-                        break
-
-                    # Filter by target (router broadcasts, we filter)
-                    target = envelope["payload"].get("_target", "")
-                    if target and target != self.agent_id:
-                        await self.router.ack_delivery(self.agent_id, envelope["delivery_seq"], envelope["message_id"])
-                        continue  # Not for us
-
-                # Process message
-                if await self._process_envelope(envelope):
-                    await self.router.ack_delivery(self.agent_id, envelope["delivery_seq"], envelope["message_id"])
-
+            while self.running:
+                try:
+                    async for envelope in self.router.stream_incoming(self.agent_id):
+                        if not self.running:
+                            return
+                        if await self._handle_delivery(envelope):
+                            self.running = False
+                            return
+                except Exception as e:
+                    self.logger.error(f"Message loop error: {e}")
+                await asyncio.sleep(RECONNECT_SECONDS)
         except asyncio.CancelledError:
             pass
-        except Exception as e:
-            self.logger.error(f"Message loop error: {e}")
+
+    async def _handle_delivery(self, envelope: dict) -> bool:
+        """Handle and acknowledge one delivery. Returns True to shut down."""
+        delivery = (envelope["delivery_seq"], envelope["message_id"])
+        payload = envelope.get("payload", b"")
+        if isinstance(payload, bytes):
+            text = payload.decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = text
+            envelope["payload"] = payload
+
+        fields = payload if isinstance(payload, dict) else {}
+        shutdown = fields.get("command") == "shutdown"
+        # The router broadcasts, so agents filter by target
+        for_us = (fields.get("_target") or self.agent_id) == self.agent_id
+        failed = False
+        if for_us and not shutdown:
+            if delivery not in self._handled:
+                self._handled[delivery] = not await self._process_envelope(envelope)
+                if len(self._handled) > HANDLED_REMEMBERED:
+                    del self._handled[next(iter(self._handled))]
+            failed = self._handled[delivery]
+        # A handler that failed would fail again, so the router must not retry.
+        await self.router.ack_delivery(self.agent_id, *delivery, permanent_failure=failed)
+        return shutdown
 
     async def _process_envelope(self, envelope: dict):
         """Process an envelope with full observability."""

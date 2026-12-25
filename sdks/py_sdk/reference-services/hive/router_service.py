@@ -6,7 +6,6 @@ Provides basic message routing and streaming functionality.
 
 import logging
 import os
-import queue
 import signal
 import sys
 import threading
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import grpc
+from google.protobuf.message import DecodeError
 
 # Import the generated protobuf modules
 # Prefer stubs from the installed SDK; fallback to local generated stubs
@@ -43,6 +43,10 @@ from graceful_shutdown import (
 _DEFAULT_DB_DIR = str(Path.cwd() / ".reference_services_state")
 
 
+# Worker threads kept for calls other than StreamIncoming
+_UNARY_WORKERS = 10
+
+
 def _default_db_path(env_var: str, filename: str) -> str:
     explicit = os.getenv(env_var)
     if explicit:
@@ -56,10 +60,17 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
     def __init__(
         self,
         db_path: Optional[str] = None,
-        max_queue_size: int = 100,
+        max_queue_size: Optional[int] = None,
         shutdown_manager: Optional[ReferenceServiceShutdownCoordinator] = None,
         config_watcher: Optional[ReferenceServiceConfigWatcher] = None,
+        max_streams: Optional[int] = None,
     ):
+        """Create the service.
+
+        `max_queue_size` and `max_streams` override the configuration. Every
+        open stream occupies a server thread, so the server's thread pool must
+        be larger than `max_streams`; `build_server` takes care of that.
+        """
         self._config_watcher = config_watcher
         base_config = (
             config_watcher.config
@@ -67,7 +78,10 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             else load_reference_service_config("router")
         )
 
-        self.max_queue_size = max(1, int(max_queue_size))
+        self._fixed_max_queue_size = max_queue_size
+        self.max_streams = max(
+            1, base_config.router_max_streams if max_streams is None else int(max_streams)
+        )
         self.db_path = db_path or base_config.router_db_path
         self._state_store = RouterStateStore(self.db_path)
         self._shutdown_manager = (
@@ -79,15 +93,17 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         )
 
         self._apply_runtime_config(base_config)
-        self.agent_queues: Dict[str, queue.Queue] = {}
-        self._queue_index_map: Dict[str, Dict[int, None]] = {}
+        # Queued messages live only in the state store. This event per agent
+        # tells its stream that the store may have a pending message. Set and
+        # clear it with the lock held.
+        self._message_ready: Dict[str, threading.Event] = {}
         self.active_streams: Dict[str, List] = {}
         self.message_log: List[Dict] = []
         self.lock = threading.RLock()
 
         # Consumer-ACK delivery contract (at-least-once with redelivery):
-        # rows yielded to a consumer are marked in-flight and released only
-        # on AckDelivery (or removal); a lease sweeper redelivers rows whose
+        # rows are marked in-flight before they are yielded to a consumer and
+        # released only on AckDelivery; a lease sweeper redelivers rows whose
         # consumer never acknowledged. Consumers that never ack fall back
         # to lease-based redelivery and must dedupe consumer-side.
         self.delivery_lease_seconds = float(
@@ -118,39 +134,26 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         self._sweeper_thread.start()
 
     def _sweep_expired_leases(self) -> int:
-        """Expire ack-lease rows and re-enqueue them; returns redelivered count."""
-        expired = self._state_store.expire_in_flight(self.delivery_lease_seconds)
-        redelivered = 0
-        for seq, agent_id, blob in expired:
-            envelope = common_pb2.Envelope()
-            try:
-                envelope.ParseFromString(blob)
-            except Exception:
-                self._state_store.dequeue_message(seq)
-                continue
-            with self.lock:
+        """Return expired in-flight rows to pending and wake waiting streams.
+
+        Every agent with pending rows is woken, not only those just expired, so
+        rows changed by another process are picked up too.
+        """
+        with self.lock:
+            expired = self._state_store.expire_in_flight(self.delivery_lease_seconds)
+            for agent_id in self._state_store.pending_counts():
                 self._ensure_agent_queue(agent_id)
-                # Expired in-flight rows are not in the queue (they were
-                # consumed by a dead/stalled stream); re-enqueue directly.
-                try:
-                    self.agent_queues[agent_id].put_nowait((seq, envelope))
-                except queue.Full:
-                    # Leave the row pending in the state store; the next
-                    # sweep or stream start retries. No data loss.
-                    logging.warning(
-                        f"Redelivery queue full for {agent_id}; message {seq} stays pending"
-                    )
-                    continue
-                self._queue_index_map[agent_id][seq] = None
-                redelivered += 1
-                logging.info(
-                    f"Redelivering message seq={seq} to {agent_id} "
-                    f"(ack lease of {self.delivery_lease_seconds}s expired)"
-                )
-        return redelivered
+                self._message_ready[agent_id].set()
+        if expired:
+            logging.info(
+                f"Redelivering {expired} message(s): ack lease of "
+                f"{self.delivery_lease_seconds}s expired"
+            )
+        return expired
 
     def _apply_runtime_config(self, config: ReferenceServiceConfig) -> None:
-        self.max_queue_size = max(1, int(config.router_max_queue_size))
+        limit = self._fixed_max_queue_size
+        self.max_queue_size = max(1, int(config.router_max_queue_size if limit is None else limit))
 
     def _refresh_runtime_config(self) -> None:
         if self._config_watcher is None:
@@ -158,23 +161,11 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         self._apply_runtime_config(self._config_watcher.config)
 
     def _restore_state(self) -> None:
+        # The streams of the previous process are gone, so what they had
+        # received but not acknowledged is delivered again.
+        self._state_store.recover_in_flight()
         for agent_id in self._state_store.list_agents():
             self._ensure_agent_queue(agent_id)
-
-        for agent_id, items in self._state_store.load_pending_messages().items():
-            self._ensure_agent_queue(agent_id)
-            for seq, envelope_blob in items:
-                envelope = common_pb2.Envelope()
-                try:
-                    envelope.ParseFromString(envelope_blob)
-                except Exception:
-                    continue
-                try:
-                    self.agent_queues[agent_id].put_nowait((seq, envelope))
-                    self._queue_index_map[agent_id][seq] = None
-                except queue.Full:
-                    logging.warning(f"Restored queue full for {agent_id}; dropping stale message {seq}")
-                    self._state_store.dequeue_message(seq)
 
         # message log is reconstructed from durable rows for status introspection
         for entry in self._state_store.load_message_log():
@@ -197,10 +188,11 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             )
 
     def _ensure_agent_queue(self, agent_id: str) -> None:
-        if agent_id not in self.agent_queues:
+        if agent_id not in self._message_ready:
             self._state_store.ensure_agent(agent_id)
-            self.agent_queues[agent_id] = queue.Queue(maxsize=self.max_queue_size)
-            self._queue_index_map[agent_id] = {}
+            ready = threading.Event()
+            ready.set()  # the store may already hold messages for it
+            self._message_ready[agent_id] = ready
 
     def SendMessage(self, request, context):
         """Route a message to its destination."""
@@ -215,13 +207,17 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         message_id = envelope.message_id or str(uuid.uuid4())
         producer_id = envelope.producer_id
         envelope.message_id = message_id
-        envelope_blob = envelope.SerializeToString()
         payload_size = len(envelope.payload)
 
         with self._shutdown_manager.track_request("SendMessage"):
             with self.lock:
-                # Log the message
-                self._state_store.record_message(envelope, payload_size)
+                is_ack = envelope.message_type == common_pb2.MessageType.ACKNOWLEDGEMENT
+                recipients = [] if is_ack else [
+                    agent_id for agent_id in self._message_ready if agent_id != producer_id
+                ]
+                queued = self._state_store.accept_message(
+                    envelope, payload_size, recipients, self.max_queue_size
+                )
                 self.message_log.append(
                     {
                         "message_id": message_id,
@@ -235,35 +231,21 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                     }
                 )
 
-                target_agents = set(self.agent_queues.keys())
-                if producer_id in target_agents:
-                    target_agents.remove(producer_id)
-
-                if envelope.message_type == common_pb2.MessageType.ACKNOWLEDGEMENT:
+                if is_ack:
                     logging.info(f"Received ACK message {message_id} from {producer_id}")
                     return router_pb2.SendMessageResponse(accepted=True, reason="ACK message accepted")
 
-                delivered_count = 0
-                for agent_id in target_agents:
-                    try:
-                        seq = self._state_store.enqueue_message(
-                            agent_id,
-                            envelope_blob,
-                            message_id,
-                        )
-                        self.agent_queues[agent_id].put_nowait((seq, envelope))
-                        self._queue_index_map[agent_id][seq] = None
-                        delivered_count += 1
-                        logging.debug(f"Routed message {message_id} to {agent_id}")
-                    except queue.Full:
-                        self._state_store.dequeue_message(seq)
+                for agent_id in queued:
+                    self._message_ready[agent_id].set()
+                for agent_id in recipients:
+                    if agent_id not in queued:
                         logging.warning(f"Queue full for agent {agent_id}, dropping message")
 
-                if delivered_count > 0:
-                    logging.info(f"Message {message_id} delivered to {delivered_count} agents")
+                if queued:
+                    logging.info(f"Message {message_id} delivered to {len(queued)} agents")
                     return router_pb2.SendMessageResponse(
                         accepted=True,
-                        reason=f"Message delivered to {delivered_count} recipients",
+                        reason=f"Message delivered to {len(queued)} recipients",
                     )
                 logging.warning(f"No recipients found for message {message_id}")
                 return router_pb2.SendMessageResponse(
@@ -281,84 +263,56 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             return router_pb2.DeliveryAckResponse(recorded=False)
         with self.lock:
             recorded = self._state_store.ack_delivery(int(request.seq), request.agent_id)
-            if recorded:
-                self._queue_index_map.get(request.agent_id, {}).pop(int(request.seq), None)
-                logging.info(
-                    f"Delivery acked: seq={request.seq} agent={request.agent_id} "
-                    f"message={request.message_id or '-'} outcome={request.outcome}"
-                )
-            else:
-                logging.debug(
-                    f"Delivery ack for unknown seq={request.seq} agent={request.agent_id} "
-                    "(already acked or expired for redelivery)"
-                )
-        if outcome == router_pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE:
+        if not recorded:
+            logging.debug(
+                f"Delivery ack for unknown seq={request.seq} agent={request.agent_id} "
+                "(already acked or expired for redelivery)"
+            )
+        elif outcome == router_pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE:
             logging.warning(
                 f"Consumer {request.agent_id} reported permanent failure for seq={request.seq}; "
                 "row released (no retry)"
             )
+        else:
+            logging.info(
+                f"Delivery acked: seq={request.seq} agent={request.agent_id} "
+                f"message={request.message_id or '-'}"
+            )
         return router_pb2.DeliveryAckResponse(recorded=recorded)
 
-    def _replay_in_flight(self, agent_id: str) -> None:
-        """Queue rows a previous stream delivered but its consumer never acked.
-
-        Call with the lock held.
-        """
-        for seq, blob in self._state_store.reset_in_flight(agent_id):
-            envelope = common_pb2.Envelope()
-            try:
-                envelope.ParseFromString(blob)
-            except Exception:
-                self._state_store.dequeue_message(seq)
-                continue
-            # In-flight rows are by definition not sitting in the queue; drop
-            # any stale index entry from a broken stream and re-enqueue
-            # unconditionally. mark_in_flight in the stream loop is the
-            # delivery-side dedup authority.
-            self._queue_index_map[agent_id].pop(seq, None)
-            try:
-                self.agent_queues[agent_id].put_nowait((seq, envelope))
-                self._queue_index_map[agent_id][seq] = None
-            except queue.Full:
-                logging.warning(
-                    f"Replay queue full for {agent_id}; seq={seq} stays pending"
-                )
-
-    def _drained(self, agent_id: str) -> bool:
-        """Whether shutdown has begun and this agent has nothing left to receive."""
-        if not self._shutdown_manager.is_draining:
-            return False
+    def _claim_next(self, agent_id: str) -> Optional[router_pb2.StreamItem]:
+        """Take the agent's oldest pending message, now in-flight, if there is one."""
         with self.lock:
-            return self.agent_queues[agent_id].empty()
+            while True:
+                claimed = self._state_store.claim_next(agent_id)
+                if claimed is None:
+                    self._message_ready[agent_id].clear()
+                    return None
+                seq, blob = claimed
+                try:
+                    return router_pb2.StreamItem(
+                        msg=common_pb2.Envelope.FromString(blob), seq=seq
+                    )
+                except DecodeError:
+                    logging.error(f"Discarding unreadable message seq={seq} for {agent_id}")
+                    self._state_store.discard_message(seq)
 
     def _stream_queue(self, agent_id: str, context):
-        """Yield queued messages until the consumer leaves or shutdown drains."""
-        while context.is_active() and not self._drained(agent_id):
-            try:
-                seq, envelope = self.agent_queues[agent_id].get(timeout=1.0)
-            except queue.Empty:
+        """Yield messages until the consumer leaves or shutdown has drained them."""
+        ready = self._message_ready[agent_id]
+        while context.is_active():
+            # The timeout is only for noticing a departed consumer or a shutdown.
+            if not ready.wait(timeout=1.0):
+                if self._shutdown_manager.is_draining:
+                    return
                 continue
-            # If this stream's consumer died while we were blocked in get(),
-            # hand the item back to the queue instead of marking it in-flight
-            # (which would park it until the ack lease expires).
             if not context.is_active():
-                try:
-                    self.agent_queues[agent_id].put_nowait((seq, envelope))
-                except queue.Full:
-                    # Leave pending in the store; sweep/stream-start replays
-                    # it. No data loss.
-                    pass
                 return
-            # Consumer-ACK contract: mark in-flight instead of deleting. The
-            # row is released by AckDelivery, or redelivered after the ack
-            # lease expires.
-            if self._state_store.mark_in_flight(seq):
-                yield router_pb2.StreamItem(msg=envelope, seq=seq)
-                self._queue_index_map[agent_id].pop(seq, None)
-                logging.debug(f"Streamed message seq={seq} to {agent_id} (in-flight, awaiting ack)")
-            else:
+            item = self._claim_next(agent_id)
+            if item is not None:
+                yield item
                 logging.debug(
-                    f"Skipped streaming seq={seq} to {agent_id}; row no longer pending"
+                    f"Streamed message seq={item.seq} to {agent_id} (in-flight, awaiting ack)"
                 )
 
     def StreamIncoming(self, request, context):
@@ -372,10 +326,21 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
 
         with self._shutdown_manager.track_request("StreamIncoming"):
             with self.lock:
+                if sum(map(len, self.active_streams.values())) >= self.max_streams:
+                    logging.warning(f"Refused a stream for {agent_id}: {self.max_streams} are open")
+                    context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        f"The router already serves its limit of {self.max_streams} streams",
+                    )
                 self._ensure_agent_queue(agent_id)
-                self._replay_in_flight(agent_id)
+                # This stream replaces the agent's previous one: deliver again
+                # what that one received but never acknowledged.
+                self._state_store.reset_in_flight(agent_id)
+                self._message_ready[agent_id].set()
                 self.active_streams.setdefault(agent_id, []).append(context)
             try:
+                # Notice a departed consumer at once, to free its thread.
+                context.add_callback(self._message_ready[agent_id].set)
                 yield from self._stream_queue(agent_id, context)
             except Exception as e:
                 logging.error(f"Error streaming to {agent_id}: {e}")
@@ -388,16 +353,16 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
     def get_status(self):
         """Get router status (for debugging)."""
         with self.lock:
+            waiting = self._state_store.pending_counts()
             return {
-                "active_agents": list(self.agent_queues.keys()),
+                "active_agents": list(self._message_ready),
                 "total_messages": len(self.message_log),
                 "active_streams": {
                     agent_id: len(streams)
                     for agent_id, streams in self.active_streams.items()
                 },
                 "queue_sizes": {
-                    agent_id: queue.qsize()
-                    for agent_id, queue in self.agent_queues.items()
+                    agent_id: waiting.get(agent_id, 0) for agent_id in self._message_ready
                 },
             }
 
@@ -405,6 +370,16 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         """Get recent messages (for debugging)."""
         with self.lock:
             return self.message_log[-limit:]
+
+
+def build_server(router_service: RouterServiceImpl) -> grpc.Server:
+    """A server whose open streams always leave threads for the other calls."""
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=router_service.max_streams + _UNARY_WORKERS),
+        interceptors=list(build_auth_interceptors(service_name="router")),
+    )
+    router_pb2_grpc.add_RouterServiceServicer_to_server(router_service, server)
+    return server
 
 
 def serve():
@@ -417,23 +392,15 @@ def serve():
         level=os.getenv("REFERENCE_LOG_LEVEL", "INFO"),
     )
 
-    # Create gRPC server
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=10),
-        interceptors=list(build_auth_interceptors(service_name="router")),
-    )
-
-    # Add our service to the server
     router_service = RouterServiceImpl(
         config_watcher=config_watcher,
         db_path=config.router_db_path,
-        max_queue_size=config.router_max_queue_size,
         shutdown_manager=ReferenceServiceShutdownCoordinator(
             "router-service",
             grace_period_seconds=config.shutdown_grace_seconds,
         ),
     )
-    router_pb2_grpc.add_RouterServiceServicer_to_server(router_service, server)
+    server = build_server(router_service)
     try:
         router_service_name = router_pb2.DESCRIPTOR.services_by_name["RouterService"].full_name
     except Exception:
@@ -454,8 +421,10 @@ def serve():
     # Handle graceful shutdown
     def signal_handler(signum, frame):
         logging.info(f"Received signal {signum}, shutting down...")
-        status = router_service.get_status()
-        logging.info(f"Final state: {status}")
+        try:
+            logging.info(f"Final state: {router_service.get_status()}")
+        except Exception:  # a busy database must not stop the shutdown
+            logging.exception("Could not read the final router state")
         recent_messages = router_service.get_recent_messages(5)
         for msg in recent_messages:
             logging.info(f"  Recent message: {msg['message_id']} from {msg['producer_id']}")

@@ -1,6 +1,7 @@
 #!/usr/bin/env tsx
 
 import * as grpc from '@grpc/grpc-js';
+import { onShutdown } from './shutdown.ts';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -66,7 +67,7 @@ class RouterServiceImpl {
 
     // ACK messages are routed like any other message so original
     // producers can observe acknowledgements on their inbound stream.
-    if (envelope.message_type === 5) {
+    if (envelope.message_type === 'ACKNOWLEDGEMENT') {
       console.log(`Received ACK message ${messageId} from ${producerId}`);
     }
 
@@ -203,8 +204,7 @@ async function serve(): Promise<void> {
   });
 
   // Handle graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n🛑 Received SIGINT, shutting down...');
+  onShutdown(() => {
     const status = routerService.getStatus();
     console.log('Final state:', status);
     const recentMessages = routerService.getRecentMessages(5);
@@ -212,7 +212,6 @@ async function serve(): Promise<void> {
       console.log(`  Recent message: ${msg.message_id} from ${msg.producer_id}`);
     });
     server.forceShutdown();
-    process.exit(0);
   });
 }
 

@@ -133,14 +133,15 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     "health": {},
                 }
 
-                self.agents[agent_id] = record
-                self.agent_heartbeats[agent_id] = now
+                # Store first: a failed write must leave memory unchanged.
                 self.state.save_agent(
                     agent_id,
                     record,
                     registered_at=now,
                     last_heartbeat=now,
                 )
+                self.agents[agent_id] = record
+                self.agent_heartbeats[agent_id] = now
 
                 logging.info(f"Registered agent: {agent_id} ({agent.name})")
 
@@ -166,23 +167,24 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     return registry_pb2.HeartbeatResponse(ok=False)
 
                 now = time.time()
-                self.agent_heartbeats[agent_id] = now
-
                 info = self.agents[agent_id]
                 existing_health = info.get("health")
                 if not isinstance(existing_health, dict):
                     existing_health = {}
-                existing_health.update(health)
-
-                info["state"] = state
-                info["health"] = existing_health
-                info["last_heartbeat"] = now
+                info = {
+                    **info,
+                    "state": state,
+                    "health": {**existing_health, **health},
+                    "last_heartbeat": now,
+                }
                 self.state.save_agent(
                     agent_id,
                     info,
                     registered_at=float(info.get("registered_at", now)),
                     last_heartbeat=now,
                 )
+                self.agents[agent_id] = info
+                self.agent_heartbeats[agent_id] = now
 
                 logging.debug(f"Heartbeat from {agent_id}, state: {state}")
                 return registry_pb2.HeartbeatResponse(ok=True)
@@ -199,10 +201,9 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
 
             with self.lock:
                 if agent_id in self.agents:
-                    del self.agents[agent_id]
-                    if agent_id in self.agent_heartbeats:
-                        del self.agent_heartbeats[agent_id]
                     self.state.delete_agent(agent_id)
+                    del self.agents[agent_id]
+                    self.agent_heartbeats.pop(agent_id, None)
 
                     logging.info(f"Deregistered agent: {agent_id}, reason: {reason}")
                     return registry_pb2.DeregisterAgentResponse(ok=True)
@@ -229,10 +230,9 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                             expired_agents.append(agent_id)
 
                     for agent_id in expired_agents:
-                        if agent_id in self.agents:
-                            del self.agents[agent_id]
-                        self.agent_heartbeats.pop(agent_id, None)
                         self.state.delete_agent(agent_id)
+                        self.agents.pop(agent_id, None)
+                        self.agent_heartbeats.pop(agent_id, None)
                         logging.info(f"Removed expired agent: {agent_id}")
             except Exception as e:
                 logging.error(f"Error in heartbeat cleanup: {e}")

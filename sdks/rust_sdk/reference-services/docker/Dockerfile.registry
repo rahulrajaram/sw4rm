@@ -1,27 +1,44 @@
-FROM rust:1.79 as builder
+# Build from the repository root:
+#   docker build -f sdks/rust_sdk/reference-services/docker/Dockerfile.registry .
+# The build stage is the same for all three services, so it is built once.
+FROM rust:1-slim-bookworm AS build
 
-WORKDIR /app/examples/reference-services/rust
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libprotobuf-dev \
+        libssl-dev \
+        pkg-config \
+        protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy Cargo files and sources
-COPY examples/reference-services/rust/Cargo.toml ./Cargo.toml
-COPY examples/reference-services/rust/Cargo.lock ./Cargo.lock
-COPY examples/reference-services/rust/build.rs ./build.rs
-COPY examples/reference-services/rust/src ./src
+WORKDIR /app
+COPY protos ./protos
+COPY sdks/rust_sdk ./sdks/rust_sdk
 
-# Copy protos for build.rs to find
-COPY protos /app/protos
-
-# Build release binary
-RUN cargo build --release --bin registry-service
+WORKDIR /app/sdks/rust_sdk/reference-services
+RUN cargo build --release --locked \
+        --bin registry-service --bin router-service --bin scheduler-service
 
 FROM debian:bookworm-slim
+
+# The services have no signal handler, so they need tini as PID 1 to stop.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        libssl3 \
         netcat-openbsd \
-    && rm -rf /var/lib/apt/lists/*
-WORKDIR /app
-COPY --from=builder /app/examples/reference-services/rust/target/release/registry-service /usr/local/bin/registry-service
+        tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 sw4rm
+
+COPY --from=build /app/sdks/rust_sdk/reference-services/target/release/registry-service /usr/local/bin/
+
+# Without this the services log errors only.
+ENV RUST_LOG=info
+USER sw4rm
+WORKDIR /home/sw4rm
 
 EXPOSE 50052
-CMD ["/usr/local/bin/registry-service"]
+
+ENTRYPOINT ["tini", "--"]
+CMD ["registry-service"]

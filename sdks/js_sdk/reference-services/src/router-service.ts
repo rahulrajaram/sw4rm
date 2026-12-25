@@ -1,6 +1,7 @@
 #!/usr/bin/env tsx
 
 import * as grpc from '@grpc/grpc-js';
+import { onShutdown } from './shutdown.ts';
 import { RouterClient } from '@sw4rm/js-sdk';
 
 interface MessageInfo {
@@ -178,8 +179,7 @@ async function serve(): Promise<void> {
   });
 
   // Handle graceful shutdown
-  process.on('SIGINT', () => {
-    console.log('\n🛑 Received SIGINT, shutting down...');
+  onShutdown(() => {
     const status = routerService.getStatus();
     console.log('Final state:', status);
     const recentMessages = routerService.getRecentMessages(5);
@@ -187,7 +187,6 @@ async function serve(): Promise<void> {
       console.log(`  Recent message: ${msg.message_id} from ${msg.producer_id}`);
     });
     server.forceShutdown();
-    process.exit(0);
   });
 }
 
