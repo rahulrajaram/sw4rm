@@ -116,3 +116,9 @@ def test_same_answers_as_the_javascript_policy() -> None:
     assert dict(zip(commands, json.loads(done.stdout))) == {
         command: _python_accepts(command) for command in commands
     }
+
+
+@pytest.mark.parametrize("role", ["backend", "frontend"])
+def test_the_file_of_the_default_run_command_is_requested(role) -> None:
+    plan = svc._normalize_agent_plan(role, "x")
+    assert parse_run_command(plan["run_cmd"])[1] in plan["expected_artifacts"]

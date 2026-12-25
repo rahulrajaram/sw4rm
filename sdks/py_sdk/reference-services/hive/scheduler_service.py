@@ -168,7 +168,7 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
             "run_cmd": _EXAMPLE_RUN_COMMANDS["backend"],
         },
         "frontend": {
-            "expected_artifacts": ["frontend/index.html", "frontend/index.js"],
+            "expected_artifacts": ["frontend/server.py", "frontend/index.html", "frontend/index.js"],
             "run_cmd": _EXAMPLE_RUN_COMMANDS["frontend"],
         },
     }
