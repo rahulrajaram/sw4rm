@@ -49,6 +49,12 @@ cleanup() {
   echo "Done."
 }
 
+# Compose requires a gateway token for every command, including cleanup.
+if [[ "$MODE" == "docker" && -z "${A2A_API_KEY:-}" ]]; then
+  A2A_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+fi
+export A2A_API_KEY
+
 if [[ $CLEANUP_ON_EXIT -eq 1 ]]; then
   trap cleanup EXIT
 fi
@@ -195,6 +201,7 @@ if [[ "$MODE" == "docker" ]]; then
 
   # JSON-RPC GetAgentCard
   RPC_RESP=$(curl -sf -X POST http://localhost:8080/ \
+    -H "Authorization: Bearer $A2A_API_KEY" \
     -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","method":"GetAgentCard","params":{},"id":1}' 2>/dev/null || echo "")
   if [[ -n "$RPC_RESP" ]] && echo "$RPC_RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); assert 'result' in d" 2>/dev/null; then

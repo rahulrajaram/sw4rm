@@ -30,7 +30,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 fn current_timestamp() -> Timestamp {
     let now = SystemTime::now()
@@ -408,20 +408,15 @@ impl WorkflowService for WorkflowServiceImpl {
         // Update dependent nodes
         for (dep_node_id, node) in &definition.nodes {
             if node.dependencies.contains(&node_id) {
+                let all_deps_complete = node.dependencies.iter().all(|dep| {
+                    state
+                        .node_states
+                        .get(dep)
+                        .is_some_and(|s| s.status == NodeStatus::Completed as i32)
+                });
                 if let Some(dep_state) = state.node_states.get_mut(dep_node_id) {
-                    if dep_state.status == NodeStatus::Pending as i32 {
-                        // Check if all dependencies are complete
-                        let all_deps_complete = node.dependencies.iter().all(|dep| {
-                            state
-                                .node_states
-                                .get(dep)
-                                .map(|s| s.status == NodeStatus::Completed as i32)
-                                .unwrap_or(false)
-                        });
-
-                        if all_deps_complete {
-                            dep_state.status = NodeStatus::Ready as i32;
-                        }
+                    if all_deps_complete && dep_state.status == NodeStatus::Pending as i32 {
+                        dep_state.status = NodeStatus::Ready as i32;
                     }
                 }
             }
@@ -450,5 +445,67 @@ impl WorkflowService for WorkflowServiceImpl {
             success: true,
             error: String::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::sw4rm::workflow::WorkflowNode;
+
+    fn node(id: &str, dependencies: &[&str]) -> (String, WorkflowNode) {
+        let node = WorkflowNode {
+            node_id: id.into(),
+            dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        };
+        (id.into(), node)
+    }
+
+    async fn complete(service: &WorkflowServiceImpl, node_id: &str) -> WorkflowState {
+        let response = service
+            .resume_workflow(Request::new(ResumeWorkflowRequest {
+                workflow_id: "w".into(),
+                node_id: node_id.into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.success, "{}", response.error);
+        response.state.unwrap()
+    }
+
+    #[tokio::test]
+    async fn dependent_becomes_ready_only_after_all_dependencies_complete() {
+        let service = WorkflowServiceImpl::new();
+        let definition = WorkflowDefinition {
+            workflow_id: "w".into(),
+            nodes: [node("a", &[]), node("b", &[]), node("c", &["a", "b"])].into(),
+            ..Default::default()
+        };
+        let created = service
+            .create_workflow(Request::new(CreateWorkflowRequest {
+                definition: Some(definition),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(created.success, "{}", created.error);
+        service
+            .start_workflow(Request::new(StartWorkflowRequest {
+                workflow_id: "w".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let state = complete(&service, "a").await;
+        assert_eq!(state.node_states["c"].status, NodeStatus::Pending as i32);
+        let state = complete(&service, "b").await;
+        assert_eq!(state.node_states["c"].status, NodeStatus::Ready as i32);
+        assert!(state.completed_at.is_none());
+        let state = complete(&service, "c").await;
+        assert!(state.completed_at.is_some());
     }
 }

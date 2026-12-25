@@ -23,7 +23,9 @@ from .interface import Auditor, NoOpAuditor, InMemoryAuditor
 from .verification import (
     verify_audit_proof,
     compute_envelope_hash,
+    create_keyed_proof,
     create_simple_proof,
+    verify_keyed_proof,
 )
 
 __all__ = [
@@ -35,5 +37,7 @@ __all__ = [
     "InMemoryAuditor",
     "verify_audit_proof",
     "compute_envelope_hash",
+    "create_keyed_proof",
     "create_simple_proof",
+    "verify_keyed_proof",
 ]

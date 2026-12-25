@@ -1,44 +1,26 @@
-# Multi-stage build for JavaScript scheduler service
-FROM node:18-slim as builder
+# Build from the repository root:
+#   docker build -f sdks/js_sdk/reference-services/docker/Dockerfile.scheduler .
+FROM node:20-slim AS build
 
-WORKDIR /app
+WORKDIR /app/sdks/js_sdk
+COPY sdks/js_sdk/package.json sdks/js_sdk/package-lock.json ./
+RUN npm ci --ignore-scripts
 
-# Copy SDK source
-COPY sdks/js_sdk /app/js_sdk
+COPY protos /app/protos
+COPY sdks/js_sdk ./
+RUN npm run build:esm && npm run copy:protos && npm prune --omit=dev --ignore-scripts
 
-# Install SDK dependencies and build
-WORKDIR /app/js_sdk
-RUN npm install && npm run build
+WORKDIR /app/sdks/js_sdk/reference-services
+RUN npm ci --ignore-scripts && chmod -R a+rX /app
 
-# Copy service source
-WORKDIR /app
-COPY examples/reference-services/js/package.json examples/reference-services/js/package-lock.json ./
-COPY examples/reference-services/js/src ./src
-COPY examples/reference-services/js/tsconfig.json ./
-COPY protos ./protos
+FROM node:20-slim
 
-# Install service dependencies
-RUN npm install
+COPY --from=build /app /app
+WORKDIR /app/sdks/js_sdk/reference-services
+USER node
 
-# Build the service
-RUN npm run build 2>/dev/null || echo "TypeScript build skipped - will run with tsx"
-
-# Runtime stage
-FROM node:18-slim
-
-WORKDIR /app
-
-# Copy built application and dependencies
-COPY --from=builder /app ./
-
-# Install tsx globally
-RUN npm install -g tsx
-
-# Set default port
-ENV SCHEDULER_PORT=50053
-
-# Expose port
 EXPOSE 50053
 
-# Run the scheduler service
-CMD ["tsx", "src/scheduler-service.ts"]
+# The services shut down on SIGINT only. Run node itself so the signal reaches it.
+STOPSIGNAL SIGINT
+CMD ["node", "--import", "tsx", "src/scheduler-service.ts"]

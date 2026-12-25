@@ -35,8 +35,9 @@ Example usage:
 
 import logging
 import math
+import os
 import threading
-import time
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import grpc
@@ -44,11 +45,19 @@ from google.protobuf import timestamp_pb2
 
 from sw4rm.protos import negotiation_room_pb2, negotiation_room_pb2_grpc
 
+if __package__:
+    from .negotiation_room_state_store import NegotiationRoomStateStore
+else:  # imported with this directory itself on sys.path
+    from negotiation_room_state_store import NegotiationRoomStateStore
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# How many WaitForDecision calls may wait at the same time
+DEFAULT_MAX_WAITERS = 200
 
 
 def _current_timestamp() -> timestamp_pb2.Timestamp:
@@ -71,14 +80,76 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
     - decisions: Dict[artifact_id, NegotiationDecision]
     """
 
-    def __init__(self):
-        """Initialize the negotiation room service with empty state."""
+    def __init__(
+        self, db_path: Optional[str] = None, max_waiters: int = DEFAULT_MAX_WAITERS
+    ):
+        """Initialize the negotiation room service.
+
+        Args:
+            db_path: Path to the SQLite state store. Defaults to
+                ``$SW4RM_NEGOTIATION_ROOM_DB`` or
+                ``./.reference_services_state/negotiation_room.sqlite3``.
+                Proposals, votes, and decisions are committed synchronously
+                before RPC responses return and replayed on startup, so a
+                process kill does not lose negotiation state.
+            max_waiters: How many WaitForDecision calls may wait at once. Each
+                occupies a server thread, so the server's thread pool must be
+                larger than this.
+        """
         self._lock = threading.RLock()
         self._proposals: Dict[str, negotiation_room_pb2.NegotiationProposal] = {}
         self._votes: Dict[str, List[negotiation_room_pb2.NegotiationVote]] = {}
         self._decisions: Dict[str, negotiation_room_pb2.NegotiationDecision] = {}
-        self._decision_events: Dict[str, threading.Event] = {}
-        logger.info("NegotiationRoomService initialized")
+        self.max_waiters = max(1, int(max_waiters))
+        # One event per WaitForDecision call that is waiting, by artifact
+        self._waiters: Dict[str, List[threading.Event]] = {}
+        resolved_db = db_path or os.getenv(
+            "SW4RM_NEGOTIATION_ROOM_DB",
+            str(Path.cwd() / ".reference_services_state" / "negotiation_room.sqlite3"),
+        )
+        self._state_store = NegotiationRoomStateStore(resolved_db)
+        self._load_state()
+        logger.info(
+            "NegotiationRoomService initialized (durable state at %s)", resolved_db
+        )
+
+    def _load_state(self) -> None:
+        """Replay persisted rows into the in-memory working set."""
+        for artifact_id, blob in self._state_store.load_proposals().items():
+            proposal = negotiation_room_pb2.NegotiationProposal()
+            try:
+                proposal.ParseFromString(blob)
+            except Exception:
+                logger.warning("Skipping unparseable persisted proposal %s", artifact_id)
+                continue
+            self._proposals[artifact_id] = proposal
+            self._votes.setdefault(artifact_id, [])
+        for artifact_id, critic_votes in self._state_store.load_votes().items():
+            votes = self._votes.setdefault(artifact_id, [])
+            seen = {v.critic_id for v in votes}
+            for _critic_id, blob in critic_votes:
+                vote = negotiation_room_pb2.NegotiationVote()
+                try:
+                    vote.ParseFromString(blob)
+                except Exception:
+                    logger.warning(
+                        "Skipping unparseable persisted vote for %s", artifact_id
+                    )
+                    continue
+                if vote.critic_id in seen:
+                    continue
+                votes.append(vote)
+                seen.add(vote.critic_id)
+        for artifact_id, blob in self._state_store.load_decisions().items():
+            decision = negotiation_room_pb2.NegotiationDecision()
+            try:
+                decision.ParseFromString(blob)
+            except Exception:
+                logger.warning(
+                    "Skipping unparseable persisted decision %s", artifact_id
+                )
+                continue
+            self._decisions[artifact_id] = decision
 
     def SubmitProposal(
         self,
@@ -129,9 +200,12 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             if not proposal.created_at.ByteSize():
                 proposal.created_at.CopyFrom(_current_timestamp())
 
+            # Store first: a failed write must leave memory unchanged.
+            self._state_store.upsert_proposal(
+                artifact_id, proposal.SerializeToString()
+            )
             self._proposals[artifact_id] = proposal
             self._votes[artifact_id] = []
-            self._decision_events[artifact_id] = threading.Event()
 
             logger.info(
                 f"Proposal submitted: {artifact_id} by {proposal.producer_id} "
@@ -182,7 +256,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             return negotiation_room_pb2.SubmitVoteResponse()
 
         # Validate score range [0, 10]
-        if vote.score < 0 or vote.score > 10:
+        if not 0 <= vote.score <= 10:  # also refuses NaN
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(
                 f"score must be in range [0, 10], got {vote.score}"
@@ -190,7 +264,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             return negotiation_room_pb2.SubmitVoteResponse()
 
         # Validate confidence range [0, 1]
-        if vote.confidence < 0 or vote.confidence > 1:
+        if not 0 <= vote.confidence <= 1:
             context.set_code(grpc.StatusCode.INVALID_ARGUMENT)
             context.set_details(
                 f"confidence must be in range [0, 1], got {vote.confidence}"
@@ -220,6 +294,9 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             if not vote.voted_at.ByteSize():
                 vote.voted_at.CopyFrom(_current_timestamp())
 
+            self._state_store.insert_vote(
+                artifact_id, critic_id, vote.SerializeToString()
+            )
             self._votes[artifact_id].append(vote)
             logger.info(
                 f"Vote submitted: {critic_id} for {artifact_id} "
@@ -333,6 +410,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
         Raises:
             NOT_FOUND: If no proposal exists for the artifact_id
             DEADLINE_EXCEEDED: If timeout is reached without a decision
+            RESOURCE_EXHAUSTED: If max_waiters calls are already waiting
         """
         artifact_id = request.artifact_id
         timeout_seconds = request.timeout_seconds or 30
@@ -353,16 +431,29 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
                     decision=decision
                 )
 
-            event = self._decision_events.get(artifact_id)
+            if sum(map(len, self._waiters.values())) >= self.max_waiters:
+                context.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)
+                context.set_details(
+                    f"{self.max_waiters} calls are already waiting for a decision"
+                )
+                return negotiation_room_pb2.WaitForDecisionResponse()
 
-        # Wait for decision event
-        if event and event.wait(timeout=timeout_seconds):
+            wake = threading.Event()
+            self._waiters.setdefault(artifact_id, []).append(wake)
+
+        # Wake on a decision, or when the caller leaves so its thread is freed.
+        # add_callback returns False when the caller has already left.
+        try:
+            if context.add_callback(wake.set):
+                wake.wait(timeout=timeout_seconds)
+        finally:
             with self._lock:
+                self._waiters[artifact_id].remove(wake)
+                if not self._waiters[artifact_id]:
+                    del self._waiters[artifact_id]
                 decision = self._decisions.get(artifact_id)
-                if decision:
-                    return negotiation_room_pb2.WaitForDecisionResponse(
-                        decision=decision
-                    )
+        if decision:
+            return negotiation_room_pb2.WaitForDecisionResponse(decision=decision)
 
         # Timeout reached
         context.set_code(grpc.StatusCode.DEADLINE_EXCEEDED)
@@ -403,12 +494,14 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             if not decision.decided_at.ByteSize():
                 decision.decided_at.CopyFrom(_current_timestamp())
 
+            self._state_store.upsert_decision(
+                artifact_id, decision.SerializeToString()
+            )
             self._decisions[artifact_id] = decision
 
             # Signal waiting clients
-            event = self._decision_events.get(artifact_id)
-            if event:
-                event.set()
+            for wake in self._waiters.get(artifact_id, []):
+                wake.set()
 
             outcome_name = negotiation_room_pb2.DecisionOutcome.Name(decision.outcome)
             logger.info(
@@ -498,11 +591,11 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
     def clear_all(self) -> None:
         """Clear all negotiation room data (for testing)."""
         with self._lock:
+            self._state_store.clear_all()
             self._proposals.clear()
             self._votes.clear()
             self._decisions.clear()
-            # Clear events
-            for event in self._decision_events.values():
-                event.set()
-            self._decision_events.clear()
+            for waiting in self._waiters.values():
+                for wake in waiting:
+                    wake.set()
             logger.info("NegotiationRoomService state cleared")

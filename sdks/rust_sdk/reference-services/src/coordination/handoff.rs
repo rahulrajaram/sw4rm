@@ -19,15 +19,15 @@
 
 use crate::proto::sw4rm::handoff::{
     handoff_service_server::{HandoffService, HandoffServiceServer},
-    CompleteHandoffRequest, CompleteHandoffResponse, GetPendingHandoffsRequest,
-    GetPendingHandoffsResponse, HandoffRequest, HandoffResponse, HandoffStatus,
+    CancelDelegation, CancelDelegationResponse, CompleteHandoffRequest, CompleteHandoffResponse,
+    GetPendingHandoffsRequest, GetPendingHandoffsResponse, HandoffRequest, HandoffResponse, HandoffStatus,
 };
 use crate::proto::sw4rm::common::Empty;
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// gRPC server implementation for HandoffService.
 ///
@@ -170,7 +170,7 @@ impl HandoffService for HandoffServiceImpl {
             request_id: request_id.clone(),
             accepted: true,
             accepting_agent: req.accepting_agent.clone(),
-            rejection_reason: String::new(),
+            ..Default::default()
         };
         self.responses.insert(request_id.clone(), response);
 
@@ -224,6 +224,9 @@ impl HandoffService for HandoffServiceImpl {
             accepted: false,
             accepting_agent: String::new(),
             rejection_reason: req.rejection_reason.clone(),
+            rejection_code: req.rejection_code,
+            retry_after_ms: req.retry_after_ms,
+            redirect_to_agent_id: req.redirect_to_agent_id.clone(),
         };
         self.responses.insert(request_id.clone(), response);
 
@@ -317,5 +320,57 @@ impl HandoffService for HandoffServiceImpl {
             success: true,
             message: format!("Handoff '{}' marked as {}", request_id, status_name),
         }))
+    }
+    /// Cascading cancellation (SW4-004) is not provided by this reference service.
+    /// UNIMPLEMENTED tells callers to fall back to deadline-based expiry.
+    async fn cancel_delegation(
+        &self,
+        _request: Request<CancelDelegation>,
+    ) -> Result<Response<CancelDelegationResponse>, Status> {
+        Err(Status::unimplemented(
+            "CancelDelegation is not supported by this reference service",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejection_keeps_retry_and_redirect_details() {
+        let service = HandoffServiceImpl::new();
+        service
+            .request_handoff(Request::new(HandoffRequest {
+                request_id: "h1".into(),
+                from_agent: "a".into(),
+                to_agent: "b".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let rejection = HandoffResponse {
+            request_id: "h1".into(),
+            rejection_reason: "overloaded".into(),
+            rejection_code: 1,
+            retry_after_ms: 250,
+            redirect_to_agent_id: "c".into(),
+            ..Default::default()
+        };
+        service
+            .reject_handoff(Request::new(rejection.clone()))
+            .await
+            .unwrap();
+        assert_eq!(service.get_response("h1"), Some(rejection));
+        assert_eq!(service.get_status("h1"), Some(HandoffStatus::Rejected as i32));
+    }
+
+    #[tokio::test]
+    async fn cancel_delegation_reports_unimplemented() {
+        let status = HandoffServiceImpl::new()
+            .cancel_delegation(Request::new(CancelDelegation::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
     }
 }

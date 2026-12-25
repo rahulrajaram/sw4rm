@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import os from 'node:os';
 import { buildEnvelope, MessageType } from '../src/internal/envelope.js';
 
 describe('envelope builder', () => {
@@ -9,6 +10,11 @@ describe('envelope builder', () => {
     expect(env.hlc_timestamp).toBeTruthy(); // Always set
   });
   
+  it('names this machine in the default HLC timestamp', () => {
+    const env = buildEnvelope({ producer_id: 'a', message_type: MessageType.DATA, timestamp: new Date(5) });
+    expect(env.hlc_timestamp).toBe(`HLC:5000:0:${os.hostname()}`);
+  });
+
   it('sets content_type to application/octet-stream for payload without explicit content_type', () => {
     const env = buildEnvelope({ producer_id: 'a', message_type: MessageType.DATA, payload: new Uint8Array([1,2,3]) });
     expect(env.content_type).toBe('application/octet-stream');

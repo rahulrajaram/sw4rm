@@ -515,6 +515,25 @@ describe('PolicyStore', () => {
       });
     });
 
+    it.each(['', '[{"policyId": "p"', '{}', 'null', '[1]'])(
+      'reports a damaged file (%j) and leaves it alone',
+      async (damaged) => {
+        const file = path.join(tmpDir, 'p.json');
+        await fs.writeFile(file, damaged);
+        const policy = { ...(await store.createEffectivePolicy('LOW')), policyId: 'p' };
+        await expect(store.savePolicy(policy)).rejects.toThrow('p.json');
+        await expect(store.getPolicy('p')).rejects.toThrow('p.json');
+        await expect(store.getHistory('p')).rejects.toThrow('p.json');
+        expect(await fs.readFile(file, 'utf-8')).toBe(damaged);
+      }
+    );
+
+    it('reports a directory it cannot list', async () => {
+      const file = path.join(tmpDir, 'file');
+      await fs.writeFile(file, '');
+      await expect(new JsonFilePolicyStore(file).listPolicies()).rejects.toThrow();
+    });
+
     describe('sanitize policy ID', () => {
       it('should sanitize policy IDs with slashes', async () => {
         await store.savePolicy({

@@ -118,23 +118,13 @@ where
     let policy = normalize_policy(options.delegation_policy.clone());
     let mut request = build_request(options, policy.clone());
     let max_retries_on_overloaded = policy.max_retries_on_overloaded;
-    let redirect_bound = effective_max_redirects(&policy);
-    let mut redirect_hops = 0_u32;
     let mut retry_index = 0_u32;
     let mut visited_agents = HashSet::new();
     visited_agents.insert(request.to_agent.clone());
 
     loop {
         let start_ms = now_ms_fn();
-        let budget_ref = request
-            .budget
-            .as_ref()
-            .expect("delegate_to_swarm always assigns request budget");
-        let deadline_exceeded = start_ms > budget_ref.deadline_epoch_ms;
-        let wall_time_exhausted = budget_ref
-            .wall_time_remaining_ms
-            .is_some_and(|remaining| remaining == 0);
-        if deadline_exceeded || wall_time_exhausted {
+        if budget_exhausted(request_budget(&request), start_ms) {
             return Ok(deadline_exhausted_response(request.request_id.clone()));
         }
 
@@ -150,54 +140,18 @@ where
             return Ok(response);
         }
 
-        let budget_ref = request
-            .budget
-            .as_ref()
-            .expect("delegate_to_swarm always assigns request budget");
-        let deadline_exceeded = end_ms > budget_ref.deadline_epoch_ms;
-        let wall_time_exhausted = budget_ref
-            .wall_time_remaining_ms
-            .is_some_and(|remaining| remaining == 0);
-        if deadline_exceeded || wall_time_exhausted {
+        if budget_exhausted(request_budget(&request), end_ms) {
             return Ok(deadline_exhausted_response(request.request_id.clone()));
         }
 
+        if response.rejection_code == Some(REJECTION_CODE_REDIRECT) {
+            match follow_redirect(&mut request, response, &policy, &mut visited_agents) {
+                Some(final_response) => return Ok(final_response),
+                None => continue,
+            }
+        }
         if response.rejection_code != Some(REJECTION_CODE_OVERLOADED) {
-            if response.rejection_code != Some(REJECTION_CODE_REDIRECT) {
-                return Ok(response);
-            }
-
-            if !policy.allow_spillover_routing {
-                return Ok(response);
-            }
-
-            let Some(target_agent) = response
-                .redirect_to_agent_id
-                .as_ref()
-                .map(|value| value.trim())
-                .filter(|value| !value.is_empty())
-            else {
-                return Ok(invalid_redirect_response(
-                    request.request_id.clone(),
-                    "Redirect response missing non-empty redirect_to_agent_id".to_string(),
-                ));
-            };
-
-            if visited_agents.contains(target_agent) {
-                return Ok(invalid_redirect_response(
-                    request.request_id.clone(),
-                    format!("Redirect loop detected for agent '{}'", target_agent),
-                ));
-            }
-
-            if redirect_hops >= redirect_bound {
-                return Ok(response);
-            }
-
-            request.to_agent = target_agent.to_string();
-            visited_agents.insert(target_agent.to_string());
-            redirect_hops = redirect_hops.saturating_add(1);
-            continue;
+            return Ok(response);
         }
 
         if retry_index >= max_retries_on_overloaded {
@@ -207,16 +161,7 @@ where
         let wait_ms = next_retry_wait_ms(&response, retry_index, &policy, &mut rand_uniform_fn);
         retry_index = retry_index.saturating_add(1);
 
-        let budget_ref = request
-            .budget
-            .as_ref()
-            .expect("delegate_to_swarm always assigns request budget");
-        let remaining_deadline_ms = budget_ref.deadline_epoch_ms.saturating_sub(end_ms);
-        let remaining_wall_time_ms = budget_ref.wall_time_remaining_ms;
-        if wait_ms == 0
-            || wait_ms > remaining_deadline_ms
-            || remaining_wall_time_ms.is_some_and(|remaining| wait_ms > remaining)
-        {
+        if !can_wait(request_budget(&request), wait_ms, end_ms) {
             return Ok(response);
         }
 
@@ -227,6 +172,66 @@ where
             deduct_wall_time(budget, after_sleep_ms.saturating_sub(before_sleep_ms));
         }
     }
+}
+
+fn request_budget(request: &HandoffRequest) -> &BudgetEnvelope {
+    request
+        .budget
+        .as_ref()
+        .expect("delegate_to_swarm always assigns request budget")
+}
+
+fn budget_exhausted(budget: &BudgetEnvelope, now_ms: u64) -> bool {
+    now_ms > budget.deadline_epoch_ms || budget.wall_time_remaining_ms == Some(0)
+}
+
+fn can_wait(budget: &BudgetEnvelope, wait_ms: u64, now_ms: u64) -> bool {
+    wait_ms > 0
+        && wait_ms <= budget.deadline_epoch_ms.saturating_sub(now_ms)
+        && !budget
+            .wall_time_remaining_ms
+            .is_some_and(|remaining| wait_ms > remaining)
+}
+
+/// Point the request at the redirect target.
+///
+/// Returns the response to give the caller when the redirect cannot be
+/// followed, or `None` when the request should be sent again.
+fn follow_redirect(
+    request: &mut HandoffRequest,
+    response: HandoffResponse,
+    policy: &SwarmDelegationPolicy,
+    visited_agents: &mut HashSet<String>,
+) -> Option<HandoffResponse> {
+    if !policy.allow_spillover_routing {
+        return Some(response);
+    }
+    let target_agent = response
+        .redirect_to_agent_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if target_agent.is_empty() {
+        return Some(invalid_redirect_response(
+            request.request_id.clone(),
+            "Redirect response missing non-empty redirect_to_agent_id".to_string(),
+        ));
+    }
+    if visited_agents.contains(&target_agent) {
+        return Some(invalid_redirect_response(
+            request.request_id.clone(),
+            format!("Redirect loop detected for agent '{}'", target_agent),
+        ));
+    }
+    // The first visited agent is the original target, not a redirect.
+    let redirect_hops = visited_agents.len() - 1;
+    if redirect_hops >= effective_max_redirects(policy) as usize {
+        return Some(response);
+    }
+    request.to_agent = target_agent.clone();
+    visited_agents.insert(target_agent);
+    None
 }
 
 fn build_request(options: DelegateToSwarmOptions, policy: SwarmDelegationPolicy) -> HandoffRequest {

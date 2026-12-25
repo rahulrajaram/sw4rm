@@ -113,8 +113,8 @@ REJECTED_ENVELOPE = 5  # avoid collision with AckStage.REJECTED
 FAILED_ENVELOPE = 6  # avoid collision with AckStage.FAILED
 TIMED_OUT_ENVELOPE = 7  # avoid collision with AckStage.TIMED_OUT
 
-# Backwards compatibility aliases for old names (CREATED/PENDING/RUNNING)
-CREATED = SENT
+# Backwards compatibility aliases for old names (PENDING/RUNNING).
+# There is no CREATED envelope state: fresh envelopes are SENT (state 1).
 PENDING = RECEIVED_ENVELOPE
 RUNNING_ENVELOPE = READ_ENVELOPE
 
@@ -128,12 +128,23 @@ ENV_REGISTRY_ADDR = "SW4RM_REGISTRY_ADDR"
 
 # Default host:port for local development
 # Router: 50051, Registry: 50052 (matches actual service implementations)
-DEFAULT_ROUTER_ADDR = "http://localhost:50051"
-DEFAULT_REGISTRY_ADDR = "http://localhost:50052"
+DEFAULT_ROUTER_ADDR = "localhost:50051"
+DEFAULT_REGISTRY_ADDR = "localhost:50052"
 
 # Ack and dedup defaults
 DEFAULT_ACK_TIMEOUT_MS = 10000
 DEDUP_WINDOW_S = 3600
+
+
+def plaintext_target(address: str) -> str:
+    """Turn an ``http://host:port`` address into the ``host:port`` gRPC needs.
+
+    The environment variables are shared with SDKs that use the URL form.
+    ``https://`` is kept, so that asking for TLS never ends in plaintext.
+    """
+    if address.lower().startswith("http://"):
+        return address[len("http://"):].rstrip("/")
+    return address
 
 
 def get_default_router_addr() -> str:
@@ -141,7 +152,7 @@ def get_default_router_addr() -> str:
 
     Uses ``SW4RM_ROUTER_ADDR`` if set, otherwise ``DEFAULT_ROUTER_ADDR``.
     """
-    return os.getenv(ENV_ROUTER_ADDR, DEFAULT_ROUTER_ADDR)
+    return plaintext_target(os.getenv(ENV_ROUTER_ADDR, DEFAULT_ROUTER_ADDR))
 
 
 def get_default_registry_addr() -> str:
@@ -149,4 +160,4 @@ def get_default_registry_addr() -> str:
 
     Uses ``SW4RM_REGISTRY_ADDR`` if set, otherwise ``DEFAULT_REGISTRY_ADDR``.
     """
-    return os.getenv(ENV_REGISTRY_ADDR, DEFAULT_REGISTRY_ADDR)
+    return plaintext_target(os.getenv(ENV_REGISTRY_ADDR, DEFAULT_REGISTRY_ADDR))

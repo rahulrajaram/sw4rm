@@ -16,7 +16,7 @@ services:
     networks:
       - sw4rm-python
     healthcheck:
-      test: ["CMD", "python", "-c", "import grpc; grpc.insecure_channel('localhost:50052').channel_ready().result(timeout=1.0)"]
+      test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:50052')).result(timeout=2)"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -38,7 +38,7 @@ services:
     networks:
       - sw4rm-python
     healthcheck:
-      test: ["CMD", "python", "-c", "import grpc; grpc.insecure_channel('localhost:50051').channel_ready().result(timeout=1.0)"]
+      test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:50051')).result(timeout=2)"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -52,6 +52,13 @@ services:
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9102"
+      ROUTER_HOST: router
+      REGISTRY_HOST: registry
+    depends_on:
+      registry:
+        condition: service_healthy
+      router:
+        condition: service_healthy
     ports:
       - "50053:50053"
       - "9102:9102"
@@ -60,7 +67,7 @@ services:
     networks:
       - sw4rm-python
     healthcheck:
-      test: ["CMD", "python", "-c", "import grpc; grpc.insecure_channel('localhost:50053').channel_ready().result(timeout=1.0)"]
+      test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:50053')).result(timeout=2)"]
       interval: 10s
       timeout: 5s
       retries: 3

@@ -2,7 +2,7 @@ use crate::constants::*;
 use crate::persistence::{JsonFilePersistence, PersistenceBackend, PersistentActivityRecord};
 use crate::{Error, Result};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 /// Activity record for tracking message flow
@@ -184,7 +184,41 @@ struct PersistentActivityBufferInner {
     order: Vec<String>,
     max_items: usize,
     persistence: Box<dyn PersistenceBackend>,
-    dirty: bool,
+    /// What the next save has to store.
+    unsaved: Unsaved,
+    evict_finished: bool,
+}
+
+/// Changes since the last save. `changed` lists IDs in the order to store them.
+#[derive(Default)]
+struct Unsaved {
+    changed: Vec<String>,
+    /// The same IDs as `changed`, to look one up without a scan.
+    pending: HashSet<String>,
+    removed: HashSet<String>,
+}
+
+impl Unsaved {
+    fn change(&mut self, id: &str) {
+        if self.pending.insert(id.to_string()) {
+            self.changed.push(id.to_string());
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.pending.remove(id) {
+            self.changed.retain(|changed| changed != id);
+        }
+        self.removed.insert(id.to_string());
+    }
+}
+
+/// Whether an ACK stage is final, so the record needs no further ACK activity.
+pub(crate) fn is_final_stage(stage: i32) -> bool {
+    matches!(
+        stage,
+        ack_stage::FULFILLED | ack_stage::REJECTED | ack_stage::FAILED | ack_stage::TIMED_OUT
+    )
 }
 
 impl PersistentActivityBuffer {
@@ -196,7 +230,8 @@ impl PersistentActivityBuffer {
             order: Vec::new(),
             max_items,
             persistence,
-            dirty: false,
+            unsaved: Unsaved::default(),
+            evict_finished: false,
         };
 
         // Load existing data
@@ -207,45 +242,36 @@ impl PersistentActivityBuffer {
         })
     }
 
-    pub fn record_incoming(&self, envelope: serde_json::Value) -> Result<PersistentActivityRecord> {
-        let mut inner = self
-            .inner
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
-
-        if inner.order.len() >= inner.max_items {
-            return Err(Error::BufferFull {
-                current: inner.order.len(),
-                max: inner.max_items,
-            });
+    /// Make room when full by dropping the oldest finished records.
+    ///
+    /// Finished means fulfilled, rejected, failed or timed out. Unfinished
+    /// records are never dropped: if only those remain, recording still returns
+    /// [`Error::BufferFull`]. A late ACK for a dropped record matches nothing.
+    /// Without this option a full buffer rejects every new record.
+    pub fn with_finished_eviction(self) -> Self {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.evict_finished = true;
         }
+        self
+    }
 
-        let message_id = envelope
-            .get("message_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::InvalidEnvelope("Missing message_id".to_string()))?
-            .to_string();
-
-        let record = PersistentActivityRecord::new(message_id.clone(), "in".to_string(), envelope);
-        inner.by_id.insert(message_id.clone(), record.clone());
-        inner.order.push(message_id);
-        inner.dirty = true;
-
-        Ok(record)
+    pub fn record_incoming(&self, envelope: serde_json::Value) -> Result<PersistentActivityRecord> {
+        self.record("in", envelope)
     }
 
     pub fn record_outgoing(&self, envelope: serde_json::Value) -> Result<PersistentActivityRecord> {
+        self.record("out", envelope)
+    }
+
+    fn record(
+        &self,
+        direction: &str,
+        envelope: serde_json::Value,
+    ) -> Result<PersistentActivityRecord> {
         let mut inner = self
             .inner
             .write()
             .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
-
-        if inner.order.len() >= inner.max_items {
-            return Err(Error::BufferFull {
-                current: inner.order.len(),
-                max: inner.max_items,
-            });
-        }
 
         let message_id = envelope
             .get("message_id")
@@ -253,10 +279,13 @@ impl PersistentActivityBuffer {
             .ok_or_else(|| Error::InvalidEnvelope("Missing message_id".to_string()))?
             .to_string();
 
-        let record = PersistentActivityRecord::new(message_id.clone(), "out".to_string(), envelope);
+        inner.make_room_for(&message_id)?;
+
+        let record =
+            PersistentActivityRecord::new(message_id.clone(), direction.to_string(), envelope);
         inner.by_id.insert(message_id.clone(), record.clone());
+        inner.unsaved.change(&message_id);
         inner.order.push(message_id);
-        inner.dirty = true;
 
         Ok(record)
     }
@@ -292,11 +321,7 @@ impl PersistentActivityBuffer {
 
             record.ack(stage, error_code, note);
             let result = record.clone();
-
-            // Release the mutable borrow before accessing inner.dirty
-            let _ = record;
-            inner.dirty = true;
-
+            inner.unsaved.change(&target);
             Ok(Some(result))
         } else {
             Ok(None)
@@ -377,7 +402,7 @@ impl PersistentActivityBuffer {
         inner.by_id.clear();
         inner.order.clear();
         inner.persistence.clear()?;
-        inner.dirty = false;
+        inner.unsaved = Unsaved::default();
         Ok(())
     }
 
@@ -395,35 +420,77 @@ impl PersistentActivityBuffer {
 
 impl PersistentActivityBufferInner {
     fn load_from_persistence(&mut self) -> Result<()> {
-        match self.persistence.load_records() {
-            Ok((records_data, order)) => {
-                self.by_id = records_data;
-                self.order = order;
-                // Truncate to max_items if persisted data exceeds capacity
-                while self.order.len() > self.max_items {
-                    let oldest = self.order.remove(0);
-                    self.by_id.remove(&oldest);
-                }
-                tracing::info!("Loaded {} records from persistence", self.by_id.len());
-                Ok(())
-            }
-            Err(e) => {
-                tracing::warn!("Failed to load from persistence: {}", e);
-                self.by_id.clear();
-                self.order.clear();
-                Ok(())
+        let (records_data, order) = self.persistence.load_records()?;
+        self.by_id = records_data;
+        // Older snapshots can list a redelivered message more than once. Its
+        // latest place counts, as it does for a redelivery.
+        let mut seen = HashSet::new();
+        self.order = order
+            .into_iter()
+            .rev()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        self.order.reverse();
+        // Trim to capacity, keeping every unfinished record even if that leaves
+        // the buffer over its limit.
+        while self.order.len() > self.max_items && self.drop_oldest_finished() {}
+        tracing::info!("Loaded {} records from persistence", self.by_id.len());
+        Ok(())
+    }
+
+    /// Reserve a slot for `message_id`. A redelivered message replaces its
+    /// earlier record, so it needs no extra slot.
+    fn make_room_for(&mut self, message_id: &str) -> Result<()> {
+        if self.by_id.contains_key(message_id) {
+            self.order.retain(|id| id != message_id);
+            self.unsaved.remove(message_id);
+            return Ok(());
+        }
+        while self.order.len() >= self.max_items {
+            if !(self.evict_finished && self.drop_oldest_finished()) {
+                return Err(Error::BufferFull {
+                    current: self.order.len(),
+                    max: self.max_items,
+                });
             }
         }
+        Ok(())
+    }
+
+    /// Drop the oldest finished record. Returns false if there is none.
+    fn drop_oldest_finished(&mut self) -> bool {
+        let oldest = self.order.iter().position(|id| {
+            self.by_id
+                .get(id)
+                .is_some_and(|record| is_final_stage(record.ack_stage))
+        });
+        let Some(index) = oldest else {
+            return false;
+        };
+        let id = self.order.remove(index);
+        self.by_id.remove(&id);
+        self.unsaved.remove(&id);
+        tracing::debug!("Dropped finished activity record {} to make room", id);
+        true
     }
 
     fn save_to_persistence(&mut self) -> Result<()> {
-        if !self.dirty {
+        if self.unsaved.changed.is_empty() && self.unsaved.removed.is_empty() {
             return Ok(());
         }
 
-        self.persistence
-            .save_records(self.by_id.clone(), self.order.clone())?;
-        self.dirty = false;
+        let changed: Vec<_> = self
+            .unsaved
+            .changed
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .collect();
+        let removed: Vec<_> = self.unsaved.removed.iter().cloned().collect();
+        if !self.persistence.save_changes(&changed, &removed)? {
+            self.persistence
+                .save_records(self.by_id.clone(), self.order.clone())?;
+        }
+        self.unsaved = Unsaved::default();
         Ok(())
     }
 }
@@ -511,6 +578,7 @@ mod tests {
     #[test]
     fn test_persistent_activity_buffer_creation() {
         let temp_file = NamedTempFile::new().unwrap();
+        std::fs::remove_file(temp_file.path()).unwrap();
         let persistence = Box::new(JsonFilePersistence::new(temp_file.path()));
 
         let buffer = PersistentActivityBuffer::new(50, Some(persistence));
@@ -575,5 +643,114 @@ mod tests {
 
         let ack_result = buffer.ack(&ack_for_missing);
         assert!(ack_result.is_none());
+    }
+
+    const DONE: i32 = constants::ack_stage::FULFILLED;
+
+    fn persistent(path: &std::path::Path, max_items: usize) -> PersistentActivityBuffer {
+        PersistentActivityBuffer::new(max_items, Some(Box::new(JsonFilePersistence::new(path))))
+            .unwrap()
+    }
+
+    fn record_in(buffer: &PersistentActivityBuffer, id: &str) -> Result<PersistentActivityRecord> {
+        buffer.record_incoming(json!({"message_id": id}))
+    }
+
+    fn finish(buffer: &PersistentActivityBuffer, id: &str, stage: i32) {
+        buffer
+            .ack(&json!({"ack_for_message_id": id, "ack_stage": stage}))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn ids(buffer: &PersistentActivityBuffer) -> Vec<String> {
+        let mut records = buffer.recent(usize::MAX).unwrap();
+        records.reverse();
+        records.into_iter().map(|r| r.message_id).collect()
+    }
+
+    #[test]
+    fn eviction_drops_oldest_finished_and_never_unfinished() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = persistent(&dir.path().join("a.json"), 3).with_finished_eviction();
+        for id in ["a", "b", "c"] {
+            record_in(&buffer, id).unwrap();
+        }
+        finish(&buffer, "b", DONE);
+        finish(&buffer, "c", constants::ack_stage::READ);
+
+        record_in(&buffer, "d").unwrap();
+        assert_eq!(ids(&buffer), ["a", "c", "d"]);
+
+        assert!(matches!(
+            record_in(&buffer, "e"),
+            Err(Error::BufferFull { current: 3, max: 3 })
+        ));
+        assert_eq!(ids(&buffer), ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn full_buffer_rejects_finished_records_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = persistent(&dir.path().join("a.json"), 1);
+        record_in(&buffer, "a").unwrap();
+        finish(&buffer, "a", DONE);
+        assert!(matches!(
+            record_in(&buffer, "b"),
+            Err(Error::BufferFull { .. })
+        ));
+    }
+
+    #[test]
+    fn redelivered_message_reuses_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = persistent(&dir.path().join("a.json"), 2);
+        for id in ["a", "b", "a"] {
+            record_in(&buffer, id).unwrap();
+        }
+        assert_eq!(ids(&buffer), ["b", "a"]);
+    }
+
+    #[test]
+    fn loading_into_a_smaller_buffer_keeps_unfinished_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.json");
+        let buffer = persistent(&path, 4);
+        for id in ["a", "b", "c", "d"] {
+            record_in(&buffer, id).unwrap();
+        }
+        finish(&buffer, "c", DONE);
+        buffer.flush().unwrap();
+        drop(buffer);
+
+        assert_eq!(ids(&persistent(&path, 2)), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn repeated_ids_in_a_saved_order_keep_the_latest_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        let record = |id: &str| {
+            let mut record =
+                PersistentActivityRecord::new(id.to_string(), "in".to_string(), json!({}));
+            record.ack_stage = constants::ack_stage::FULFILLED;
+            record
+        };
+        let saved = json!({
+            "records": {"a": record("a"), "b": record("b")},
+            "order": ["a", "b", "a"],
+            "version": "1.0",
+        });
+        std::fs::write(&path, saved.to_string()).unwrap();
+
+        let open = |capacity| {
+            let store = Box::new(JsonFilePersistence::new(&path));
+            let buffer = PersistentActivityBuffer::new(capacity, Some(store)).unwrap();
+            let recent = buffer.recent(10).unwrap();
+            recent.into_iter().map(|r| r.message_id).collect::<Vec<_>>()
+        };
+        assert_eq!(open(10), ["a", "b"]);
+        // The older message is the one dropped to fit a smaller buffer.
+        assert_eq!(open(1), ["a"]);
     }
 }

@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional, Iterable, ContextManager
 import contextlib
+import threading
+
+from ..state_transitions import _VALID_TRANSITIONS
 
 
 # ---------------------------------------------------------------------------
@@ -127,29 +130,8 @@ class Agent:
         True
     """
 
-    # Valid state transitions as defined in spec section 8
-    # Maps current state -> set of valid target states
-    _VALID_TRANSITIONS: dict[int, set[int]] = {
-        AgentState.INITIALIZING: {AgentState.RUNNABLE},
-        AgentState.RUNNABLE: {AgentState.SCHEDULED},
-        AgentState.SCHEDULED: {AgentState.RUNNING},
-        AgentState.RUNNING: {
-            AgentState.WAITING,
-            AgentState.WAITING_RESOURCES,
-            AgentState.SUSPENDED,
-            AgentState.COMPLETED,
-            AgentState.FAILED,
-            AgentState.SHUTTING_DOWN,
-        },
-        AgentState.WAITING: {AgentState.RUNNING},
-        AgentState.WAITING_RESOURCES: {AgentState.RUNNING},
-        AgentState.SUSPENDED: {AgentState.RESUMED},
-        AgentState.RESUMED: {AgentState.RUNNING},
-        AgentState.COMPLETED: set(),  # Terminal state
-        AgentState.FAILED: {AgentState.RECOVERING},
-        AgentState.RECOVERING: {AgentState.RUNNABLE, AgentState.FAILED},
-        AgentState.SHUTTING_DOWN: {AgentState.FAILED},  # On timeout
-    }
+    # Current state -> valid target states (spec section 8)
+    _VALID_TRANSITIONS: dict[int, set[int]] = _VALID_TRANSITIONS
 
     def __init__(self, agent_id: str, name: str) -> None:
         """Initialize the agent.
@@ -161,6 +143,8 @@ class Agent:
         self.agent_id = agent_id
         self.name = name
         self._preemption = PreemptionState()
+        self._sections = 0  # open non_preemptible() blocks
+        self._sections_lock = threading.Lock()
         self._state: int = AgentState.INITIALIZING
         self._current_task_id: Optional[str] = None
         self._failure_reason: Optional[str] = None
@@ -461,8 +445,8 @@ class Agent:
     def complete(self) -> None:
         """Transition from RUNNING to COMPLETED.
 
-        Call this when the agent has successfully finished its task.
-        COMPLETED is a terminal state.
+        Call this when the agent has successfully finished its task. Clean up
+        and report the result, then call ready() to take the next one.
 
         Raises:
             StateTransitionError: If not in RUNNING state.
@@ -470,12 +454,25 @@ class Agent:
         self._transition_to(AgentState.COMPLETED)
         self._current_task_id = None
 
+    def ready(self) -> None:
+        """Transition from COMPLETED to RUNNABLE.
+
+        Call this after cleaning up and reporting the result of a completed
+        task. A preemption request for that task is dropped.
+
+        Raises:
+            StateTransitionError: If not in COMPLETED state.
+        """
+        if self._state != AgentState.COMPLETED:
+            raise StateTransitionError(self._state, AgentState.RUNNABLE)
+        self._preemption = PreemptionState()
+        self._transition_to(AgentState.RUNNABLE)
+
     def fail(self, reason: str) -> None:
         """Transition to FAILED state.
 
-        This transition is allowed from any non-terminal state where
-        failure makes sense. The transition matrix restricts which
-        states can transition to FAILED.
+        Valid from RUNNING, RECOVERING and SHUTTING_DOWN, and after a timeout in
+        INITIALIZING, WAITING_RESOURCES or SUSPENDED.
 
         Args:
             reason: Description of why the agent failed.
@@ -485,8 +482,6 @@ class Agent:
                 from the current state.
         """
         self._failure_reason = reason
-        # Special handling: fail can be called from RUNNING, SHUTTING_DOWN,
-        # or RECOVERING (on recovery failure)
         # We need to check if FAILED is a valid target from current state
         valid_targets = self._VALID_TRANSITIONS.get(self._state, set())
         if AgentState.FAILED not in valid_targets:
@@ -498,14 +493,14 @@ class Agent:
         self._transition_to(AgentState.FAILED)
 
     def shutdown(self) -> None:
-        """Transition from RUNNING to SHUTTING_DOWN.
+        """Transition from RUNNING or RECOVERING to SHUTTING_DOWN.
 
-        Call this to initiate a graceful shutdown. The agent should
-        complete any critical operations and then transition to
-        either COMPLETED or FAILED.
+        Call this to initiate a graceful shutdown, or to give up on a recovery.
+        The agent should complete any critical operations and then stop. The
+        only later transition is to FAILED, if the grace period runs out.
 
         Raises:
-            StateTransitionError: If not in RUNNING state.
+            StateTransitionError: If not in RUNNING or RECOVERING state.
         """
         self.on_shutdown()
         self._transition_to(AgentState.SHUTTING_DOWN)
@@ -563,16 +558,19 @@ class Agent:
         check if preemption has been requested.
 
         Returns:
-            True if preemption is requested, False otherwise.
+            True if preemption is requested and no non_preemptible() block is
+            open, False otherwise.
         """
-        return self._preemption.requested
+        return self._preemption.requested and self._sections == 0
 
     @contextlib.contextmanager
     def non_preemptible(self, *, deadline_ms: Optional[int] = None) -> ContextManager[None]:
         """Context manager for critical sections that should not be preempted.
 
         While inside this context, safe_point() will return False even if
-        preemption has been requested. Note that the scheduler may still
+        preemption has been requested. A request made before or during the
+        block takes effect when the outermost block ends, also if it ends with
+        an exception. Note that the scheduler may still
         enforce a hard kill externally after the deadline.
 
         Args:
@@ -587,14 +585,13 @@ class Agent:
             ...     # Critical operation that must complete
             ...     perform_critical_operation()
         """
-        prev = self._preemption.requested
+        with self._sections_lock:
+            self._sections += 1
         try:
-            # Mask preemption inside critical section (cooperative model)
-            self._preemption.requested = False
             yield
         finally:
-            # Restore request flag; scheduler may still enforce hard kill externally
-            self._preemption.requested = prev
+            with self._sections_lock:
+                self._sections -= 1
 
     # -------------------------------------------------------------------------
     # Utility methods
@@ -614,9 +611,10 @@ class Agent:
         """Check if the agent is in a terminal state.
 
         Returns:
-            True if in COMPLETED or FAILED state with no valid transitions.
+            True if no transition leads out of the current state. No state in
+            the lifecycle is terminal: a completed agent can take another task.
         """
-        return self._state == AgentState.COMPLETED
+        return not self._VALID_TRANSITIONS.get(self._state)
 
     def can_transition_to(self, target_state: int) -> bool:
         """Check if a transition to the target state is valid.

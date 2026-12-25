@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 import textwrap
 from pathlib import Path
@@ -10,6 +11,12 @@ from sw4rm.protos import common_pb2
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CODEC_PATH = REPO_ROOT / "sdks" / "cl_sdk" / "src" / "transport" / "protobuf-codec.lisp"
+CL_TEST_DIR = REPO_ROOT / "sdks" / "cl_sdk" / "test"
+
+if str(CL_TEST_DIR) not in sys.path:
+    sys.path.insert(0, str(CL_TEST_DIR))
+
+from sbcl_command import sbcl_command  # noqa: E402
 
 
 def _run_sbcl_script(script_body: str) -> subprocess.CompletedProcess[str]:
@@ -41,7 +48,7 @@ def _run_sbcl_script(script_body: str) -> subprocess.CompletedProcess[str]:
         script_path = Path(handle.name)
 
     return subprocess.run(
-        ["sbcl", "--script", str(script_path)],
+        [*sbcl_command(), "--script", str(script_path)],
         capture_output=True,
         text=True,
         check=False,
@@ -65,6 +72,7 @@ def test_cl_encode_python_decode_envelope_roundtrip() -> None:
                           :worktree-id "wt-a"
                           :hlc-timestamp "HLC:1700000000000:0:test"
                           :ttl-ms 15000
+                          :timestamp '(:seconds -1 :nanos 125)
                           :payload payload
                           :state 1
                           :parent-correlation-id "parent-cl"))
@@ -95,6 +103,8 @@ def test_cl_encode_python_decode_envelope_roundtrip() -> None:
     assert envelope.payload == b"\x0a\x14\x1e"
     assert envelope.state == 1
     assert envelope.parent_correlation_id == "parent-cl"
+    assert envelope.timestamp.seconds == -1
+    assert envelope.timestamp.nanos == 125
 
 
 def test_python_encode_cl_decode_envelope_roundtrip() -> None:
@@ -115,6 +125,7 @@ def test_python_encode_cl_decode_envelope_roundtrip() -> None:
         payload=b"\x01\x02\x03\x04",
         state=2,
         parent_correlation_id="parent-py",
+        timestamp={"seconds": -1, "nanos": 125},
     )
     envelope_hex = envelope.SerializeToString().hex().upper()
 
@@ -150,6 +161,7 @@ def test_python_encode_cl_decode_envelope_roundtrip() -> None:
             (assert-equal (getf decoded :ttl-ms) 32000 "ttl-ms")
             (assert-equal (getf decoded :state) 2 "state")
             (assert-equal (getf decoded :parent-correlation-id) "parent-py" "parent-correlation-id")
+            (assert-equal (getf decoded :timestamp) '(:seconds -1 :nanos 125) "timestamp")
             (unless (equalp payload #(1 2 3 4))
               (error "Mismatch payload: expected #(1 2 3 4) got ~S" payload))))
         """

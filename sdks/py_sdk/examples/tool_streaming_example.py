@@ -11,7 +11,7 @@ This example demonstrates:
 Prerequisites:
   - Generate protobuf stubs: `make protos`
   - Install deps: `python -m pip install -e ".[dev]"`
-  - Optional: Running Tool service on localhost:50054
+  - Optional: Running Tool service on localhost:50056
 
 Run:
   python examples/tool_streaming_example.py
@@ -636,7 +636,7 @@ To use the real ToolClient with a running Tool service:
     from sw4rm.clients.tool import ToolClient
 
     # Connect to tool service
-    channel = grpc.insecure_channel("localhost:50054")
+    channel = grpc.insecure_channel("localhost:50056")
     client = ToolClient(channel)
 
     # Execute streaming tool call

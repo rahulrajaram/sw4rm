@@ -25,6 +25,7 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
+import { parseSseObject, postJson, readSseData, type JsonObject } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
@@ -162,77 +163,22 @@ export class GroqClient implements LlmClient {
    * @returns LlmResponse with generated content and metadata.
    */
   async query(prompt: string, opts?: QueryOptions): Promise<LlmResponse> {
-    const useModel = opts?.model ?? this.defaultModel;
-    const maxTokens = opts?.maxTokens ?? 4096;
-    const temperature = opts?.temperature ?? 1.0;
-    const systemPrompt = opts?.systemPrompt;
-
-    const estimated = this.estimateTokens(prompt, systemPrompt);
-    await this.rateLimiter.acquire(estimated);
-
-    const body = {
-      model: useModel,
-      messages: this.buildMessages(prompt, systemPrompt),
-      max_tokens: maxTokens,
-      temperature,
-    };
-
-    let response: Response;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      response = await fetch(BASE_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new LlmTimeoutError(`Groq request timed out after ${this.timeoutMs}ms`);
-      }
-      throw new LlmError(`Groq network error: ${String(err)}`);
-    }
-
-    if (!response.ok) {
-      let errorBody: Record<string, unknown> | null = null;
-      let errorMessage = response.statusText;
-      try {
-        errorBody = (await response.json()) as Record<string, unknown>;
-        const errorObj = errorBody?.['error'] as Record<string, unknown> | undefined;
-        errorMessage = (errorObj?.['message'] as string) ?? errorMessage;
-      } catch {
-        // Could not parse error body
-      }
-      throw this.mapError(response.status, errorBody, errorMessage);
-    }
-
-    const data = (await response.json()) as Record<string, unknown>;
+    const response = await this.send(prompt, opts);
+    const data = (await response.json()) as JsonObject;
     this.rateLimiter.recordSuccess();
 
     // Parse OpenAI-compatible response
-    const choices = data['choices'] as Array<Record<string, unknown>> | undefined;
-    const firstChoice = choices?.[0];
-    const messageObj = firstChoice?.['message'] as Record<string, unknown> | undefined;
-    const content = (messageObj?.['content'] as string) ?? '';
-
-    const usageObj = data['usage'] as Record<string, unknown> | undefined;
-    let usage: { input_tokens: number; output_tokens: number } | undefined;
-    if (usageObj) {
-      usage = {
-        input_tokens: (usageObj['prompt_tokens'] as number) ?? 0,
-        output_tokens: (usageObj['completion_tokens'] as number) ?? 0,
-      };
-    }
-
+    const message = firstChoice(data)?.['message'] as JsonObject | undefined;
+    const usage = data['usage'] as JsonObject | undefined;
     return {
-      content,
-      model: (data['model'] as string) ?? useModel,
-      usage,
+      content: (message?.['content'] as string) ?? '',
+      model: (data['model'] as string) ?? opts?.model ?? this.defaultModel,
+      usage: usage
+        ? {
+            input_tokens: (usage['prompt_tokens'] as number) ?? 0,
+            output_tokens: (usage['completion_tokens'] as number) ?? 0,
+          }
+        : undefined,
     };
   }
 
@@ -246,99 +192,43 @@ export class GroqClient implements LlmClient {
    * @yields Text chunks as they arrive from the API.
    */
   async *streamQuery(prompt: string, opts?: QueryOptions): AsyncGenerator<string> {
-    const useModel = opts?.model ?? this.defaultModel;
-    const maxTokens = opts?.maxTokens ?? 4096;
-    const temperature = opts?.temperature ?? 1.0;
-    const systemPrompt = opts?.systemPrompt;
-
-    const estimated = this.estimateTokens(prompt, systemPrompt);
-    await this.rateLimiter.acquire(estimated);
-
-    const body = {
-      model: useModel,
-      messages: this.buildMessages(prompt, systemPrompt),
-      max_tokens: maxTokens,
-      temperature,
-      stream: true,
-    };
-
-    let response: Response;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      response = await fetch(BASE_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new LlmTimeoutError(`Groq request timed out after ${this.timeoutMs}ms`);
-      }
-      throw new LlmError(`Groq network error: ${String(err)}`);
+    const response = await this.send(prompt, opts, { stream: true });
+    for await (const payload of readSseData(response, 'Groq')) {
+      if (payload === '[DONE]') break;
+      const chunk = parseSseObject(payload);
+      const delta = chunk && (firstChoice(chunk)?.['delta'] as JsonObject | undefined);
+      const content = delta?.['content'] as string | undefined;
+      if (content) yield content;
     }
-
-    if (!response.ok) {
-      let errorBody: Record<string, unknown> | null = null;
-      let errorMessage = response.statusText;
-      try {
-        errorBody = (await response.json()) as Record<string, unknown>;
-        const errorObj = errorBody?.['error'] as Record<string, unknown> | undefined;
-        errorMessage = (errorObj?.['message'] as string) ?? errorMessage;
-      } catch {
-        // Could not parse error body
-      }
-      throw this.mapError(response.status, errorBody, errorMessage);
-    }
-
-    if (!response.body) {
-      throw new LlmError('Groq streaming response has no body');
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let streamCompleted = false;
-
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const payload = trimmed.slice(6);
-          if (payload === '[DONE]') {
-            streamCompleted = true;
-            return;
-          }
-
-          try {
-            const chunk = JSON.parse(payload) as Record<string, unknown>;
-            const choices = chunk['choices'] as Array<Record<string, unknown>> | undefined;
-            const delta = choices?.[0]?.['delta'] as Record<string, unknown> | undefined;
-            const content = delta?.['content'] as string | undefined;
-            if (content) yield content;
-          } catch {
-            // Skip malformed SSE chunks
-          }
-        }
-      }
-      // Stream ended naturally (reader done without [DONE] sentinel)
-      streamCompleted = true;
-    } finally {
-      reader.releaseLock();
-      if (streamCompleted) this.rateLimiter.recordSuccess();
-    }
+    this.rateLimiter.recordSuccess();
   }
+
+  /** Wait for rate-limit budget, then send one chat completion request. */
+  private async send(
+    prompt: string,
+    opts?: QueryOptions,
+    extra: JsonObject = {},
+  ): Promise<Response> {
+    const systemPrompt = opts?.systemPrompt;
+    await this.rateLimiter.acquire(this.estimateTokens(prompt, systemPrompt));
+    return postJson({
+      provider: 'Groq',
+      url: BASE_URL,
+      headers: { Authorization: `Bearer ${this.apiKey}` },
+      body: {
+        model: opts?.model ?? this.defaultModel,
+        messages: this.buildMessages(prompt, systemPrompt),
+        max_tokens: opts?.maxTokens ?? 4096,
+        temperature: opts?.temperature ?? 1.0,
+        ...extra,
+      },
+      timeoutMs: this.timeoutMs,
+      mapError: (status, body, message) => this.mapError(status, body, message),
+    });
+  }
+}
+
+function firstChoice(data: JsonObject): JsonObject | undefined {
+  const choices = data['choices'] as JsonObject[] | undefined;
+  return choices?.[0];
 }

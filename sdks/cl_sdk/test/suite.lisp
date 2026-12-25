@@ -20,6 +20,19 @@
 (def-suite sw4rm-suite :description "SW4RM CL SDK tests")
 (in-suite sw4rm-suite)
 
+(defmacro with-stubs (bindings &body body)
+  "Run BODY with each (NAME FUNCTION) in BINDINGS replacing a global function."
+  (let ((saved (loop for nil in bindings collect (gensym "SAVED"))))
+    `(let ,(loop for (name) in bindings for variable in saved
+                 collect `(,variable (symbol-function ',name)))
+       (unwind-protect
+            (progn
+              ,@(loop for (name function) in bindings
+                      collect `(setf (symbol-function ',name) ,function))
+              ,@body)
+         ,@(loop for (name) in bindings for variable in saved
+                 collect `(setf (symbol-function ',name) ,variable))))))
+
 
 ;;; =======================================================================
 ;;;  1. Constants Parity
@@ -305,6 +318,239 @@
 (test default-deduplication-window
   "Default deduplication window must be 3600 seconds (per spec S11.2)."
   (is (= 3600 sw4rm-sdk::*default-deduplication-window-seconds*)))
+
+;;; =======================================================================
+;;;  1b. Quorum Policy (SW4-001)
+;;; =======================================================================
+
+(def-suite quorum-policy-suite :description "Quorum policy parity tests"
+  :in sw4rm-suite)
+(in-suite quorum-policy-suite)
+
+(test quorum-default-is-majority-fail-closed
+  "The default policy matches the Python/Elixir runtime-neutral contract."
+  (let ((policy (sw4rm-sdk:default-quorum-policy)))
+    (is (typep (sw4rm-sdk:quorum-policy-rule policy)
+               'sw4rm-sdk:minimum-fraction))
+    (is (= 0.5d0 (sw4rm-sdk:minimum-fraction-fraction
+                  (sw4rm-sdk:quorum-policy-rule policy))))
+    (is (eq :fail-closed (sw4rm-sdk:quorum-policy-on-failure policy)))))
+
+(test quorum-fraction-ceils-and-filters-critics
+  "Thresholds ceil and votes from unrequested critics do not count."
+  (let* ((policy (sw4rm-sdk:make-quorum-policy
+                  (sw4rm-sdk:make-minimum-fraction 0.5d0) :fail-closed))
+         (outcome (sw4rm-sdk:evaluate-quorum
+                   '((:critic-id "c1") (:critic-id "outside"))
+                   '("c1" "c2" "c3") policy)))
+    (is (not (sw4rm-sdk:quorum-outcome-met outcome)))
+    (is (= 1 (sw4rm-sdk:quorum-outcome-votes-received outcome)))
+    (is (= 2 (sw4rm-sdk:quorum-outcome-threshold outcome)))))
+
+(test quorum-abstain-action-injects-missing
+  "Fail-with-abstain supplies zero-score abstain records."
+  (let* ((policy (sw4rm-sdk:make-quorum-policy
+                  (sw4rm-sdk:make-minimum-votes 3) :fail-with-abstain))
+         (outcome (sw4rm-sdk:evaluate-quorum
+                   '((:critic-id "c1")) '("c1" "c2" "c3") policy))
+         (action (sw4rm-sdk:quorum-outcome-action outcome))
+         (injected (getf action :injected-votes)))
+    (is (eq :decided-with-abstains (getf action :type)))
+    (is (= 2 (length injected)))
+    (is (every (lambda (vote) (getf vote :abstain)) injected))
+    (is (= 3 (length (getf action :all-votes))))))
+
+(test quorum-shared-vectors
+  "The Lisp quorum evaluator matches quorum_vectors.json."
+  (let* ((path (merge-pathnames
+                #P"../../tests/conformance_vectors/quorum_vectors.json"
+                (asdf:system-source-directory :sw4rm-sdk)))
+         (data (with-open-file (stream path :direction :input)
+                 (json:decode-json stream)))
+         (vectors (%json-array->list (%json-object-get data "vectors"))))
+    (dolist (vector vectors)
+      (let* ((requested (%json-array->list (%json-object-get vector "requested")))
+             (votes (mapcar (lambda (vote)
+                              (list :critic-id (%json-object-get vote "critic_id")))
+                            (%json-array->list (%json-object-get vector "votes"))))
+             (rule-data (%json-object-get vector "rule"))
+             (rule-kind (%json-object-get rule-data "kind"))
+             (rule-value (%json-object-get rule-data "value"))
+             (rule (cond
+                     ((string= rule-kind "minimum_votes")
+                      (sw4rm-sdk:make-minimum-votes rule-value))
+                     ((string= rule-kind "minimum_fraction")
+                      (sw4rm-sdk:make-minimum-fraction rule-value))
+                     ((string= rule-kind "require_all")
+                      (sw4rm-sdk:make-require-all rule-value))))
+             (failure (intern (string-upcase
+                               (substitute #\- #\_ (%json-object-get vector "on_failure")))
+                              :keyword))
+             (result (sw4rm-sdk:evaluate-quorum
+                      votes requested (sw4rm-sdk:make-quorum-policy rule failure)))
+             (expected (%json-object-get vector "expected"))
+             (action (sw4rm-sdk:quorum-outcome-action result)))
+        (is (eql (not (null (%json-object-get expected "met")))
+                 (sw4rm-sdk:quorum-outcome-met result)))
+        (is (= (%json-object-get expected "received")
+               (sw4rm-sdk:quorum-outcome-votes-received result)))
+        (is (= (%json-object-get expected "threshold")
+               (sw4rm-sdk:quorum-outcome-threshold result)))
+        (is (= (%json-object-get expected "all_vote_count")
+               (length (sw4rm-sdk:quorum-outcome-all-votes result))))
+        (is (= (%json-object-get expected "expected")
+               (sw4rm-sdk:quorum-outcome-votes-expected result)))
+        (is (string= (%json-object-get expected "action")
+                     (if action
+                         (string-downcase
+                          (substitute #\_ #\- (symbol-name (getf action :type))))
+                         "none")))
+        (is (equal (%json-array->list (%json-object-get expected "injected"))
+                   (mapcar (lambda (vote) (getf vote :critic-id))
+                           (getf action :injected-votes))))))))
+
+(test quorum-rules-reject-invalid-values
+  "A bad rule or failure action is refused when it is built."
+  (dolist (n '(-1 1.5 2.0 nil "2"))
+    (signals error (sw4rm-sdk:make-minimum-votes n)))
+  (dolist (fraction '(-0.1 -1 nil "0.5" #c(1 1)))
+    (signals error (sw4rm-sdk:make-minimum-fraction fraction)))
+  (signals error (sw4rm-sdk:make-minimum-fraction
+                  (sw4rm-sdk::%u64-to-double-float #x7ff0000000000000)))
+  (signals error (sw4rm-sdk:make-minimum-fraction
+                  (sw4rm-sdk::%u64-to-double-float #x7ff8000000000000)))
+  (dolist (fraction '(0 1/2 0.5 1.5d0))
+    (is (= fraction (sw4rm-sdk:minimum-fraction-fraction
+                     (sw4rm-sdk:make-minimum-fraction fraction)))))
+  (signals error (sw4rm-sdk:make-quorum-policy (sw4rm-sdk:make-minimum-votes 0)
+                                               :fail-closed-typo))
+  (signals error (sw4rm-sdk:make-quorum-policy 2 :fail-closed)))
+
+;;; =======================================================================
+;;;  1d. Score aggregation vectors
+;;; =======================================================================
+
+(def-suite score-aggregation-suite :description "Score summary parity tests"
+  :in sw4rm-suite)
+(in-suite score-aggregation-suite)
+
+(test score-aggregation-shared-vectors
+  "The Lisp score summary matches score_aggregation_vectors.json."
+  (let* ((path (merge-pathnames
+                #P"../../tests/conformance_vectors/score_aggregation_vectors.json"
+                (asdf:system-source-directory :sw4rm-sdk)))
+         (data (with-open-file (stream path :direction :input)
+                 (json:decode-json stream)))
+         (vectors (%json-array->list (%json-object-get data "vectors"))))
+    (dolist (vector vectors)
+      (let ((id (%json-object-get vector "id")))
+        (if (string= id "empty-input")
+            (signals error (sw4rm-sdk:aggregate-votes nil))
+            (let* ((raw-votes (%json-array->list (%json-object-get vector "votes")))
+                   (votes (mapcar (lambda (vote)
+                                    (list :score (%json-object-get vote "score")
+                                          :confidence (%json-object-get vote "confidence")))
+                                  raw-votes))
+                   (expected (%json-object-get vector "expected"))
+                   (summary (sw4rm-sdk:aggregate-votes votes)))
+              (is (< (abs (- (sw4rm-sdk:score-summary-mean summary)
+                             (%json-object-get expected "mean"))) 0.000001))
+              (is (< (abs (- (sw4rm-sdk:score-summary-weighted-mean summary)
+                             (%json-object-get expected "weighted_mean"))) 0.000001))
+              (is (= (sw4rm-sdk:score-summary-min-score summary)
+                     (%json-object-get expected "min_score")))
+              (is (= (sw4rm-sdk:score-summary-max-score summary)
+                     (%json-object-get expected "max_score")))
+              (is (< (abs (- (sw4rm-sdk:score-summary-std-dev summary)
+                             (%json-object-get expected "std_dev"))) 0.000001))
+              (is (= (sw4rm-sdk:score-summary-vote-count summary)
+                     (%json-object-get expected "vote_count")))))))))
+
+;;; =======================================================================
+;;;  1c. File persistence durability
+;;; =======================================================================
+
+(def-suite persistence-suite :description "Persistence durability tests"
+  :in sw4rm-suite)
+(in-suite persistence-suite)
+
+(test persistence-atomic-roundtrip
+  "A saved snapshot round-trips and does not leave its temporary sibling."
+  (let* ((dir (merge-pathnames
+               (format nil "sw4rm-cl-test-~D/" (random 1000000))
+               (uiop:temporary-directory)))
+         (backend (sw4rm-sdk:make-json-file-persistence dir))
+         (path (merge-pathnames "default.json" dir)))
+    (unwind-protect
+         (progn
+           (is (= 1 (sw4rm-sdk:save-records backend '((:id 1)))))
+           (is (= 1 (length (sw4rm-sdk:load-records backend))))
+           (is (probe-file path))
+           (is (= 1 (length (uiop:directory-files dir)))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+#+sbcl
+(test persistence-save-keeps-permissions
+  "Replacing a file keeps its mode, also while the new content is written."
+  (uiop:with-temporary-file (:pathname path :type "json")
+    (dolist (mode '(#o600 #o640 #o664))
+      (sb-posix:chmod (namestring path) mode)
+      (let* ((pattern (make-pathname :name :wild :type "tmp" :defaults path))
+             (before (directory pattern))
+             (modes nil))
+        (sw4rm-sdk::%atomic-json-write
+         path (list (make-instance
+                     '%write-hook
+                     :function (lambda ()
+                                 (setf modes
+                                       (mapcar #'%secret-file-mode
+                                               (remove-if-not
+                                                (lambda (file)
+                                                  (search (pathname-name path)
+                                                          (pathname-name file)))
+                                                (set-difference (directory pattern) before
+                                                                :test #'equal))))))))
+        (is (equal (list mode) modes))
+        (is (= mode (%secret-file-mode path)))))))
+
+(defclass %write-hook () ((function :initarg :function))
+  (:documentation "A record that calls FUNCTION while it is being encoded."))
+
+(defmethod json:encode-json ((hook %write-hook) &optional (stream json:*json-output*))
+  (funcall (slot-value hook 'function))
+  (json:encode-json "hook" stream))
+
+(test persistence-writers-do-not-share-a-temporary-file
+  "A second writer that runs in the middle of a write must not damage it."
+  (let* ((dir (uiop:ensure-directory-pathname
+               (format nil "~Asw4rm-cl-test-~D" (uiop:temporary-directory)
+                       (random 1000000000))))
+         (outer (sw4rm-sdk:make-json-file-persistence dir))
+         (inner (sw4rm-sdk:make-json-file-persistence dir))
+         (filler (make-string 20000 :initial-element #\x))
+         (seen-by-inner nil))
+    (unwind-protect
+         (progn
+           (sw4rm-sdk:save-records
+            outer
+            (list filler
+                  (make-instance '%write-hook
+                                 :function (lambda ()
+                                             (sw4rm-sdk:save-records inner '("inner"))
+                                             (setf seen-by-inner
+                                                   (sw4rm-sdk:load-records inner))))
+                  "last"))
+           (is (equal '("inner") seen-by-inner))
+           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
+           (is (= 1 (length (uiop:directory-files dir))))
+           ;; A failed write keeps the old file and leaves nothing behind.
+           (signals error
+             (sw4rm-sdk:save-records
+              outer (list (make-instance '%write-hook
+                                         :function (lambda () (error "stop"))))))
+           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
+           (is (= 1 (length (uiop:directory-files dir)))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
 
 ;;; =======================================================================
@@ -922,12 +1168,12 @@
     (is (not (null (sw4rm-sdk::client-channel c))))))
 
 (test base-client-make-metadata
-  "make-metadata must produce a proper alist."
+  "make-metadata must produce a proper alist with string keys (R19)."
   (let* ((c (make-instance 'sw4rm-sdk::base-client
                             :address "localhost:50051"))
          (md (sw4rm-sdk::make-metadata c :agent-id "a1" :correlation-id "c1")))
-    (is (string= "a1" (cdr (assoc :agent-id md))))
-    (is (string= "c1" (cdr (assoc :correlation-id md))))))
+    (is (string= "a1" (cdr (assoc "agent-id" md :test #'string=))))
+    (is (string= "c1" (cdr (assoc "correlation-id" md :test #'string=))))))
 
 ;; -- handoff-client -------------------------------------------------------
 
@@ -1048,6 +1294,8 @@
     (cond
       ((string= normalized "VALIDATION_ERROR") sw4rm-sdk::+validation-error+)
       ((string= normalized "REDIRECT") sw4rm-sdk::+redirect+)
+      ((string= normalized "ACK_TIMEOUT") sw4rm-sdk::+ack-timeout+)
+      ((string= normalized "NONE") 0)
       (t (error "Unsupported vector rejection code: ~A" name)))))
 
 (defun %shared-cancellation-vector-file-path ()
@@ -1301,20 +1549,28 @@
            (policy (%json-object-get vector "policy"))
            (expected (%json-object-get vector "expected"))
            (redirect-map (%json-object-get vector "redirect_map"))
+           (accept-agents (%json-array->list (%json-object-get vector "accept_agents" '())))
            (attempts '())
            (response
              (sw4rm-sdk::delegate-to-swarm
               (lambda (request)
                 (let* ((to-agent (getf request :to-agent))
                        (target-agent (%json-object-get redirect-map to-agent)))
-                  (unless target-agent
-                    (error "Vector ~A missing redirect target for ~A" vector-id to-agent))
                   (push to-agent attempts)
-                  (list :request-id (getf request :request-id)
-                        :accepted nil
-                        :status :rejected
-                        :rejection-code sw4rm-sdk::+redirect+
-                        :redirect-to-agent-id target-agent)))
+                  (cond
+                    ((member to-agent accept-agents :test #'string=)
+                     (list :request-id (getf request :request-id)
+                           :accepted t
+                           :status :accepted
+                           :rejection-code 0))
+                    (target-agent
+                     (list :request-id (getf request :request-id)
+                           :accepted nil
+                           :status :rejected
+                           :rejection-code sw4rm-sdk::+redirect+
+                           :redirect-to-agent-id target-agent))
+                    (t
+                     (error "Vector ~A missing redirect target for ~A" vector-id to-agent)))))
               :request-id (%json-object-get vector "request_id")
               :from-agent (%json-object-get vector "from_agent")
               :to-agent (%json-object-get vector "to_agent")
@@ -1324,7 +1580,8 @@
               :delegation-policy (list :allow-spillover-routing
                                        (not (null (%json-object-get policy "allow_spillover_routing")))
                                        :max-redirects (%json-object-get policy "max_redirects"))
-              :now-ms-fn (let ((now-ms (- (%json-object-get budget "deadline_epoch_ms") 1000)))
+              :now-ms-fn (let ((now-ms (%json-object-get vector "now_ms_epoch_ms"
+                                                          (- (%json-object-get budget "deadline_epoch_ms") 1000))))
                            (lambda () now-ms))
               :sleep-seconds-fn (lambda (_seconds) (declare (ignore _seconds)) nil)
               :rand-uniform-fn (lambda (low _high) (declare (ignore _high)) low))))
@@ -1562,6 +1819,11 @@
           (dolist (correlation-id (%json-array->list (%json-object-get expected "cancelled")))
             (is (sw4rm-sdk::cancelled-delegation-p c correlation-id)))
 
+          ;; Negative assertions: correlations outside the direct-children
+          ;; cascade must remain active (R21).
+          (dolist (correlation-id (%json-array->list (%json-object-get expected "not_cancelled" '())))
+            (is (not (sw4rm-sdk::cancelled-delegation-p c correlation-id))))
+
           (dolist (check (%json-array->list (%json-object-get expected "grace_expiry_checks")))
             (let* ((correlation-id (%json-object-get check "correlation_id"))
                    (offset-ms (%json-object-get check "offset_ms" 0))
@@ -1618,10 +1880,12 @@
     (is (typep c 'sw4rm-sdk::workflow-client))
     (is (typep c 'sw4rm-sdk::base-client))))
 
+;; These tests exercise the unavailable-backend path explicitly. Native RPC
+;; behavior is verified separately by protocol-client-suite against Python.
 (test workflow-submit-dag-signals-rpc-error
   "submit-dag must signal rpc-error with UNIMPLEMENTED code."
   (let ((c (make-instance 'sw4rm-sdk::workflow-client
-                           :address "localhost:50071")))
+                           :address "unused" :channel "unavailable-backend")))
     (handler-case
         (progn
           (sw4rm-sdk::submit-dag c '(:workflow-id "wf-1" :name "test"))
@@ -1632,7 +1896,7 @@
 (test workflow-get-status-signals-rpc-error
   "get-workflow-status must signal rpc-error with UNIMPLEMENTED code."
   (let ((c (make-instance 'sw4rm-sdk::workflow-client
-                           :address "localhost:50071")))
+                           :address "unused" :channel "unavailable-backend")))
     (handler-case
         (progn
           (sw4rm-sdk::get-workflow-status c "wf-1")
@@ -1643,7 +1907,7 @@
 (test workflow-cancel-signals-rpc-error
   "cancel-workflow must signal rpc-error with UNIMPLEMENTED code."
   (let ((c (make-instance 'sw4rm-sdk::workflow-client
-                           :address "localhost:50071")))
+                           :address "unused" :channel "unavailable-backend")))
     (handler-case
         (progn
           (sw4rm-sdk::cancel-workflow c "wf-1" "abort")
@@ -1654,7 +1918,7 @@
 (test workflow-resume-signals-rpc-error
   "resume-workflow must signal rpc-error with UNIMPLEMENTED code."
   (let ((c (make-instance 'sw4rm-sdk::workflow-client
-                           :address "localhost:50071")))
+                           :address "unused" :channel "unavailable-backend")))
     (handler-case
         (progn
           (sw4rm-sdk::resume-workflow c "wf-1" "node-1")
@@ -1665,7 +1929,7 @@
 (test workflow-list-signals-rpc-error
   "list-workflows must signal rpc-error with UNIMPLEMENTED code."
   (let ((c (make-instance 'sw4rm-sdk::workflow-client
-                           :address "localhost:50071")))
+                           :address "unused" :channel "unavailable-backend")))
     (handler-case
         (progn
           (sw4rm-sdk::list-workflows c :status :running)
@@ -1741,3 +2005,481 @@
 ;;; =======================================================================
 
 (in-suite sw4rm-suite)
+
+;;; =======================================================================
+;;;  14. Transport boundary repairs (R18-R20)
+;;; =======================================================================
+
+(def-suite transport-repairs-suite :description "Native transport repair regressions"
+  :in sw4rm-suite)
+(in-suite transport-repairs-suite)
+
+(test make-metadata-uses-string-keys
+  "make-metadata emits lowercase string keys; octet values need -bin (R19)."
+  (let ((client (make-instance 'sw4rm-sdk::registry-client :address "unused")))
+    (is (equal '(("correlation-id" . "wf-1") ("agent-id" . "agent-1"))
+               (sw4rm-sdk::make-metadata client :correlation-id "wf-1" :agent-id "agent-1")))
+    (is (equal '(("x-trace-id" . "Abc"))
+               (sw4rm-sdk::make-metadata client "X-Trace-Id" "Abc")))
+    (let ((octets (make-array 3 :element-type '(unsigned-byte 8)
+                                  :initial-contents '(1 2 3))))
+      ;; -bin suffixed keys carry octet values.
+      (is (equalp (list (cons "trace-bin" octets))
+                  (sw4rm-sdk::make-metadata client :trace-bin octets)))
+      ;; Octet values without -bin are rejected loudly.
+      (signals error (sw4rm-sdk::make-metadata client :trace octets)))))
+
+(test concurrent-first-connect-shares-one-channel
+  "Concurrent first connects serialize; no native channel leaks (R18)."
+  (let ((creations 0) (disposals 0)
+        (counter-lock (bordeaux-threads:make-lock "test-counters"))
+        (saved-available *grpc-available*)
+        (client (make-instance 'sw4rm-sdk::registry-client :address "unused")))
+    (with-stubs ((sw4rm-sdk::make-grpc-channel
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (bordeaux-threads:with-lock-held (counter-lock) (incf creations))
+                    ;; Give the other threads time to arrive.
+                    (sleep 0.05)
+                    (make-instance 'sw4rm-sdk:grpc-channel
+                                   :raw-channel :fake :target "fake:1")))
+                 (sw4rm-sdk::destroy-grpc-channel
+                  (lambda (channel)
+                    (declare (ignore channel))
+                    (bordeaux-threads:with-lock-held (counter-lock) (incf disposals)))))
+      (unwind-protect
+           (progn
+             ;; New threads see the global value, not a dynamic binding.
+             (setf *grpc-available* t)
+             (mapc #'bordeaux-threads:join-thread
+                   (loop repeat 8
+                         collect (bordeaux-threads:make-thread
+                                  (lambda () (sw4rm-sdk::ensure-connected client))))))
+        (setf *grpc-available* saved-available)))
+    ;; Exactly one channel was created and every caller shares it.
+    (is (= 1 creations))
+    (is (typep (sw4rm-sdk::client-channel client) 'sw4rm-sdk:grpc-channel))
+    (is (= 0 disposals))))
+
+(test failed-channel-construction-undoes-initialization
+  "Each failing step releases what was made and balances grpc_init."
+  (let ((calls nil) (saved-available *grpc-available*))
+    (flet ((recorder (name &optional (result (constantly nil)))
+             (lambda (&rest args)
+               (declare (ignore args))
+               (push name calls)
+               (funcall result))))
+      (unwind-protect
+           (progn
+             (setf *grpc-available* t)
+             (with-stubs ((sw4rm-sdk::grpc-init (recorder :init))
+                          (sw4rm-sdk::grpc-shutdown (recorder :shutdown))
+                          (sw4rm-sdk::grpc-channel-destroy (recorder :destroy))
+                          (sw4rm-sdk::grpc-channel-create
+                           (recorder :create (lambda () (error "no channel"))))
+                          (sw4rm-sdk::grpc-cq-create
+                           (recorder :queue (lambda () (error "no queue")))))
+               (signals error (sw4rm-sdk::make-grpc-channel "localhost:1"))
+               (is (equal '(:init :create :shutdown) (reverse calls)))
+               (setf calls nil
+                     (symbol-function 'sw4rm-sdk::grpc-channel-create)
+                     (recorder :create (lambda () (values (cffi:make-pointer 8) nil))))
+               (signals error (sw4rm-sdk::make-grpc-channel "localhost:1"))
+               (is (equal '(:init :create :queue :destroy :shutdown) (reverse calls)))))
+        (setf *grpc-available* saved-available)))))
+
+(test insecure-channel-needs-constructor-and-credentials
+  "A missing symbol or NULL credentials is an error, not a native crash."
+  (let ((native-calls nil) (saved-available *grpc-available*))
+    (unwind-protect
+         (progn
+           (setf *grpc-available* t)
+           (with-stubs ((sw4rm-sdk::grpc-channel-create-supported-p (constantly nil))
+                        (sw4rm-sdk::%grpc-insecure-credentials-create
+                         (lambda () (push :credentials native-calls) (cffi:null-pointer)))
+                        (sw4rm-sdk::%grpc-channel-create
+                         (lambda (&rest args)
+                           (declare (ignore args))
+                           (push :channel native-calls)
+                           (cffi:null-pointer)))
+                        (sw4rm-sdk::%grpc-channel-credentials-release
+                         (lambda (credentials)
+                           (declare (ignore credentials))
+                           (push :release native-calls))))
+             (signals error (sw4rm-sdk::grpc-channel-create "localhost:1"))
+             (is (null native-calls))
+             (setf (symbol-function 'sw4rm-sdk::grpc-channel-create-supported-p)
+                   (constantly t))
+             (signals error (sw4rm-sdk::grpc-channel-create "localhost:1"))
+             (is (equal '(:credentials) native-calls))))
+      (setf *grpc-available* saved-available))))
+
+(test empty-status-details-fall-back-to-the-method
+  (dolist (status '(4 14 13))
+    (dolist (details '("" nil))
+      (handler-case
+          (progn (sw4rm-sdk::signal-grpc-status status "/service/Method" details)
+                 (fail "Status ~D was not signaled" status))
+        (sw4rm-sdk:rpc-error (condition)
+          (is (string= "/service/Method" (sw4rm-sdk::rpc-error-details condition))))))
+    (handler-case (sw4rm-sdk::signal-grpc-status status "/service/Method" "why")
+      (sw4rm-sdk:rpc-error (condition)
+        (is (string= "why" (sw4rm-sdk::rpc-error-details condition)))))))
+
+;;; =======================================================================
+;;;  7. Secrets Backend permissions
+;;; =======================================================================
+;;;
+;;; File-backend secrets are plaintext on disk, so the write path must
+;;; enforce 0600 and load must tighten pre-existing permissive files
+;;; (security finding 3 / R31).
+
+(in-suite sw4rm-suite)
+
+#+sbcl
+(defun %secret-file-mode (path)
+  "Return the permission bits of PATH (POSIX mode masked to rwxrwxrwx)."
+  (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring path)))))
+
+#-sbcl
+(test secrets-are-not-written-without-private-permissions
+  (uiop:with-temporary-file (:pathname path)
+    (delete-file path)
+    (signals secret-backend-error (set-secret (make-file-backend path) "k" "v"))
+    (is (not (probe-file path)))))
+
+#+sbcl
+(test private-file-is-created-0600
+  "The mode is set when the file is created, whatever the umask."
+  (let ((path (uiop:with-temporary-file (:pathname path) path))
+        (umask (sb-posix:umask 0)))
+    (unwind-protect
+         (let ((stream (sw4rm-sdk::%create-private-file path)))
+           (is (= #o600 (%secret-file-mode path)))
+           (close stream)
+           (is (null (sw4rm-sdk::%create-private-file path))
+               "an existing file is never reused"))
+      (sb-posix:umask umask)
+      (uiop:delete-file-if-exists path))))
+
+#+sbcl
+(test secret-file-is-written-0600
+  "A freshly written secret file must be 0600, not umask-derived."
+  (let* ((path (merge-pathnames
+                (format nil "sw4rm-secrets-write-~A-~A.json"
+                        (get-universal-time) (random 1000000))
+                #p"/tmp/"))
+         (backend (make-file-backend path)))
+    (unwind-protect
+         (progn
+           (set-secret backend "k" "v")
+           (is (= #o600 (%secret-file-mode path))
+               "secret file permissions are 0600"))
+      (when (probe-file path)
+        (delete-file path)))))
+
+#+sbcl
+(test existing-permissive-secret-file-is-tightened-on-load
+  "Loading a permissive secret file must tighten it to 0600."
+  (let* ((path (merge-pathnames
+                (format nil "sw4rm-secrets-load-~A-~A.json"
+                        (get-universal-time) (random 1000000))
+                #p"/tmp/"))
+         (backend (make-file-backend path)))
+    (unwind-protect
+         (progn
+           (set-secret backend "k" "v")
+           ;; Simulate an old deployment's umask-derived permissions.
+           (sb-posix:chmod (namestring path) #o644)
+           (is (= #o644 (%secret-file-mode path))
+               "sanity: the file really is permissive before the reload")
+           (let ((reloaded (make-file-backend path)))
+             (get-secret reloaded "k"))
+           (is (= #o600 (%secret-file-mode path))
+               "load tightens an existing permissive file"))
+      (when (probe-file path)
+        (delete-file path)))))
+
+(test damaged-secret-file-is-refused-and-left-alone
+  "Loading a damaged file as empty would erase it on the next write."
+  (uiop:with-temporary-file (:pathname path :stream stream :type "json")
+    (write-string "[{\"key\":\"k\",\"val" stream)
+    (finish-output stream)
+    (signals secret-backend-error (make-file-backend path))
+    (is (string= "[{\"key\":\"k\",\"val" (uiop:read-file-string path)))))
+
+#+sbcl
+(test secret-file-without-an-extension-keeps-its-name
+  "Replacing the file must not rename it or leave a temporary copy."
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (format nil "/tmp/sw4rm-secrets-~A-~A/"
+                             (get-universal-time) (random 1000000))))
+         (path (merge-pathnames "credentials" directory)))
+    (unwind-protect
+         (progn
+           (set-secret (make-file-backend path) "k" "v")
+           (set-secret (make-file-backend path) "k" "w")
+           (is (equal "w" (get-secret (make-file-backend path) "k")))
+           (is (= 1 (length (uiop:directory-files directory)))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+
+;;; =======================================================================
+;;;  8. Audit proofs
+;;; =======================================================================
+
+(def-suite audit-suite :description "Audit proofs" :in sw4rm-suite)
+(in-suite audit-suite)
+
+(defparameter *audit-test-key* (babel:string-to-octets "0123456789abcdef0123456789abcdef"))
+
+(defparameter *audit-changes*
+  '((:message-id "other") (:idempotency-token "other") (:producer-id "other")
+    (:correlation-id "other") (:parent-correlation-id "other")
+    (:sequence-number 99) (:retry-count 99) (:message-type 1)
+    (:content-type "other") (:content-length 99) (:repo-id "other")
+    (:worktree-id "other") (:hlc-timestamp "other") (:ttl-ms 99)
+    (:timestamp nil) (:timestamp (:seconds 6 :nanos 6))
+    (:timestamp (:seconds 5 :nanos 7)) (:payload #(9 9)))
+  "A different value for every envelope field that a proof covers.")
+
+(defun %audit-envelope ()
+  (make-envelope :producer-id "agent-1" :message-type 2
+                 :payload (coerce #(0 255 65) '(vector (unsigned-byte 8)))
+                 :parent-correlation-id "parent" :repo-id "repo" :worktree-id "tree"
+                 :timestamp '(:seconds 5 :nanos 6)))
+
+(defun %with-field (envelope field value)
+  "A copy of ENVELOPE in which FIELD is VALUE."
+  (let ((copy (copy-list envelope)))
+    (setf (getf copy field) value)
+    copy))
+
+(defun %with-slot (proof slot value)
+  "A copy of PROOF in which SLOT is VALUE."
+  (let ((copy (copy-structure proof)))
+    (setf (slot-value copy (find-symbol (symbol-name slot) :sw4rm-sdk)) value)
+    copy))
+
+(defun %both-kinds (envelope)
+  "Each kind of proof for ENVELOPE, paired with the function that checks it."
+  (list (cons (create-simple-proof envelope :actor-id "agent-2" :action :receive)
+              #'verify-audit-proof)
+        (cons (create-keyed-proof envelope *audit-test-key*
+                                  :actor-id "agent-2" :action :receive)
+              (lambda (proof envelope)
+                (verify-keyed-proof proof envelope *audit-test-key*)))))
+
+(defun %audit-vector-envelope (fields)
+  (loop for (field . kind) in '((:message-id) (:idempotency-token) (:producer-id)
+                                (:correlation-id) (:parent-correlation-id)
+                                (:content-type) (:repo-id) (:worktree-id) (:hlc-timestamp)
+                                (:sequence-number . :integer) (:retry-count . :integer)
+                                (:message-type . :integer) (:content-length . :integer)
+                                (:ttl-ms . :integer) (:timestamp . :timestamp)
+                                (:payload . :payload))
+        for name = (if (eq kind :payload)
+                       "payload_hex"
+                       (substitute #\_ #\- (string-downcase (symbol-name field))))
+        for value = (%json-object-get fields name)
+        when value
+          append (list field
+                       (ecase kind
+                         ((nil) value)
+                         (:integer (parse-integer value))
+                         (:payload (ironclad:hex-string-to-byte-array value))
+                         (:timestamp
+                          (list :seconds (parse-integer (%json-object-get value "seconds"))
+                                :nanos (parse-integer (%json-object-get value "nanos"))))))))
+
+(test timestamp-presence-survives-every-decoder
+  "A missing timestamp and a zero one are different messages."
+  (let* ((missing (loop for (key value) on (%audit-envelope) by #'cddr
+                        unless (eq key :timestamp) append (list key value)))
+         (zero (%with-field missing :timestamp '(:seconds 0 :nanos 0))))
+    (loop for (envelope other) in (list (list missing zero) (list zero missing))
+          for wire = (encode-envelope envelope)
+          do (dolist (received (list (decode-envelope wire)
+                                     (decode-protocol-message "sw4rm.common.Envelope" wire)))
+               (is (equalp wire (encode-envelope received)))
+               (loop for (proof . verify) in (%both-kinds envelope)
+                     do (is (funcall verify proof received)))
+               (loop for (proof . verify) in (%both-kinds other)
+                     do (is (not (funcall verify proof received))))))))
+
+(test audit-shared-vectors
+  (let ((vectors
+          (with-open-file (stream (merge-pathnames
+                                   #P"../../tests/conformance_vectors/audit_proof_vectors.json"
+                                   (asdf:system-source-directory :sw4rm-sdk))
+                                  :external-format :utf-8)
+            ;; By default CL-JSON would turn "sha256" into "sha-256".
+            (let ((json:*json-identifier-name-to-lisp* #'identity))
+              (%json-array->list (%json-object-get (json:decode-json stream) "vectors"))))))
+    (is (plusp (length vectors)))
+    (dolist (vector vectors)
+      (flet ((value (name) (%json-object-get vector name)))
+        (let ((envelope (%audit-vector-envelope (value "envelope")))
+              (id (value "id")))
+          (flet ((proof (type data)
+                   (make-audit-proof :proof-type type :proof-data data
+                                     :proof-id (value "proof_id")
+                                     :actor-id (value "actor_id")
+                                     :action (value "action")
+                                     :created-at (value "created_at"))))
+            (is (string= (value "envelope_sha256") (compute-envelope-hash envelope))
+                "Envelope hash differs for ~A" id)
+            (is (verify-audit-proof (proof :sha256-hash (value "simple_hash")) envelope)
+                "Simple proof differs for ~A" id)
+            (is (verify-keyed-proof (proof :hmac-sha256 (value "hmac_sha256")) envelope
+                                    (ironclad:hex-string-to-byte-array (value "key_hex")))
+                "Keyed proof differs for ~A" id)))))))
+
+(test audit-changes-name-every-wire-field
+  (is (null (set-exclusive-or
+             (cons :state (mapcar #'first *audit-changes*))
+             (mapcar #'first (sw4rm-sdk::protocol-message-fields "sw4rm.common.Envelope"))))))
+
+(test audit-proof-covers-the-envelope
+  (let ((envelope (%audit-envelope)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (funcall verify proof envelope))
+             (loop for (field value) in *audit-changes*
+                   do (is (not (funcall verify proof (%with-field envelope field value)))
+                          "~A missed a change to ~A" (audit-proof-proof-type proof) field))
+             (loop for (field value) in '((:state 5) (:audit-proof #(1)) (:audit-policy-id "other")
+                                          (:effective-policy-id "other"))
+                   do (is (funcall verify proof (%with-field envelope field value))
+                          "~A must not cover ~A" (audit-proof-proof-type proof) field)))))
+
+(test audit-proof-covers-its-own-details
+  (let ((envelope (%audit-envelope)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (loop for (slot value)
+                     in `((:proof-id "other") (:actor-id "other") (:action "send")
+                          (:created-at ,(1+ (audit-proof-created-at proof)))
+                          (:proof-data ,(make-string 64 :initial-element #\0)))
+                   do (is (not (funcall verify (%with-slot proof slot value) envelope))
+                          "~A missed a change to ~A" (audit-proof-proof-type proof) slot)))))
+
+(test audit-bad-proof-data-is-rejected
+  (let* ((envelope (%audit-envelope))
+         (octets (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (not (funcall verify proof (%audit-envelope))))
+             (dolist (data (list octets (ironclad:byte-array-to-hex-string octets)
+                                 (subseq (audit-proof-proof-data proof) 0 62) "" nil))
+               (is (not (funcall verify (%with-slot proof :proof-data data) envelope))
+                   "~A accepted ~S" (audit-proof-proof-type proof) data)))))
+
+(test audit-wrong-proof-type-is-rejected
+  (let* ((envelope (%audit-envelope))
+         (kinds (%both-kinds envelope))
+         (simple (car (first kinds)))
+         (keyed (car (second kinds)))
+         (plain-auditor (make-instance 'in-memory-auditor))
+         (keyed-auditor (make-instance 'in-memory-auditor :key *audit-test-key*))
+         (no-op (make-instance 'no-op-auditor)))
+    (dolist (bad (list (create-proof no-op envelope nil)
+                       (%with-slot simple :proof-type :other)
+                       (%with-slot keyed :proof-type :other)
+                       (%with-slot simple :proof-type nil)))
+      (is (not (verify-audit-proof bad envelope)))
+      (is (not (verify-keyed-proof bad envelope *audit-test-key*)))
+      (is (not (verify-proof plain-auditor bad envelope)))
+      (is (not (verify-proof keyed-auditor bad envelope)))
+      (is (verify-proof no-op bad envelope)))
+    (is (not (verify-audit-proof keyed envelope)))
+    (is (not (verify-keyed-proof simple envelope *audit-test-key*)))
+    (is (not (verify-audit-proof (%with-slot keyed :proof-type :sha256-hash) envelope)))
+    (is (not (verify-keyed-proof (%with-slot simple :proof-type :hmac-sha256)
+                                 envelope *audit-test-key*)))))
+
+(test audit-wrong-or-empty-key
+  (let* ((envelope (%audit-envelope))
+         (proof (create-keyed-proof envelope *audit-test-key*)))
+    (is (not (verify-keyed-proof proof envelope (babel:string-to-octets "wrong"))))
+    (dolist (key '(#() nil))
+      (signals validation-error (create-keyed-proof envelope key))
+      (signals validation-error (verify-keyed-proof proof envelope key)))
+    (signals validation-error
+      (create-proof (make-instance 'in-memory-auditor :key #()) envelope nil))))
+
+(test audit-in-memory-auditor
+  (let* ((envelope (%audit-envelope))
+         (plain (make-instance 'in-memory-auditor))
+         (keyed (make-instance 'in-memory-auditor :key *audit-test-key* :actor-id "agent-2"))
+         (simple-proof (create-proof plain envelope nil))
+         (keyed-proof (create-proof keyed envelope nil :action :receive)))
+    (is (eq :sha256-hash (audit-proof-proof-type simple-proof)))
+    (is (string= "agent-1" (audit-proof-actor-id simple-proof)))
+    (is (verify-proof plain simple-proof envelope))
+    (is (not (verify-proof plain simple-proof (%audit-envelope))))
+    (is (not (verify-proof plain keyed-proof envelope)))
+    (is (eq :hmac-sha256 (audit-proof-proof-type keyed-proof)))
+    (is (string= "agent-2" (audit-proof-actor-id keyed-proof)))
+    (is (verify-proof keyed keyed-proof envelope))
+    (is (not (verify-proof keyed simple-proof envelope)))
+    (is (verify-proof keyed (%with-slot keyed-proof :action "receive") envelope))
+    (is (not (verify-proof keyed (%with-slot keyed-proof :action :send) envelope)))
+    (let ((record (create-audit-record :envelope-id "e1" :action :send :proof simple-proof)))
+      (is (stringp (record-audit plain record)))
+      (is (equal (list record) (query-records plain :envelope-id "e1")))
+      (is (null (query-records plain :action :receive))))))
+
+(test audit-received-envelope-verifies
+  "Every shape in which the SDK hands over a received envelope."
+  (let* ((envelope (%audit-envelope))
+         (wire (encode-envelope envelope))
+         (item (encode-protocol-message
+                "sw4rm.router.StreamItem"
+                (list :msg (decode-protocol-message "sw4rm.common.Envelope" wire) :seq 3))))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (funcall verify proof (decode-envelope wire)))
+             (is (funcall verify proof (decode-protocol-message "sw4rm.common.Envelope" wire)))
+             (is (funcall verify proof (sw4rm-sdk::decode-stream-item item))))))
+
+(test audit-unknown-envelope-field-is-an-error
+  (let ((envelope (list* :typo 1 (%audit-envelope))))
+    (signals validation-error (compute-envelope-hash envelope))
+    (signals validation-error (create-simple-proof envelope))))
+
+;;; =======================================================================
+;;;  Policy file store
+;;; =======================================================================
+
+(def-suite policy-store-suite :description "Policies kept in a JSON file"
+  :in sw4rm-suite)
+(in-suite policy-store-suite)
+
+(defmacro with-policy-file ((path) &body body)
+  "Run BODY with PATH naming a file, not created yet, in a directory of its own."
+  `(let* ((directory (uiop:ensure-directory-pathname
+                      (merge-pathnames (format nil "sw4rm-policy-~36R" (random (expt 36 12)
+                                                                               (make-random-state t)))
+                                       (uiop:temporary-directory))))
+          (,path (merge-pathnames "policies.json" directory)))
+     (ensure-directories-exist ,path)
+     (unwind-protect (progn ,@body)
+       (uiop:delete-directory-tree directory :validate t))))
+
+(test policies-survive-a-restart
+  (with-policy-file (path)
+    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
+      (dolist (id '("a" "b"))
+        (is (string= id (sw4rm-sdk::set-policy
+                         store (sw4rm-sdk::create-policy :policy-id id :name "first")))))
+      (is-true (sw4rm-sdk::delete-policy store "b")))
+    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
+      (is (string= "first" (sw4rm-sdk::policy-name (sw4rm-sdk::get-policy store "a"))))
+      (is (null (sw4rm-sdk::get-policy store "b"))))))
+
+(test damaged-policy-file-is-reported-and-left-alone
+  (dolist (damaged '("" "[{\"policyId\":\"a\"" "[{\"name\":\"a\"}]" "[] trailing" "5" "[1]"))
+    (with-policy-file (path)
+      (with-open-file (stream path :direction :output)
+        (write-string damaged stream))
+      (signals sw4rm-sdk::policy-store-error
+        (sw4rm-sdk::set-policy (sw4rm-sdk::make-json-file-policy-store path)
+                               (sw4rm-sdk::create-policy :policy-id "b")))
+      (is (string= damaged (uiop:read-file-string path))))))

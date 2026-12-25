@@ -325,66 +325,39 @@ export class AgentStateMachine {
     toState: AgentState,
     context?: Record<string, unknown>
   ): Promise<void> {
+    const hooks = this.hooks;
     switch (toState) {
       case AgentState.SCHEDULED:
-        if (this.hooks.onScheduled) {
-          const taskId = (context?.taskId as string) || 'unknown';
-          await this.hooks.onScheduled(taskId, context);
-        }
+        await hooks.onScheduled?.(contextValue(context, 'taskId', 'unknown'), context);
         break;
-
       case AgentState.SUSPENDED:
-        if (fromState === AgentState.RUNNING && this.hooks.onPreempt) {
-          const reason = (context?.reason as string) || 'preemption';
-          await this.hooks.onPreempt(reason, context);
+        if (fromState === AgentState.RUNNING) {
+          await hooks.onPreempt?.(contextValue(context, 'reason', 'preemption'), context);
         }
         break;
-
       case AgentState.RUNNING:
-        if (fromState === AgentState.RESUMED && this.hooks.onResume) {
-          await this.hooks.onResume(context);
-        }
+        if (fromState === AgentState.RESUMED) await hooks.onResume?.(context);
         break;
-
       case AgentState.WAITING:
-        if (this.hooks.onWait) {
-          const reason = (context?.reason as string) || 'waiting';
-          await this.hooks.onWait(reason, context);
-        }
+        await hooks.onWait?.(contextValue(context, 'reason', 'waiting'), context);
         break;
-
       case AgentState.WAITING_RESOURCES:
-        if (this.hooks.onWaitResources) {
-          const resources = (context?.resources as string[]) || [];
-          await this.hooks.onWaitResources(resources, context);
-        }
+        await hooks.onWaitResources?.(
+          contextValue<string[]>(context, 'resources', []),
+          context,
+        );
         break;
-
       case AgentState.COMPLETED:
-        if (this.hooks.onComplete) {
-          await this.hooks.onComplete(context?.result, context);
-        }
+        await hooks.onComplete?.(context?.result, context);
         break;
-
       case AgentState.FAILED:
-        if (this.hooks.onFail) {
-          const error =
-            (context?.error as Error) || new Error('Unknown failure');
-          await this.hooks.onFail(error, context);
-        }
+        await hooks.onFail?.(contextValue(context, 'error', new Error('Unknown failure')), context);
         break;
-
       case AgentState.SHUTTING_DOWN:
-        if (this.hooks.onShutdown) {
-          const gracePeriodMs = (context?.gracePeriodMs as number) || 30000;
-          await this.hooks.onShutdown(gracePeriodMs, context);
-        }
+        await hooks.onShutdown?.(contextValue(context, 'gracePeriodMs', 30000), context);
         break;
-
       case AgentState.RECOVERING:
-        if (this.hooks.onRecover) {
-          await this.hooks.onRecover(context);
-        }
+        await hooks.onRecover?.(context);
         break;
     }
   }
@@ -486,4 +459,13 @@ export class AgentStateMachine {
     this.state = AgentState.AGENT_STATE_UNSPECIFIED;
     this.stateHistory = [];
   }
+}
+
+/** Read a value the caller put in the transition context, or use the fallback. */
+function contextValue<T>(
+  context: Record<string, unknown> | undefined,
+  key: string,
+  fallback: T,
+): T {
+  return (context?.[key] as T) || fallback;
 }

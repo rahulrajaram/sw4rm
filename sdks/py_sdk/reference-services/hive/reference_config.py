@@ -61,6 +61,7 @@ class ReferenceServiceConfig:
     registry_heartbeat_timeout_seconds: float
     registry_cleanup_interval_seconds: float
     router_max_queue_size: int
+    router_max_streams: int
 
     # Shared shutdown behavior
     shutdown_grace_seconds: float
@@ -306,6 +307,11 @@ def load_reference_service_config(service_name: str) -> ReferenceServiceConfig:
         router_max_queue_size=_coerce_int(
             os.getenv("REFERENCE_ROUTER_MAX_QUEUE_SIZE", service.get("max_queue_size")),
             _coerce_int(shared.get("max_queue_size"), 100, minimum=1),
+            minimum=1,
+        ),
+        router_max_streams=_coerce_int(
+            os.getenv("REFERENCE_ROUTER_MAX_STREAMS", service.get("max_streams")),
+            _coerce_int(shared.get("max_streams"), 200, minimum=1),
             minimum=1,
         ),
         shutdown_grace_seconds=_coerce_float(

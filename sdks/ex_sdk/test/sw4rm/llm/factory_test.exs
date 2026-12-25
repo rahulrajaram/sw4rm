@@ -1,5 +1,6 @@
 defmodule Sw4rm.LLM.FactoryTest do
-  use ExUnit.Case, async: true
+  # These tests change API key environment variables that other tests read.
+  use ExUnit.Case, async: false
 
   alias Sw4rm.LLM.Factory
 

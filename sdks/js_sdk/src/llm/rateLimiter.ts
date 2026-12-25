@@ -54,33 +54,24 @@ function envBool(name: string, defaultVal: string): boolean {
 export function buildRateLimiterConfig(
   overrides?: Partial<RateLimiterConfig>,
 ): RateLimiterConfig {
-  return {
-    tokensPerMinute:
-      overrides?.tokensPerMinute ??
-      parseInt(process.env['LLM_RATE_LIMIT_TOKENS_PER_MIN'] ?? '250000', 10),
-    burstAllowance: overrides?.burstAllowance ?? 1.0,
-    minTokensPerRequest: overrides?.minTokensPerRequest ?? 100,
-    maxWaitSeconds: overrides?.maxWaitSeconds ?? 120.0,
-    enabled: overrides?.enabled ?? envBool('LLM_RATE_LIMIT_ENABLED', '1'),
-    adaptiveEnabled:
-      overrides?.adaptiveEnabled ??
-      envBool('LLM_RATE_LIMIT_ADAPTIVE', '1'),
-    reductionFactor:
-      overrides?.reductionFactor ??
-      parseFloat(process.env['LLM_RATE_LIMIT_REDUCTION_FACTOR'] ?? '0.7'),
-    recoveryFactor:
-      overrides?.recoveryFactor ??
-      parseFloat(process.env['LLM_RATE_LIMIT_RECOVERY_FACTOR'] ?? '1.1'),
-    cooldownSeconds:
-      overrides?.cooldownSeconds ??
-      parseFloat(process.env['LLM_RATE_LIMIT_COOLDOWN_SECONDS'] ?? '30'),
-    successesForRecovery:
-      overrides?.successesForRecovery ??
-      parseInt(
-        process.env['LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD'] ?? '20',
-        10,
-      ),
+  const defaults: RateLimiterConfig = {
+    tokensPerMinute: parseInt(process.env['LLM_RATE_LIMIT_TOKENS_PER_MIN'] ?? '250000', 10),
+    burstAllowance: 1.0,
+    minTokensPerRequest: 100,
+    maxWaitSeconds: 120.0,
+    enabled: envBool('LLM_RATE_LIMIT_ENABLED', '1'),
+    adaptiveEnabled: envBool('LLM_RATE_LIMIT_ADAPTIVE', '1'),
+    reductionFactor: parseFloat(process.env['LLM_RATE_LIMIT_REDUCTION_FACTOR'] ?? '0.7'),
+    recoveryFactor: parseFloat(process.env['LLM_RATE_LIMIT_RECOVERY_FACTOR'] ?? '1.1'),
+    cooldownSeconds: parseFloat(process.env['LLM_RATE_LIMIT_COOLDOWN_SECONDS'] ?? '30'),
+    successesForRecovery: parseInt(
+      process.env['LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD'] ?? '20',
+      10,
+    ),
   };
+  // An override set to undefined or null means "use the default".
+  const given = Object.entries(overrides ?? {}).filter(([, value]) => value != null);
+  return { ...defaults, ...Object.fromEntries(given) };
 }
 
 // ---------------------------------------------------------------------------

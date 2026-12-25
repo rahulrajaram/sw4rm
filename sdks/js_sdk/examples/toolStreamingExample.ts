@@ -644,7 +644,7 @@ To use the real ToolClient with a running Tool service:
   // Connect to the tool service
   const client = new ToolClient({
     host: 'localhost',
-    port: 50054,
+    port: 50056,
     credentials: grpc.credentials.createInsecure(),
   });
 

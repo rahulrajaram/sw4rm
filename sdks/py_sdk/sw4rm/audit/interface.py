@@ -17,6 +17,12 @@
 import uuid
 from typing import Protocol, Optional
 from .types import AuditProof, AuditRecord
+from .verification import (
+    create_keyed_proof,
+    create_simple_proof,
+    verify_audit_proof,
+    verify_keyed_proof,
+)
 
 
 class Auditor(Protocol):
@@ -38,10 +44,11 @@ class Auditor(Protocol):
         """
         ...
 
-    def verify_proof(self, proof: AuditProof) -> bool:
-        """Verify the validity of a proof.
+    def verify_proof(self, envelope: dict, proof: AuditProof) -> bool:
+        """Verify that a proof was made for an envelope.
 
         Args:
+            envelope: The envelope the proof should match
             proof: The proof to verify
 
         Returns:
@@ -93,7 +100,7 @@ class NoOpAuditor:
             verified=True,
         )
 
-    def verify_proof(self, proof: AuditProof) -> bool:
+    def verify_proof(self, envelope: dict, proof: AuditProof) -> bool:
         """Always returns True for no-op proofs."""
         return True
 
@@ -119,33 +126,42 @@ class NoOpAuditor:
 class InMemoryAuditor:
     """In-memory auditor for testing and development.
 
-    Stores audit records in memory and supports basic querying.
-    Not suitable for production use.
+    Stores audit records in memory and supports basic querying. The records are
+    lost when the process ends.
     """
 
-    def __init__(self) -> None:
-        """Initialize with empty record storage."""
+    def __init__(self, *, actor_id: Optional[str] = None, key: Optional[bytes] = None) -> None:
+        """Initialize with empty record storage.
+
+        Args:
+            actor_id: The agent using this auditor. Defaults to the producer of
+                each envelope, which is wrong for an agent that received it.
+            key: Makes and accepts keyed proofs only. Without it anyone can
+                make a valid proof.
+        """
+        if key is not None and not key:
+            raise ValueError("an audit proof key must not be empty")
+        self._actor_id = actor_id
+        self._key = key
         self._records: dict[str, list[AuditRecord]] = {}
 
     def create_proof(self, envelope: dict, action: str) -> AuditProof:
-        """Create a simple hash-based proof."""
-        from .verification import create_simple_proof
-        return create_simple_proof(
-            envelope, envelope.get("producer_id", "unknown")
-        )
+        """Create a keyed proof if the auditor has a key, else a simple one."""
+        actor_id = self._actor(envelope)
+        if self._key is None:
+            return create_simple_proof(envelope, actor_id, action)
+        return create_keyed_proof(envelope, actor_id, action, key=self._key)
 
-    def verify_proof(self, proof: AuditProof) -> bool:
-        """Verify a proof using the verification module."""
-        # Handle different proof types
-        if proof.proof_type == "noop":
-            return True
+    def verify_proof(self, envelope: dict, proof: AuditProof) -> bool:
+        """Check a proof of the kind this auditor creates."""
+        if self._key is None:
+            return verify_audit_proof(envelope, proof)
+        return verify_keyed_proof(envelope, proof, key=self._key)
 
-        # For simple hash proofs, check that the proof_data is non-empty
-        if proof.proof_type == "simple_hash":
-            return len(proof.proof_data) > 0
-
-        # Unknown proof types are not verified
-        return False
+    def _actor(self, envelope: dict) -> str:
+        if self._actor_id is not None:
+            return self._actor_id
+        return envelope.get("producer_id", "unknown")
 
     def record(
         self, envelope: dict, action: str, proof: Optional[AuditProof] = None
@@ -157,7 +173,7 @@ class InMemoryAuditor:
             record_id=str(uuid.uuid4()),
             envelope_id=envelope.get("message_id", "unknown"),
             action=action,
-            actor_id=envelope.get("producer_id", "unknown"),
+            actor_id=self._actor(envelope),
             timestamp=now_hlc_stub(),
             proof=proof,
         )

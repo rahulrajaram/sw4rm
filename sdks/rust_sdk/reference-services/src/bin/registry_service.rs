@@ -1,4 +1,4 @@
-use sw4rm_services::registry;
+use sw4rm_services::{registry, shutdown};
 use tonic::transport::Server;
 use tracing::{info};
 use tracing_subscriber;
@@ -17,10 +17,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Registry service started on {}", addr);
 
-    Server::builder()
-        .add_service(registry_service)
-        .serve(addr)
-        .await?;
-
-    Ok(())
+    let services = Server::builder().add_service(registry_service);
+    Ok(shutdown::serve(services, addr).await?)
 }

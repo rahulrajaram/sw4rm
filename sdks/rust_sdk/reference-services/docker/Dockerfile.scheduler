@@ -1,36 +1,44 @@
-# Multi-stage build for Rust scheduler service
-FROM rust:1.70-slim as builder
+# Build from the repository root:
+#   docker build -f sdks/rust_sdk/reference-services/docker/Dockerfile.scheduler .
+# The build stage is the same for all three services, so it is built once.
+FROM rust:1-slim-bookworm AS build
 
-WORKDIR /build
-
-# Install build dependencies  
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libprotobuf-dev \
+        libssl-dev \
+        pkg-config \
+        protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy source code (repo root)
-COPY . .
+WORKDIR /app
+COPY protos ./protos
+COPY sdks/rust_sdk ./sdks/rust_sdk
 
-# Build the scheduler service in release mode
-RUN cargo build --release --bin scheduler-service
+WORKDIR /app/sdks/rust_sdk/reference-services
+RUN cargo build --release --locked \
+        --bin registry-service --bin router-service --bin scheduler-service
 
-# Runtime stage
 FROM debian:bookworm-slim
 
-# Install runtime dependencies
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# The services have no signal handler, so they need tini as PID 1 to stop.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        libssl3 \
+        netcat-openbsd \
+        tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 sw4rm
 
-# Copy the binary from builder stage
-COPY --from=builder /build/target/release/scheduler-service /usr/local/bin/scheduler-service
+COPY --from=build /app/sdks/rust_sdk/reference-services/target/release/scheduler-service /usr/local/bin/
 
-# Set default port
-ENV SCHEDULER_PORT=50053
+# Without this the services log errors only.
+ENV RUST_LOG=info
+USER sw4rm
+WORKDIR /home/sw4rm
 
-# Expose port
 EXPOSE 50053
 
-# Run the scheduler service
-CMD ["/usr/local/bin/scheduler-service"]
+ENTRYPOINT ["tini", "--"]
+CMD ["scheduler-service"]

@@ -6,6 +6,7 @@ use crate::proto::sw4rm::router::{
 use crate::proto::sw4rm::common::MessageType;
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -25,10 +26,13 @@ pub struct MessageInfo {
     pub sequence_number: u64,
 }
 
+type AgentSender = mpsc::UnboundedSender<Result<StreamItem, Status>>;
+
 #[derive(Debug)]
 pub struct RouterServiceImpl {
-    agent_senders: Arc<DashMap<String, mpsc::UnboundedSender<Result<StreamItem, Status>>>>,
+    agent_senders: Arc<DashMap<String, AgentSender>>,
     message_log: Arc<DashMap<String, MessageInfo>>,
+    next_seq: Arc<AtomicI64>,
 }
 
 impl RouterServiceImpl {
@@ -36,6 +40,7 @@ impl RouterServiceImpl {
         Self {
             agent_senders: Arc::new(DashMap::new()),
             message_log: Arc::new(DashMap::new()),
+            next_seq: Arc::new(AtomicI64::new(1)),
         }
     }
 
@@ -49,6 +54,12 @@ impl RouterServiceImpl {
             "total_messages": self.message_log.len(),
             "active_streams": self.agent_senders.len(),
         })
+    }
+
+    /// Drop a closed subscription, unless the agent has subscribed again.
+    fn forget(&self, agent_id: &str, closed: &AgentSender) {
+        self.agent_senders
+            .remove_if(agent_id, |_, current| current.same_channel(closed));
     }
 
     pub fn get_recent_messages(&self, limit: usize) -> Vec<MessageInfo> {
@@ -121,19 +132,22 @@ impl RouterService for RouterServiceImpl {
         let mut delivered_count = 0;
         
         for agent_id in &target_agents {
-            if let Some(sender) = self.agent_senders.get(agent_id) {
-                let stream_item = StreamItem {
-                    msg: Some(envelope.clone()),
-                };
-                
-                if sender.send(Ok(stream_item)).is_ok() {
-                    delivered_count += 1;
-                    debug!("Routed message {} to {}", message_id, agent_id);
-                } else {
-                    warn!("Failed to route message {} to {}", message_id, agent_id);
-                    // Remove broken sender
-                    self.agent_senders.remove(agent_id);
-                }
+            // Copied out of the map: the entry must not stay locked, or removing
+            // it below would wait for itself.
+            let Some(sender) = self.agent_senders.get(agent_id).map(|entry| entry.clone()) else {
+                continue;
+            };
+            let stream_item = StreamItem {
+                msg: Some(envelope.clone()),
+                seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+            };
+
+            if sender.send(Ok(stream_item)).is_ok() {
+                delivered_count += 1;
+                debug!("Routed message {} to {}", message_id, agent_id);
+            } else {
+                warn!("Failed to route message {} to {}", message_id, agent_id);
+                self.forget(agent_id, &sender);
             }
         }
 
@@ -176,8 +190,77 @@ impl RouterService for RouterServiceImpl {
 
         Ok(Response::new(stream))
     }
+
+    /// The lightweight reference router does not retain pending rows. It
+    /// exposes the ACK endpoint for wire compatibility, but reports that no
+    /// delivery was recorded; use the Python router for lease/redelivery
+    /// semantics.
+    async fn ack_delivery(
+        &self,
+        _request: Request<crate::proto::sw4rm::router::DeliveryAckRequest>,
+    ) -> Result<Response<crate::proto::sw4rm::router::DeliveryAckResponse>, Status> {
+        Ok(Response::new(crate::proto::sw4rm::router::DeliveryAckResponse {
+            recorded: false,
+        }))
+    }
 }
 
 pub fn create_service() -> RouterServiceServer<RouterServiceImpl> {
     RouterServiceServer::new(RouterServiceImpl::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::sw4rm::common::Envelope;
+    use std::time::Duration;
+
+    fn subscribe(agent_id: &str) -> Request<StreamRequest> {
+        Request::new(StreamRequest {
+            agent_id: agent_id.to_string(),
+        })
+    }
+
+    fn message() -> Request<SendMessageRequest> {
+        Request::new(SendMessageRequest {
+            msg: Some(Envelope {
+                producer_id: "sender".to_string(),
+                message_type: MessageType::Data as i32,
+                ..Default::default()
+            }),
+        })
+    }
+
+    #[test]
+    fn sending_after_a_subscriber_disconnects_does_not_hang() {
+        // A deadlock blocks its thread, so the send gets a thread of its own.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let router = RouterServiceImpl::new();
+                drop(router.stream_incoming(subscribe("gone")).await.unwrap());
+                let _kept = router.stream_incoming(subscribe("kept")).await.unwrap();
+                let sent = router.send_message(message()).await.unwrap().into_inner();
+                let left = router.get_status()["active_agents"].clone();
+                done.send((sent.accepted, left)).unwrap();
+            });
+        });
+        let (accepted, left) = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the send must finish");
+        assert!(accepted);
+        assert_eq!(left, serde_json::json!(["kept"]));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_closed_subscription_keeps_its_replacement() {
+        let router = RouterServiceImpl::new();
+        drop(router.stream_incoming(subscribe("agent")).await.unwrap());
+        let closed = router.agent_senders.get("agent").unwrap().clone();
+        let _new = router.stream_incoming(subscribe("agent")).await.unwrap();
+
+        router.forget("agent", &closed);
+        assert!(router.send_message(message()).await.unwrap().into_inner().accepted);
+    }
 }

@@ -38,6 +38,15 @@ spec:
           env:
             - name: SW4RM_SERVICE_NAME
               value: {{ $name }}
+            {{- if eq $name "scheduler" }}
+            {{- /* The default, localhost, is the scheduler's own pod. */}}
+            {{- range $peer := list "router" "registry" }}
+            {{- if (index $.Values.services $peer).enabled }}
+            - name: {{ upper $peer }}_HOST
+              value: {{ include "sw4rm-reference-services.fullname" $ }}-{{ $peer }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- with $svc.env }}
             {{- range . }}
             - name: {{ .name }}

@@ -1,0 +1,24 @@
+# Every image is built from the repository root.
+
+# Git data, .env files, credentials, caches and local tool state
+**/.*
+**/*.key
+**/*.pem
+
+# Build output and installed packages: images build their own
+**/__pycache__
+**/*.egg-info
+**/node_modules
+**/target
+venv
+sdks/js_sdk/dist
+sdks/js_sdk/protos
+
+# Data written by local runs
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.log
+**/client_server_llm
+**/generated_app
+**/logs

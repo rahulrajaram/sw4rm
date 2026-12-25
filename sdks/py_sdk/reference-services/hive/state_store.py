@@ -3,18 +3,39 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path))
     con.execute("PRAGMA journal_mode=WAL;")
-    con.execute("PRAGMA synchronous=NORMAL;")
+    con.execute("PRAGMA synchronous=FULL;")
     con.execute("PRAGMA foreign_keys=ON;")
     con.execute("PRAGMA busy_timeout=5000;")
     return con
+
+
+@contextmanager
+def _transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    """One write transaction: it all commits, or none of it does.
+
+    BEGIN IMMEDIATE takes the write lock first, so no other writer can change
+    a row between a SELECT and the UPDATE or DELETE that follows it.
+    """
+    con = _connect(path)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            yield con
+        except BaseException:
+            con.rollback()
+            raise
+        con.commit()
+    finally:
+        con.close()
 
 
 def _loads_json(value: Optional[str]) -> dict:
@@ -110,7 +131,13 @@ class RegistryStateStore:
 
 
 class RouterStateStore:
-    """Persistence helper for router queues and message log."""
+    """The router's queues and message log.
+
+    A queued message is one row per recipient. It is `pending` until a stream
+    claims it, `in_flight` until the consumer acknowledges it, and then gone.
+    Opening a store changes no rows; a starting router calls
+    `recover_in_flight` itself.
+    """
 
     def __init__(self, db_path: str):
         self.path = Path(db_path)
@@ -152,6 +179,18 @@ class RouterStateStore:
                 """
             )
             con.execute("CREATE INDEX IF NOT EXISTS idx_router_pending_agent_seq ON router_pending_messages(agent_id, seq)")
+            # Consumer-ACK delivery contract: lease-based in-flight tracking.
+            # Migrate databases created before the AckDelivery RPC.
+            existing_cols = {
+                row[1] for row in con.execute("PRAGMA table_info(router_pending_messages)").fetchall()
+            }
+            for col, ddl in (
+                ("status", "ALTER TABLE router_pending_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"),
+                ("in_flight_since", "ALTER TABLE router_pending_messages ADD COLUMN in_flight_since REAL"),
+                ("delivery_attempts", "ALTER TABLE router_pending_messages ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if ddl is not None and col not in existing_cols:
+                    con.execute(ddl)
             con.commit()
         finally:
             con.close()
@@ -177,6 +216,7 @@ class RouterStateStore:
             con.close()
 
     def load_message_log(self, limit: Optional[int] = None) -> List[dict]:
+        """The newest messages (all without a limit), oldest first."""
         con = _connect(self.path)
         try:
             if limit and limit > 0:
@@ -199,7 +239,7 @@ class RouterStateStore:
                 payload_size,
                 message_blob,
                 created_at,
-            ) in rows:
+            ) in reversed(rows):
                 records.append(
                     {
                         "message_id": message_id,
@@ -216,47 +256,23 @@ class RouterStateStore:
         finally:
             con.close()
 
-    def enqueue_message(self, agent_id: str, envelope_message_bytes: bytes, message_id: str) -> int:
+    def accept_message(
+        self,
+        envelope,
+        payload_size: int,
+        recipients: Iterable[str],
+        max_pending: int,
+    ) -> List[str]:
+        """Log a message and queue it for each recipient, in one transaction.
+
+        A recipient that already has `max_pending` waiting messages is skipped.
+        Returns the recipients the message was queued for.
+        """
         now = time.time()
-        con = _connect(self.path)
-        try:
-            cur = con.cursor()
-            cur.execute(
-                "INSERT INTO router_pending_messages (agent_id, message_id, message_blob, created_at) VALUES (?, ?, ?, ?)",
-                (agent_id, message_id, sqlite3.Binary(envelope_message_bytes), now),
-            )
-            con.commit()
-            return int(cur.lastrowid)
-        finally:
-            con.close()
-
-    def dequeue_message(self, seq: int) -> None:
-        con = _connect(self.path)
-        try:
-            con.execute("DELETE FROM router_pending_messages WHERE seq = ?", (seq,))
-            con.commit()
-        finally:
-            con.close()
-
-    def load_pending_messages(self) -> Dict[str, List[Tuple[int, bytes]]]:
-        con = _connect(self.path)
-        try:
-            rows = con.execute(
-                "SELECT seq, agent_id, message_blob FROM router_pending_messages ORDER BY seq ASC"
-            ).fetchall()
-            pending: Dict[str, List[Tuple[int, bytes]]] = {}
-            for seq, agent_id, message_blob in rows:
-                if message_blob is None:
-                    continue
-                pending.setdefault(agent_id, []).append((int(seq), bytes(message_blob)))
-            return pending
-        finally:
-            con.close()
-
-    def record_message(self, envelope, envelope_payload_size: int) -> None:
-        now = time.time()
-        con = _connect(self.path)
-        try:
+        message_id = str(envelope.message_id or "")
+        blob = sqlite3.Binary(envelope.SerializeToString())
+        queued: List[str] = []
+        with _transaction(self.path) as con:
             con.execute(
                 """
                 INSERT INTO router_message_log (
@@ -271,17 +287,107 @@ class RouterStateStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    str(envelope.message_id or ""),
-                    sqlite3.Binary(envelope.SerializeToString()),
+                    message_id,
+                    blob,
                     str(envelope.producer_id),
                     str(envelope.content_type),
                     str(envelope.correlation_id),
                     _to_int(envelope.sequence_number, 0),
-                    envelope_payload_size,
+                    payload_size,
                     now,
                 ),
             )
-            con.commit()
+            for agent_id in recipients:
+                (waiting,) = con.execute(
+                    "SELECT COUNT(*) FROM router_pending_messages WHERE agent_id = ? AND status = 'pending'",
+                    (agent_id,),
+                ).fetchone()
+                if waiting >= max_pending:
+                    continue
+                con.execute(
+                    "INSERT INTO router_pending_messages (agent_id, message_id, message_blob, created_at) VALUES (?, ?, ?, ?)",
+                    (agent_id, message_id, blob, now),
+                )
+                queued.append(agent_id)
+        return queued
+
+    def claim_next(self, agent_id: str, now: Optional[float] = None) -> Optional[Tuple[int, bytes]]:
+        """Mark the agent's oldest pending message in-flight and return it."""
+        ts = time.time() if now is None else now
+        with _transaction(self.path) as con:
+            row = con.execute(
+                """
+                SELECT seq, message_blob FROM router_pending_messages
+                WHERE agent_id = ? AND status = 'pending'
+                ORDER BY seq ASC LIMIT 1
+                """,
+                (agent_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            con.execute(
+                """
+                UPDATE router_pending_messages
+                SET status = 'in_flight', in_flight_since = ?, delivery_attempts = delivery_attempts + 1
+                WHERE seq = ?
+                """,
+                (ts, row[0]),
+            )
+            return int(row[0]), bytes(row[1])
+
+    def discard_message(self, seq: int) -> None:
+        """Drop a message that can never be delivered."""
+        with _transaction(self.path) as con:
+            con.execute("DELETE FROM router_pending_messages WHERE seq = ?", (seq,))
+
+    def ack_delivery(self, seq: int, agent_id: str) -> bool:
+        """Consumer acknowledged delivery: release the row.
+
+        Returns True when a row was released; False when the seq is unknown
+        (already acked, or back to pending for redelivery).
+        """
+        with _transaction(self.path) as con:
+            return con.execute(
+                "DELETE FROM router_pending_messages "
+                "WHERE seq = ? AND agent_id = ? AND status = 'in_flight'",
+                (seq, agent_id),
+            ).rowcount > 0
+
+    def expire_in_flight(self, lease_seconds: float, now: Optional[float] = None) -> int:
+        """Make in-flight messages whose lease ran out pending again."""
+        ts = time.time() if now is None else now
+        return self._return_to_pending("in_flight_since < ?", (ts - float(lease_seconds),))
+
+    def reset_in_flight(self, agent_id: str) -> int:
+        """Make one agent's in-flight messages pending again (new stream)."""
+        return self._return_to_pending("agent_id = ?", (agent_id,))
+
+    def recover_in_flight(self) -> int:
+        """Make every in-flight message pending again.
+
+        Only for a starting router: the streams that held these messages ended
+        with the previous process.
+        """
+        return self._return_to_pending("1", ())
+
+    def _return_to_pending(self, condition: str, args: Tuple) -> int:
+        with _transaction(self.path) as con:
+            return con.execute(
+                "UPDATE router_pending_messages SET status = 'pending', in_flight_since = NULL "
+                f"WHERE status = 'in_flight' AND {condition}",
+                args,
+            ).rowcount
+
+    def pending_counts(self) -> Dict[str, int]:
+        """How many messages wait for each agent that has any."""
+        con = _connect(self.path)
+        try:
+            return dict(
+                con.execute(
+                    "SELECT agent_id, COUNT(*) FROM router_pending_messages "
+                    "WHERE status = 'pending' GROUP BY agent_id"
+                ).fetchall()
+            )
         finally:
             con.close()
 
@@ -369,10 +475,10 @@ class SchedulerStateStore:
         finally:
             con.close()
 
-    def save_task(self, task_id: str, task: dict) -> None:
+    def submit_task(self, task_id: str, task: dict, activity: dict) -> None:
+        """Save a task and its first activity entry, in one transaction."""
         now = time.time()
-        con = _connect(self.path)
-        try:
+        with _transaction(self.path) as con:
             con.execute(
                 """
                 INSERT INTO scheduler_tasks (
@@ -411,9 +517,28 @@ class SchedulerStateStore:
                     now,
                 ),
             )
-            con.commit()
-        finally:
-            con.close()
+            con.execute(
+                """
+                INSERT INTO scheduler_activity (
+                    agent_id,
+                    task_id,
+                    repo_id,
+                    worktree_id,
+                    branch,
+                    description,
+                    timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.get("agent_id", ""),
+                    task_id,
+                    activity.get("repo_id", ""),
+                    activity.get("worktree_id", ""),
+                    activity.get("branch", ""),
+                    activity.get("description", ""),
+                    activity.get("timestamp", ""),
+                ),
+            )
 
     def update_task_status(self, task_id: str, status: str, preempt_reason: Optional[str] = None) -> None:
         now = time.time()
@@ -429,58 +554,13 @@ class SchedulerStateStore:
         finally:
             con.close()
 
-    def append_activity(self, agent_id: str, entry: dict) -> None:
-        con = _connect(self.path)
-        try:
-            con.execute(
-                """
-                INSERT INTO scheduler_activity (
-                    agent_id,
-                    task_id,
-                    repo_id,
-                    worktree_id,
-                    branch,
-                    description,
-                    timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    agent_id,
-                    entry.get("task_id", ""),
-                    entry.get("repo_id", ""),
-                    entry.get("worktree_id", ""),
-                    entry.get("branch", ""),
-                    entry.get("description", ""),
-                    entry.get("timestamp", ""),
-                ),
-            )
-            con.commit()
-        finally:
-            con.close()
-
     def clear_activity(self, agent_id: str, task_ids: Optional[Sequence[str]]) -> int:
-        con = _connect(self.path)
-        try:
-            if not task_ids:
-                purged = con.execute(
-                    "SELECT COUNT(*) FROM scheduler_activity WHERE agent_id = ?",
-                    (agent_id,),
-                ).fetchone()[0]
-                con.execute("DELETE FROM scheduler_activity WHERE agent_id = ?", (agent_id,))
-                con.commit()
-                return int(purged)
-
-            placeholders = ",".join("?" for _ in task_ids)
-            params = [agent_id, *task_ids]
-            purged = con.execute(
-                f"SELECT COUNT(*) FROM scheduler_activity WHERE agent_id = ? AND task_id IN ({placeholders})",
-                params,
-            ).fetchone()[0]
-            con.execute(
-                f"DELETE FROM scheduler_activity WHERE agent_id = ? AND task_id IN ({placeholders})",
-                params,
-            )
-            con.commit()
-            return int(purged)
-        finally:
-            con.close()
+        """Delete an agent's entries, all of them when no task is named."""
+        condition, args = "agent_id = ?", [agent_id]
+        if task_ids:
+            condition += f" AND task_id IN ({','.join('?' for _ in task_ids)})"
+            args += task_ids
+        with _transaction(self.path) as con:
+            return con.execute(
+                f"DELETE FROM scheduler_activity WHERE {condition}", args
+            ).rowcount

@@ -43,7 +43,11 @@ defmodule Sw4rm.NegotiationRoom do
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
-  @doc "Submit a `%Proposal{}` to the room."
+  @doc """
+  Submit a `%Proposal{}` to the room.
+
+  An invalid quorum policy is refused with `{:error, {:invalid_quorum_policy, reason}}`.
+  """
   def submit_proposal(server, proposal), do: GenServer.call(server, {:submit, proposal})
 
   @doc "Add a `%Critique{}` for the given artifact ID."
@@ -90,10 +94,10 @@ defmodule Sw4rm.NegotiationRoom do
 
   @impl true
   def handle_call({:submit, %Proposal{} = p}, _from, s) do
-    if Map.has_key?(s.proposals, p.artifact_id) do
-      {:reply, {:error, :already_exists}, s}
-    else
-      policy = p.quorum_policy || Sw4rm.QuorumPolicy.default_policy()
+    policy = p.quorum_policy || Sw4rm.QuorumPolicy.default_policy()
+
+    with false <- Map.has_key?(s.proposals, p.artifact_id),
+         :ok <- Sw4rm.QuorumPolicy.validate(policy) do
       proposal = %{p | quorum_policy: policy}
 
       s =
@@ -108,6 +112,9 @@ defmodule Sw4rm.NegotiationRoom do
       s = schedule_collection_timeout(s, proposal)
 
       {:reply, {:ok, p.artifact_id}, s}
+    else
+      true -> {:reply, {:error, :already_exists}, s}
+      {:error, reason} -> {:reply, {:error, {:invalid_quorum_policy, reason}}, s}
     end
   end
 
@@ -178,7 +185,7 @@ defmodule Sw4rm.NegotiationRoom do
 
       proposal = Map.get(s.proposals, artifact_id)
       votes = Map.get(s.votes, artifact_id, [])
-      requested = proposal.requested_critics || []
+      requested = Enum.uniq(proposal.requested_critics || [])
       policy = proposal.quorum_policy || Sw4rm.QuorumPolicy.default_policy()
 
       {result, details} = Sw4rm.QuorumPolicy.evaluate(votes, requested, policy)

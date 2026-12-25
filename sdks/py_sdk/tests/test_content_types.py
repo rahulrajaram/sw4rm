@@ -384,11 +384,14 @@ class TestGlobalDefaultRegistry:
         assert registry.get_schema(SCHEDULER_COMMAND) is not None
         assert registry.get_schema(AGENT_REPORT) is not None
 
-    def test_register_standard_types_without_argument_uses_default(self):
+    def test_register_standard_types_without_argument_uses_default(self, monkeypatch):
         """Test register_standard_types without argument uses global registry."""
-        # This is a behavioral test - we can't easily verify it uses the global
-        # registry without side effects, but we can ensure it doesn't crash
+        registry = ContentTypeRegistry()
+        monkeypatch.setattr("sw4rm.content_types._default_registry", registry)
+
         register_standard_types()
+
+        assert registry.get_schema(SCHEDULER_SEED) is not None
 
 
 class TestSchedulerSeedValidation:

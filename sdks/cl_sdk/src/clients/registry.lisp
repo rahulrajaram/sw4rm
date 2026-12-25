@@ -56,14 +56,13 @@ Example:
 (defmethod register-agent ((client registry-client) agent-descriptor)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-register-agent-request agent-descriptor))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.registry.RegistryService/RegisterAgent"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-register-agent-response response-bytes)))))
+    (let* ((request-bytes (encode-register-agent-request agent-descriptor))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.registry.RegistryService/RegisterAgent"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-register-agent-response response-bytes))))
 
 (defgeneric deregister-agent (client agent-id &optional reason)
   (:documentation "Deregister an agent from the registry.
@@ -88,14 +87,13 @@ Example:
 (defmethod deregister-agent ((client registry-client) agent-id &optional (reason ""))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-deregister-agent-request agent-id reason))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.registry.RegistryService/DeregisterAgent"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-deregister-agent-response response-bytes)))))
+    (let* ((request-bytes (encode-deregister-agent-request agent-id reason))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.registry.RegistryService/DeregisterAgent"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-deregister-agent-response response-bytes))))
 
 (defgeneric heartbeat (client agent-id state &optional health-metrics)
   (:documentation "Send a heartbeat to maintain agent registration.
@@ -123,27 +121,26 @@ Example:
 (defmethod heartbeat ((client registry-client) agent-id state &optional health-metrics)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((state-int (if (integerp state) state
-                            ;; Map keyword states to AgentState enum values
-                            (case state
-                              (:idle    2)   ; RUNNABLE
-                              (:busy    4)   ; RUNNING
-                              (:offline 11)  ; SHUTTING_DOWN
-                              (t 0))))       ; UNSPECIFIED
-             (health-alist (if (and health-metrics (listp health-metrics))
-                               (mapcar (lambda (pair)
-                                         (cons (princ-to-string (car pair))
-                                               (princ-to-string (cdr pair))))
-                                       health-metrics)
-                               nil))
-             (request-bytes (encode-heartbeat-request agent-id state-int health-alist))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.registry.RegistryService/Heartbeat"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-heartbeat-response response-bytes)))))
+    (let* ((state-int (if (integerp state) state
+                          ;; Map keyword states to AgentState enum values
+                          (case state
+                            (:idle    2)   ; RUNNABLE
+                            (:busy    4)   ; RUNNING
+                            (:offline 11)  ; SHUTTING_DOWN
+                            (t 0))))       ; UNSPECIFIED
+           (health-alist (if (and health-metrics (listp health-metrics))
+                             (mapcar (lambda (pair)
+                                       (cons (princ-to-string (car pair))
+                                             (princ-to-string (cdr pair))))
+                                     health-metrics)
+                             nil))
+           (request-bytes (encode-heartbeat-request agent-id state-int health-alist))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.registry.RegistryService/Heartbeat"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-heartbeat-response response-bytes))))
 
 (defgeneric discover-agents (client &key capability communication-class)
   (:documentation "Discover agents in the registry by criteria.
@@ -172,11 +169,10 @@ Example:
 (defmethod discover-agents ((client registry-client) &key capability communication-class)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      ;; Stub: In real implementation, this would call gRPC RegistryService.DiscoverAgents
-      (error 'rpc-error
-             :message "DiscoverAgents not implemented - requires gRPC integration"
-             :status-code "UNIMPLEMENTED" :details "Stub implementation"))))
+    ;; Stub: In real implementation, this would call gRPC RegistryService.DiscoverAgents
+    (error 'rpc-error
+           :message "DiscoverAgents not implemented - requires gRPC integration"
+           :status-code "UNIMPLEMENTED" :details "Stub implementation")))
 
 (defgeneric get-agent (client agent-id)
   (:documentation "Retrieve agent descriptor by ID.
@@ -204,8 +200,7 @@ Example:
 (defmethod get-agent ((client registry-client) agent-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      ;; Stub: In real implementation, this would call gRPC RegistryService.GetAgent
-      (error 'rpc-error
-             :message "GetAgent not implemented - requires gRPC integration"
-             :status-code "UNIMPLEMENTED" :details "Stub implementation"))))
+    ;; Stub: In real implementation, this would call gRPC RegistryService.GetAgent
+    (error 'rpc-error
+           :message "GetAgent not implemented - requires gRPC integration"
+           :status-code "UNIMPLEMENTED" :details "Stub implementation")))

@@ -22,6 +22,10 @@ jobs:
   smoke-evidence-lockstep:
     name: Smoke + Docs Lockstep
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        # An explicit bash shell enables pipefail, so `| tee` cannot hide failures.
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4

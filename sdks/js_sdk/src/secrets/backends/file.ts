@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, chmodSync } from 'node:fs'
+import { mkdirSync, readFileSync, existsSync, chmodSync } from 'node:fs'
+import { replaceFileSync } from '../../internal/files.js'
 import { join, dirname } from 'node:path'
 import type { SecretsBackend } from '../backend.js'
 import { SecretBackendError, SecretNotFound, SecretPermissionError } from '../errors.js'
@@ -40,10 +41,8 @@ export class FileBackend implements SecretsBackend {
   }
 
   private safeWrite(obj: Record<string, Record<string, string>>) {
-    const tmp = join(dirname(this.path), `.secrets.${Date.now()}.${Math.random().toString(16).slice(2)}`)
     try {
-      writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 })
-      renameSync(tmp, this.path)
+      replaceFileSync(this.path, JSON.stringify(obj, null, 2), 0o600)
       this.enforceFilePerms()
     } catch (e: any) {
       throw new SecretBackendError(String(e))

@@ -1,22 +1,33 @@
+# Build from the repository root:
+#   docker build -f sdks/py_sdk/reference-services/docker/Dockerfile.registry .
 FROM python:3.11-slim
+
+RUN useradd --create-home --uid 10001 sw4rm \
+    && install -d -o sw4rm -g sw4rm /var/lib/sw4rm
 
 WORKDIR /app
 
-# Copy SDK and install in editable mode (local build context includes repo root)
-COPY sdks/py_sdk /app/sdks/py_sdk
-RUN pip install --no-cache-dir -e /app/sdks/py_sdk
-
-# Copy service files and install service requirements
+COPY sdks/py_sdk/requirements.txt ./sdk-requirements.txt
 COPY sdks/py_sdk/reference-services/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r sdk-requirements.txt -r requirements.txt
 
-# Copy registry service implementation
-COPY sdks/py_sdk/reference-services/hive/state_store.py ./state_store.py
-COPY sdks/py_sdk/reference-services/hive/registry_service.py ./registry_service.py
+COPY protos ./protos
+COPY sdks/py_sdk ./sdks/py_sdk
 
-# Expose registry port
+# The protobuf stubs are not in Git, so generate them as `make protos` does.
+# The service user must be able to read files copied from a private checkout.
+RUN out=sdks/py_sdk/sw4rm/protos && mkdir -p "$out" \
+    && python -m grpc_tools.protoc -Iprotos --python_out="$out" --grpc_python_out="$out" protos/*.proto \
+    && sed -i 's/^import \(.*_pb2\)/from . import \1/' "$out"/*_pb2.py "$out"/*_pb2_grpc.py \
+    && pip install --no-cache-dir --no-deps -e ./sdks/py_sdk \
+    && chmod -R a+rX sdks
+
+WORKDIR /app/sdks/py_sdk/reference-services/hive
+
+ENV REFERENCE_SERVICE_DB_DIR=/var/lib/sw4rm
+USER sw4rm
+
 EXPOSE 50052
 EXPOSE 9100
 
-# Run the registry service
 CMD ["python", "registry_service.py"]

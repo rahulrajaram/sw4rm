@@ -26,7 +26,7 @@ use tokio::time::{interval, Duration};
 #[tokio::main]
 async fn main() -> Result<()> {
     // Create a registry client
-    let mut registry = RegistryClient::new("http://localhost:50051").await?;
+    let mut registry = RegistryClient::new("http://localhost:50052").await?;
 
     // Create agent descriptor with capabilities
     let agent = AgentDescriptor::new(
@@ -97,7 +97,7 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut router = RouterClient::new("http://localhost:50052").await?;
+    let mut router = RouterClient::new("http://localhost:50051").await?;
 
     // Send a structured data message
     let envelope = EnvelopeBuilder::new(
@@ -122,12 +122,13 @@ async fn main() -> Result<()> {
     println!("Message sent: accepted={}, reason={}", result.accepted, result.reason);
 
     // Stream incoming messages for this agent
-    let mut stream = router.stream_incoming("receiver-agent").await?;
+    let mut stream = router.stream_incoming_with_seq("receiver-agent").await?;
     println!("Listening for incoming messages...");
 
     while let Some(envelope_result) = stream.next().await {
         match envelope_result {
-            Ok(envelope) => {
+            Ok(incoming) => {
+                let envelope = incoming.envelope;
                 println!("Received message: {} from {}", 
                         envelope.message_id, envelope.producer_id);
                 
@@ -143,6 +144,7 @@ async fn main() -> Result<()> {
                     constants::message_type::HEARTBEAT => handle_heartbeat(&envelope).await?,
                     _ => println!("Unknown message type: {}", envelope.message_type),
                 }
+                router.ack_delivered("receiver-agent", incoming.seq).await?;
             },
             Err(e) => {
                 eprintln!("Stream error: {}", e);
@@ -173,6 +175,40 @@ async fn handle_heartbeat(envelope: &EnvelopeData) -> Result<()> {
 }
 ```
 
+### At-least-once router delivery with ACKs
+
+Keep the router sequence from each stream item and acknowledge only after the
+consumer has completed its side effect. A delivery you do not acknowledge comes
+back after its lease expires, so leave it alone when a retry may succeed:
+
+```rust
+let mut stream = router.stream_incoming_with_seq("receiver-agent").await?;
+while let Some(result) = stream.next().await {
+    let incoming = result?;
+    let message_id = incoming.envelope.message_id.clone();
+
+    match process_message(&incoming.envelope).await {
+        Ok(()) => {
+            router
+                .ack_delivered("receiver-agent", incoming.seq)
+                .await?;
+        }
+        // This message can never be processed, so the router may discard it.
+        Err(Error::InvalidEnvelope(reason)) => {
+            router
+                .ack_permanent_failure("receiver-agent", incoming.seq, &message_id)
+                .await?;
+            eprintln!("Dropped {message_id}: {reason}");
+        }
+        Err(error) => eprintln!("Will retry {message_id}: {error}"),
+    }
+}
+```
+
+The sequence is stable across lease based redelivery. Consumers should use
+the envelope idempotency token (or another durable deduplication key) before
+performing a side effect.
+
 ## Tool Execution with Streaming
 
 Execute long-running tools with real-time progress streaming:
@@ -189,7 +225,7 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut tool_client = ToolClient::new("http://localhost:50055").await?;
+    let mut tool_client = ToolClient::new("http://localhost:50056").await?;
 
     // Configure execution policy for data processing tool
     let policy = ExecutionPolicyConfig {
@@ -591,7 +627,7 @@ async fn main() -> Result<()> {
 
     // Create channel with enterprise features
     let channel = create_intercepted_channel(
-        "http://localhost:50051",
+        "http://localhost:50052",
         Some(correlation_id.clone()),
         true // Enable all enterprise features (retry, metrics, timing)
     ).await?;
@@ -606,7 +642,7 @@ async fn main() -> Result<()> {
 
     let registry_result = async {
         // Create registry client (will inherit interceptors from channel)
-        let mut registry = RegistryClient::new("http://localhost:50051").await?;
+        let mut registry = RegistryClient::new("http://localhost:50052").await?;
         
         // Registration will automatically include:
         // - Correlation ID header
@@ -644,7 +680,7 @@ async fn main() -> Result<()> {
     );
 
     let _tool_result = async {
-        let mut tool_client = ToolClient::new("http://localhost:50055").await?;
+        let mut tool_client = ToolClient::new("http://localhost:50056").await?;
         
         info!("Starting monitored tool execution");
         
@@ -966,10 +1002,10 @@ async fn main() -> Result<()> {
         std::env::var("AGENT_NAME").unwrap_or_else(|_| "Production Agent".to_string()),
     )
     .with_registry_endpoint(
-        std::env::var("REGISTRY_ENDPOINT").unwrap_or_else(|_| "http://localhost:50051".to_string())
+        std::env::var("REGISTRY_ENDPOINT").unwrap_or_else(|_| "http://localhost:50052".to_string())
     )
     .with_router_endpoint(
-        std::env::var("ROUTER_ENDPOINT").unwrap_or_else(|_| "http://localhost:50052".to_string())
+        std::env::var("ROUTER_ENDPOINT").unwrap_or_else(|_| "http://localhost:50051".to_string())
     )
     .with_scheduler_endpoint(
         std::env::var("SCHEDULER_ENDPOINT").unwrap_or_else(|_| "http://localhost:50053".to_string())

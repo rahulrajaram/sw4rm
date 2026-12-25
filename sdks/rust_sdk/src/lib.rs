@@ -62,9 +62,17 @@
 //! }
 //! ```
 
+// clippy::result_large_err: `error::Error` carries inline payload fields that
+// exceed the 128-byte Err-size threshold enforced by clippy >= 1.87 (this lint
+// did not fire on the toolchain the crate was originally linted with). Boxing
+// the large variants is a dedicated refactor tracked as a known follow-up;
+// the allow is scoped crate-wide until then.
+#![allow(clippy::result_large_err)]
+
 pub mod ack_integration;
 pub mod acks;
 pub mod activity_buffer;
+mod activity_journal;
 pub mod audit;
 pub mod clients;
 pub mod config;
@@ -82,6 +90,7 @@ pub mod worktree_state;
 
 // Phase 3: New modules for SDK parity
 pub mod policy_store;
+pub mod quorum;
 pub mod voting;
 
 // Phase 4: Parity modules
@@ -105,22 +114,28 @@ pub use types::*;
 // Phase 3: Re-export new modules
 pub use audit::{
     AuditPolicy, AuditProof, AuditRecord, Auditor, InMemoryAuditor, NoOpAuditor,
-    compute_envelope_hash, create_simple_proof, verify_audit_proof,
+    compute_envelope_hash, create_keyed_proof, create_simple_proof, verify_audit_proof,
+    verify_keyed_proof,
 };
 pub use policy_store::{
     EffectivePolicy, EscalationPolicy, ExecutionPolicy, InMemoryPolicyStore,
     JsonFilePolicyStore, NegotiationPolicy, PolicyStore, ScoringConfig,
 };
-pub use voting::{
-    AggregationStrategy, BordaCountAggregator, ConfidenceWeightedAggregator,
-    MajorityVoteAggregator, SimpleAverageAggregator, VotingAggregator,
+pub use quorum::{
+    default_policy as default_quorum_policy, evaluate as evaluate_quorum, AbstainVote, CriticId,
+    DecidedWithAbstains, DecidedWithAvailable, EscalateHitl, FailureAction, MinimumFraction,
+    MinimumVotes, QuorumFailure, QuorumOutcome, QuorumPolicy, QuorumRule, RequireAll,
 };
 pub use state_transitions::{
     is_valid_transition, valid_transitions, validate_transition,
     StateTransitionError as AgentStateTransitionError, state_name,
 };
+pub use voting::{
+    AggregationStrategy, BordaCountAggregator, ConfidenceWeightedAggregator,
+    MajorityVoteAggregator, SimpleAverageAggregator, VotingAggregator,
+};
 pub use idempotency::{
-    compute_deterministic_hash, make_idempotency_token, create_idempotency_token,
+    compute_deterministic_hash, make_idempotency_token, create_idempotency_token, compute_idempotency_token,
 };
 
 // Generated protobuf code

@@ -3,6 +3,10 @@
 
 (in-package :sw4rm-sdk)
 
+#+sbcl
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
+
 ;;; Condition Types
 
 (define-condition secret-not-found (error)
@@ -70,7 +74,7 @@
   ((file-path
     :initarg :file-path
     :accessor backend-file-path
-    :type string
+    :type (or string pathname)
     :initform (merge-pathnames ".secrets.json" (user-homedir-pathname))
     :documentation "Path to JSON file storing secrets.")
 
@@ -85,11 +89,28 @@
     :initform (bt:make-recursive-lock "file-backend-lock")
     :documentation "Lock for thread-safe operations."))
   (:documentation "File-based secret backend storing secrets in a JSON file.
-                   Secrets are cached in memory and persisted to disk."))
+                   Secrets are cached in memory and persisted to disk as
+                   plaintext with mode 0600. Saving is refused on
+                   implementations other than SBCL, which cannot set the mode."))
 
 (defmethod initialize-instance :after ((backend file-backend) &key)
   "Load secrets from file on initialization."
   (load-secrets-from-file backend))
+
+(defun %tighten-secret-permissions (path)
+  "Remove group and other access from an existing file at PATH.
+Warn if that fails: the file may be a read-only mount owned by someone else,
+and refusing to read it would protect nothing."
+  #+sbcl
+  (handler-case
+      (let ((name (sb-ext:native-namestring path)))
+        (unless (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat name))))
+          (sb-posix:chmod name #o600)))
+    (error (e)
+      (warn "Failed to tighten permissions on ~A: ~A" path e)))
+  #-sbcl
+  (warn "Cannot check that ~A is private to its owner on ~A"
+        path (lisp-implementation-type)))
 
 (defun load-secrets-from-file (backend)
   "Load secrets from JSON file into cache.
@@ -99,6 +120,8 @@
   (bt:with-recursive-lock-held ((backend-lock backend))
     (let ((file-path (backend-file-path backend)))
       (when (probe-file file-path)
+        ;; An older file may be readable by others.
+        (%tighten-secret-permissions (probe-file file-path))
         (handler-case
             (with-open-file (stream file-path :direction :input)
               (let ((json-data (json:decode-json stream)))
@@ -108,7 +131,11 @@
                         (value (cdr (assoc :value entry))))
                     (setf (gethash key (backend-cache backend)) value)))))
           (error (e)
-            (warn "Failed to load secrets from ~A: ~A" file-path e)))))))
+            ;; Going on with no secrets would erase the file on the next write.
+            (error 'secret-backend-error
+                   :backend backend
+                   :operation :load
+                   :reason (format nil "~A" e))))))))
 
 (defun save-secrets-to-file (backend)
   "Save secrets from cache to JSON file.
@@ -126,15 +153,11 @@
                        entries))
                (backend-cache backend))
 
-      ;; Write to file
+      ;; The file is private from the moment it is created.
       (handler-case
           (progn
             (ensure-directories-exist file-path)
-            (with-open-file (stream file-path
-                                   :direction :output
-                                   :if-exists :supersede
-                                   :if-does-not-exist :create)
-              (json:encode-json entries stream)))
+            (%atomic-json-write file-path entries :private t))
         (error (e)
           (error 'secret-backend-error
                  :backend backend

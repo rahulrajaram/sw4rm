@@ -25,6 +25,7 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
+import { parseSseObject, postJson, readSseData, type JsonObject } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
@@ -173,88 +174,17 @@ export class AnthropicClient implements LlmClient {
    * @returns LlmResponse with generated content and metadata.
    */
   async query(prompt: string, opts?: QueryOptions): Promise<LlmResponse> {
-    const useModel = opts?.model ?? this.defaultModel;
-    const maxTokens = opts?.maxTokens ?? 4096;
-    const temperature = opts?.temperature ?? 1.0;
-    const systemPrompt = opts?.systemPrompt;
-
-    const estimated = this.estimateTokens(prompt, systemPrompt);
-    await this.rateLimiter.acquire(estimated);
-
-    const requestBody: Record<string, unknown> = {
-      model: useModel,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: maxTokens,
-      temperature,
-    };
-    if (systemPrompt) {
-      requestBody['system'] = systemPrompt;
-    }
-
-    let response: Response;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      response = await fetch(BASE_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': this.apiKey,
-          'anthropic-version': ANTHROPIC_VERSION,
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new LlmTimeoutError(
-          `Anthropic request timed out after ${this.timeoutMs}ms`,
-        );
-      }
-      throw new LlmError(`Anthropic network error: ${String(err)}`);
-    }
-
-    if (!response.ok) {
-      let errorBody: Record<string, unknown> | null = null;
-      let errorMessage = response.statusText;
-      try {
-        errorBody = (await response.json()) as Record<string, unknown>;
-        const errorObj = errorBody?.['error'] as Record<string, unknown> | undefined;
-        errorMessage = (errorObj?.['message'] as string) ?? errorMessage;
-      } catch {
-        // Could not parse error body
-      }
-      throw this.mapError(response.status, errorBody, errorMessage);
-    }
-
-    const data = (await response.json()) as Record<string, unknown>;
+    const response = await this.send(prompt, opts);
+    const data = (await response.json()) as JsonObject;
     this.rateLimiter.recordSuccess();
 
-    // Extract text from content blocks
-    const contentBlocks = data['content'] as
-      | Array<Record<string, unknown>>
-      | undefined;
-    const textParts: string[] = [];
-    if (contentBlocks) {
-      for (const block of contentBlocks) {
-        if (block['type'] === 'text' && typeof block['text'] === 'string') {
-          textParts.push(block['text']);
-        }
-      }
-    }
-    const content = textParts.join('').trim();
-
-    const usageObj = data['usage'] as Record<string, unknown> | undefined;
-    const inputTokens = (usageObj?.['input_tokens'] as number) ?? 0;
-    const outputTokens = (usageObj?.['output_tokens'] as number) ?? 0;
-
+    const usage = data['usage'] as JsonObject | undefined;
     return {
-      content,
-      model: (data['model'] as string) ?? useModel,
+      content: textFromBlocks(data['content'] as JsonObject[] | undefined),
+      model: (data['model'] as string) ?? opts?.model ?? this.defaultModel,
       usage: {
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
+        input_tokens: (usage?.['input_tokens'] as number) ?? 0,
+        output_tokens: (usage?.['output_tokens'] as number) ?? 0,
       },
     };
   }
@@ -273,109 +203,57 @@ export class AnthropicClient implements LlmClient {
     prompt: string,
     opts?: QueryOptions,
   ): AsyncGenerator<string> {
-    const useModel = opts?.model ?? this.defaultModel;
-    const maxTokens = opts?.maxTokens ?? 4096;
-    const temperature = opts?.temperature ?? 1.0;
-    const systemPrompt = opts?.systemPrompt;
-
-    const estimated = this.estimateTokens(prompt, systemPrompt);
-    await this.rateLimiter.acquire(estimated);
-
-    const requestBody: Record<string, unknown> = {
-      model: useModel,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: maxTokens,
-      temperature,
-      stream: true,
-    };
-    if (systemPrompt) {
-      requestBody['system'] = systemPrompt;
+    const response = await this.send(prompt, opts, { stream: true });
+    for await (const payload of readSseData(response, 'Anthropic')) {
+      const event = parseSseObject(payload);
+      if (event?.['type'] === 'message_stop') break;
+      const text = event && textFromDelta(event);
+      if (text) yield text;
     }
-
-    let response: Response;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      response = await fetch(BASE_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': this.apiKey,
-          'anthropic-version': ANTHROPIC_VERSION,
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-    } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new LlmTimeoutError(
-          `Anthropic request timed out after ${this.timeoutMs}ms`,
-        );
-      }
-      throw new LlmError(`Anthropic network error: ${String(err)}`);
-    }
-
-    if (!response.ok) {
-      let errorBody: Record<string, unknown> | null = null;
-      let errorMessage = response.statusText;
-      try {
-        errorBody = (await response.json()) as Record<string, unknown>;
-        const errorObj = errorBody?.['error'] as Record<string, unknown> | undefined;
-        errorMessage = (errorObj?.['message'] as string) ?? errorMessage;
-      } catch {
-        // Could not parse error body
-      }
-      throw this.mapError(response.status, errorBody, errorMessage);
-    }
-
-    if (!response.body) {
-      throw new LlmError('Anthropic streaming response has no body');
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let streamCompleted = false;
-
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const payload = trimmed.slice(6);
-
-          try {
-            const event = JSON.parse(payload) as Record<string, unknown>;
-            const eventType = event['type'] as string | undefined;
-
-            if (eventType === 'content_block_delta') {
-              const delta = event['delta'] as Record<string, unknown> | undefined;
-              if (delta?.['type'] === 'text_delta') {
-                const text = delta['text'] as string | undefined;
-                if (text) yield text;
-              }
-            } else if (eventType === 'message_stop') {
-              streamCompleted = true;
-              return;
-            }
-          } catch {
-            // Skip malformed SSE chunks
-          }
-        }
-      }
-      // Stream ended naturally (reader done without message_stop event)
-      streamCompleted = true;
-    } finally {
-      reader.releaseLock();
-      if (streamCompleted) this.rateLimiter.recordSuccess();
-    }
+    this.rateLimiter.recordSuccess();
   }
+
+  /** Wait for rate-limit budget, then send one Messages API request. */
+  private async send(
+    prompt: string,
+    opts?: QueryOptions,
+    extra: JsonObject = {},
+  ): Promise<Response> {
+    const systemPrompt = opts?.systemPrompt;
+    await this.rateLimiter.acquire(this.estimateTokens(prompt, systemPrompt));
+    return postJson({
+      provider: 'Anthropic',
+      url: BASE_URL,
+      headers: {
+        'x-api-key': this.apiKey,
+        'anthropic-version': ANTHROPIC_VERSION,
+      },
+      body: {
+        model: opts?.model ?? this.defaultModel,
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: opts?.maxTokens ?? 4096,
+        temperature: opts?.temperature ?? 1.0,
+        ...extra,
+        ...(systemPrompt ? { system: systemPrompt } : {}),
+      },
+      timeoutMs: this.timeoutMs,
+      mapError: (status, body, message) => this.mapError(status, body, message),
+    });
+  }
+}
+
+/** Join the text blocks of a complete response. */
+function textFromBlocks(blocks: JsonObject[] | undefined): string {
+  return (blocks ?? [])
+    .filter((block) => block['type'] === 'text' && typeof block['text'] === 'string')
+    .map((block) => block['text'] as string)
+    .join('')
+    .trim();
+}
+
+/** The text added by one streaming event, if any. */
+function textFromDelta(event: JsonObject): string | undefined {
+  if (event['type'] !== 'content_block_delta') return undefined;
+  const delta = event['delta'] as JsonObject | undefined;
+  return delta?.['type'] === 'text_delta' ? (delta['text'] as string | undefined) : undefined;
 }

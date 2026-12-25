@@ -53,14 +53,13 @@ Example:
 (defmethod get-negotiation-policy ((client scheduler-policy-client))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-get-negotiation-policy-request))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/GetNegotiationPolicy"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-get-negotiation-policy-response response-bytes)))))
+    (let* ((request-bytes (encode-get-negotiation-policy-request))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/GetNegotiationPolicy"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-get-negotiation-policy-response response-bytes))))
 
 (defgeneric set-negotiation-policy (client policy)
   (:documentation "Set the global negotiation policy.
@@ -94,17 +93,16 @@ Example:
 (defmethod set-negotiation-policy ((client scheduler-policy-client) policy)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((policy-bytes (if (typep policy '(simple-array (unsigned-byte 8) (*)))
-                               policy
-                               (encode-negotiation-policy policy)))
-             (request-bytes (encode-set-negotiation-policy-request policy-bytes))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/SetNegotiationPolicy"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-set-negotiation-policy-response response-bytes)))))
+    (let* ((policy-bytes (if (typep policy '(simple-array (unsigned-byte 8) (*)))
+                             policy
+                             (encode-negotiation-policy policy)))
+           (request-bytes (encode-set-negotiation-policy-request policy-bytes))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/SetNegotiationPolicy"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-set-negotiation-policy-response response-bytes))))
 
 (defgeneric set-policy-profiles (client profiles)
   (:documentation "Set available policy profiles.
@@ -142,16 +140,15 @@ Example:
 (defmethod set-policy-profiles ((client scheduler-policy-client) profiles)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (if (typep profiles '(simple-array (unsigned-byte 8) (*)))
-                                profiles
-                                (encode-set-policy-profiles-request profiles)))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/SetPolicyProfiles"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-set-policy-profiles-response response-bytes)))))
+    (let* ((request-bytes (if (typep profiles '(simple-array (unsigned-byte 8) (*)))
+                              profiles
+                              (encode-set-policy-profiles-request profiles)))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/SetPolicyProfiles"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-set-policy-profiles-response response-bytes))))
 
 (defgeneric list-policy-profiles (client)
   (:documentation "List all available policy profiles.
@@ -176,14 +173,13 @@ Example:
 (defmethod list-policy-profiles ((client scheduler-policy-client))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (make-array 0 :element-type '(unsigned-byte 8)))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/ListPolicyProfiles"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-list-policy-profiles-response response-bytes)))))
+    (let* ((request-bytes (make-array 0 :element-type '(unsigned-byte 8)))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/ListPolicyProfiles"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-list-policy-profiles-response response-bytes))))
 
 (defgeneric get-effective-policy (client negotiation-id)
   (:documentation "Get the effective policy for a specific negotiation.
@@ -211,14 +207,13 @@ Example:
 (defmethod get-effective-policy ((client scheduler-policy-client) negotiation-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-get-effective-policy-request negotiation-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/GetEffectivePolicy"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-get-effective-policy-response response-bytes)))))
+    (let* ((request-bytes (encode-get-effective-policy-request negotiation-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/GetEffectivePolicy"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-get-effective-policy-response response-bytes))))
 
 (defgeneric submit-evaluation (client negotiation-id report)
   (:documentation "Submit an evaluation report for a negotiation round.
@@ -255,18 +250,17 @@ Example:
 (defmethod submit-evaluation ((client scheduler-policy-client) negotiation-id report)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((report-bytes (if (typep report '(simple-array (unsigned-byte 8) (*)))
-                               report
-                               (encode-policy-evaluation-report report))
-                 )
-             (request-bytes (encode-submit-evaluation-request negotiation-id report-bytes))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/SubmitEvaluation"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-submit-evaluation-response response-bytes)))))
+    (let* ((report-bytes (if (typep report '(simple-array (unsigned-byte 8) (*)))
+                             report
+                             (encode-policy-evaluation-report report))
+               )
+           (request-bytes (encode-submit-evaluation-request negotiation-id report-bytes))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/SubmitEvaluation"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-submit-evaluation-response response-bytes))))
 
 (defgeneric hitl-action (client negotiation-id action &optional rationale)
   (:documentation "Record a human-in-the-loop action for a negotiation.
@@ -295,11 +289,10 @@ Example:
                         &optional (rationale ""))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-hitl-action-request negotiation-id action rationale))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerPolicyService/HitlAction"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-hitl-action-response response-bytes)))))
+    (let* ((request-bytes (encode-hitl-action-request negotiation-id action rationale))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerPolicyService/HitlAction"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-hitl-action-response response-bytes))))

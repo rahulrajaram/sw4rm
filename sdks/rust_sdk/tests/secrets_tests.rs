@@ -61,6 +61,20 @@ fn file_backend_enforces_0600() {
         .unwrap();
     let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode2, 0o600);
+    // a successful write must not leave the plaintext temp behind
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn an_unreadable_file_fails_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    let backend = FileBackend::new(Some(path.clone())).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let key = SecretKey::new("provider.example.api_key");
+    let value = SecretValue::new("secret").unwrap();
+    assert!(backend.set(&Scope::global(), &key, &value).is_err());
 }
 
 #[test]
@@ -69,4 +83,37 @@ fn backend_selection_prefers_file_in_ci() {
     let (_b, name) = select_backend(Some(BackendMode::Auto)).expect("select backend");
     assert_eq!(name, "file");
     std::env::remove_var("CI");
+}
+
+#[test]
+fn damaged_file_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    let damaged = r#"{"global": {"api_key": "se"#;
+    std::fs::write(&path, damaged).unwrap();
+
+    let backend = FileBackend::new(Some(path.clone())).unwrap();
+    let key = SecretKey::new("other");
+    let value = SecretValue::new("v").unwrap();
+    assert!(backend.set(&Scope::global(), &key, &value).is_err());
+    assert!(backend.get(&Scope::global(), &key).is_err());
+    assert!(backend.list(None).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_file_is_private_and_ignores_a_planted_temporary_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    let planted = dir.path().join("secrets.json.tmp");
+    std::fs::write(&planted, "old").unwrap();
+
+    FileBackend::new(Some(path.clone())).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

@@ -2,8 +2,13 @@
 import json
 import os
 
+import grpc
 import pytest
 from unittest.mock import MagicMock
+
+from sw4rm.clients.router import RouterClient
+from sw4rm.clients.scheduler import SchedulerClient
+from sw4rm.protos import common_pb2, router_pb2, scheduler_pb2
 
 from a2a_gateway.agent_card import agent_descriptor_to_card, make_gateway_card
 from a2a_gateway.adapter import (
@@ -16,6 +21,30 @@ from a2a_gateway.adapter import (
     sw4rm_agent_state_to_a2a_task_state,
 )
 from a2a_gateway.server import A2AHTTPHandler, _dispatch, make_http_handler
+
+
+class _Stub:
+    """Answers one RPC and keeps the real protobuf requests it was sent."""
+
+    def __init__(self, **responses):
+        self.requests = []
+        for method, response in responses.items():
+            setattr(self, method, lambda request, response=response, **_: (
+                self.requests.append(request) or response))
+
+
+def _router(accepted=True, reason=""):
+    """The real SDK client, so every envelope must fit the canonical proto."""
+    client = RouterClient(grpc.insecure_channel("localhost:1"))
+    client._stub = _Stub(SendMessage=router_pb2.SendMessageResponse(accepted=accepted, reason=reason))
+    return client
+
+
+def _scheduler(enqueued=True):
+    client = SchedulerClient(grpc.insecure_channel("localhost:1"))
+    client._stub = _Stub(SubmitTask=scheduler_pb2.SubmitTaskResponse(accepted=True),
+                         RequestPreemption=scheduler_pb2.PreemptResponse(enqueued=enqueued))
+    return client
 
 
 class TestAgentCard:
@@ -88,14 +117,18 @@ class TestMessageTranslation:
             task_id="task-456",
         )
 
-        assert envelope["producer_id"] == "user-42"
-        assert envelope["consumer_id"] == "code-writer"
-        assert envelope["message_type"] == 2  # DATA
-        assert envelope["correlation_id"] == "task-456"
-        assert envelope["content_type"] == "application/json"
+        client = _router()
+        client.send_message(envelope)
+        wire = client._stub.requests[0].msg
+        assert wire.message_id
+        assert wire.producer_id == "a2a-gateway"
+        assert wire.message_type == common_pb2.DATA
+        assert wire.correlation_id == wire.idempotency_token == "task-456"
+        assert wire.content_type == "application/json"
+        assert wire.content_length == len(wire.payload)
 
-        # Payload should be JSON-parseable
-        payload = json.loads(envelope["payload"])
+        payload = json.loads(wire.payload)
+        assert payload["to"] == "code-writer"
         assert payload["a2a_task_id"] == "task-456"
         assert payload["role"] == "user"
         assert len(payload["parts"]) == 1
@@ -105,6 +138,20 @@ class TestMessageTranslation:
         envelope = a2a_message_to_sw4rm_envelope(message, "agent-x", "t1")
 
         assert envelope["producer_id"] == "a2a-gateway"
+
+    def test_message_to_envelope_ignores_caller_sender_metadata(self):
+        message = {
+            "role": "user",
+            "parts": [],
+            "metadata": {"sw4rm.sender": "spoofed-identity"},
+        }
+        envelope = a2a_message_to_sw4rm_envelope(message, "agent-x", "t1")
+        assert envelope["producer_id"] == "a2a-gateway"
+
+        envelope = a2a_message_to_sw4rm_envelope(
+            message, "agent-x", "t1", producer_id="authenticated-caller"
+        )
+        assert envelope["producer_id"] == "authenticated-caller"
 
     def test_envelope_to_message_json(self):
         payload = json.dumps({
@@ -217,8 +264,8 @@ class TestAdapter:
     """Tests for A2AToSW4RMAdapter end-to-end."""
 
     def test_send_message_creates_task(self):
-        mock_router = MagicMock()
-        adapter = A2AToSW4RMAdapter(router_client=mock_router)
+        router = _router()
+        adapter = A2AToSW4RMAdapter(router_client=router)
 
         message = {
             "role": "user",
@@ -228,7 +275,19 @@ class TestAdapter:
 
         assert task["id"]
         assert task["status"]["state"] == TaskState.WORKING
-        mock_router.send_message.assert_called_once()
+        assert len(router._stub.requests) == 1
+
+    def test_send_message_rejected_by_the_router_fails(self):
+        scheduler = _scheduler()
+        adapter = A2AToSW4RMAdapter(
+            router_client=_router(accepted=False, reason="No recipients available"),
+            scheduler_client=scheduler,
+        )
+        task = adapter.send_message({"parts": []}, target_agent_id="agent-1")
+
+        assert task["status"]["state"] == TaskState.FAILED
+        assert "No recipients available" in json.dumps(task["status"]["message"])
+        assert scheduler._stub.requests == []  # nothing to schedule
 
     def test_send_message_handles_routing_failure(self):
         mock_router = MagicMock()
@@ -249,15 +308,31 @@ class TestAdapter:
         assert fetched["id"] == task["id"]
 
     def test_cancel_task(self):
-        mock_scheduler = MagicMock()
-        adapter = A2AToSW4RMAdapter(scheduler_client=mock_scheduler)
+        scheduler = _scheduler()
+        adapter = A2AToSW4RMAdapter(scheduler_client=scheduler)
 
         message = {"role": "user", "parts": []}
         task = adapter.send_message(message, target_agent_id="agent-1")
 
         canceled = adapter.cancel_task(task["id"])
         assert canceled["status"]["state"] == TaskState.CANCELED
-        mock_scheduler.request_preemption.assert_called_once()
+        submitted, preempted = scheduler._stub.requests
+        assert (submitted.agent_id, submitted.task_id) == ("agent-1", task["id"])
+        assert (preempted.agent_id, preempted.task_id) == ("agent-1", task["id"])
+
+    def test_cancel_refused_by_the_scheduler_keeps_the_state(self):
+        adapter = A2AToSW4RMAdapter(scheduler_client=_scheduler(enqueued=False))
+        task = adapter.send_message({"parts": []}, target_agent_id="agent-1")
+
+        result = adapter.cancel_task(task["id"])
+        assert result["status"]["state"] == TaskState.WORKING
+        assert "Cancel failed" in json.dumps(result["status"]["message"])
+
+    def test_cancel_leaves_a_finished_task_alone(self):
+        adapter = A2AToSW4RMAdapter(router_client=_router(accepted=False))
+        task = adapter.send_message({"parts": []}, target_agent_id="agent-1")
+
+        assert adapter.cancel_task(task["id"])["status"]["state"] == TaskState.FAILED
 
     def test_cancel_nonexistent_task(self):
         adapter = A2AToSW4RMAdapter()

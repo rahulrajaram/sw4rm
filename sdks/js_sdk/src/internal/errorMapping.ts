@@ -184,34 +184,21 @@ export class PolicyViolationError extends Sw4rmError {
   }
 }
 
+const ERROR_CODE_BY_GRPC_STATUS: ReadonlyMap<number, ErrorCode> = new Map([
+  [GrpcStatus.OK, ErrorCode.ERROR_CODE_UNSPECIFIED],
+  [GrpcStatus.RESOURCE_EXHAUSTED, ErrorCode.BUFFER_FULL], // back-pressure
+  [GrpcStatus.NOT_FOUND, ErrorCode.NO_ROUTE], // no route to agent/service
+  [GrpcStatus.DEADLINE_EXCEEDED, ErrorCode.ACK_TIMEOUT], // generic timeout; specific TTL may come from server
+  [GrpcStatus.UNAVAILABLE, ErrorCode.AGENT_UNAVAILABLE],
+  [GrpcStatus.PERMISSION_DENIED, ErrorCode.PERMISSION_DENIED],
+  [GrpcStatus.UNAUTHENTICATED, ErrorCode.PERMISSION_DENIED],
+  [GrpcStatus.INVALID_ARGUMENT, ErrorCode.VALIDATION_ERROR],
+  [GrpcStatus.OUT_OF_RANGE, ErrorCode.VALIDATION_ERROR],
+  [GrpcStatus.FAILED_PRECONDITION, ErrorCode.VALIDATION_ERROR],
+  [GrpcStatus.UNIMPLEMENTED, ErrorCode.UNSUPPORTED_MESSAGE_TYPE],
+]);
+
+/** Map a gRPC status to an SDK error code; anything unlisted is internal. */
 export function mapGrpcStatusToErrorCode(status: number): ErrorCode {
-  switch (status) {
-    case GrpcStatus.OK:
-      return ErrorCode.ERROR_CODE_UNSPECIFIED;
-    case GrpcStatus.RESOURCE_EXHAUSTED:
-      return ErrorCode.BUFFER_FULL; // back-pressure
-    case GrpcStatus.NOT_FOUND:
-      return ErrorCode.NO_ROUTE; // no route to agent/service
-    case GrpcStatus.DEADLINE_EXCEEDED:
-      return ErrorCode.ACK_TIMEOUT; // generic timeout; specific TTL may come from server
-    case GrpcStatus.UNAVAILABLE:
-      return ErrorCode.AGENT_UNAVAILABLE;
-    case GrpcStatus.PERMISSION_DENIED:
-    case GrpcStatus.UNAUTHENTICATED:
-      return ErrorCode.PERMISSION_DENIED;
-    case GrpcStatus.INVALID_ARGUMENT:
-    case GrpcStatus.OUT_OF_RANGE:
-    case GrpcStatus.FAILED_PRECONDITION:
-      return ErrorCode.VALIDATION_ERROR;
-    case GrpcStatus.UNIMPLEMENTED:
-      return ErrorCode.UNSUPPORTED_MESSAGE_TYPE;
-    case GrpcStatus.ABORTED:
-    case GrpcStatus.INTERNAL:
-    case GrpcStatus.DATA_LOSS:
-    case GrpcStatus.CANCELLED:
-    case GrpcStatus.ALREADY_EXISTS:
-    case GrpcStatus.UNKNOWN:
-    default:
-      return ErrorCode.INTERNAL_ERROR;
-  }
+  return ERROR_CODE_BY_GRPC_STATUS.get(status) ?? ErrorCode.INTERNAL_ERROR;
 }

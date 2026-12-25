@@ -1,9 +1,82 @@
+use crate::activity_journal::ActivityJournal;
 use crate::{Error, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
+
+/// Replace `path` so that a crash leaves either the old or the new contents.
+///
+/// Everything is on disk before this returns, and a failure leaves no temporary
+/// file behind. On Unix a `private` file is readable by its owner only; any
+/// other file keeps the permissions it had.
+pub(crate) fn replace_file(path: &Path, contents: &str, private: bool) -> std::io::Result<()> {
+    replace_file_via(path, contents, private, || {
+        format!(".sw4rm-{}.tmp", uuid::Uuid::new_v4())
+    })
+}
+
+/// [`replace_file`] through the first name from `temp_name` that is unused.
+fn replace_file_via(
+    path: &Path,
+    contents: &str,
+    private: bool,
+    mut temp_name: impl FnMut() -> String,
+) -> std::io::Result<()> {
+    let kept = match fs::metadata(path) {
+        Ok(metadata) if !private => Some(metadata.permissions()),
+        _ => None,
+    };
+    // Never open an existing file or follow a link: someone else may own it.
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    if private || kept.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let (temp_path, mut file) = loop {
+        let temp_path = path.with_file_name(temp_name());
+        match options.open(&temp_path) {
+            Ok(file) => break (temp_path, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let result = (|| {
+        if let Some(permissions) = kept {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp_path, path)?;
+        sync_directory_of(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Make a rename to `path` survive a power loss.
+#[cfg(unix)]
+pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    // A bare file name has an empty parent, meaning the working directory.
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::File::open(directory)?.sync_all()
+}
+
+/// Other systems cannot open a directory to sync it.
+#[cfg(not(unix))]
+pub(crate) fn sync_directory_of(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Trait for persistence backends
 pub trait PersistenceBackend: Send + Sync {
@@ -12,20 +85,42 @@ pub trait PersistenceBackend: Send + Sync {
         records: HashMap<String, PersistentActivityRecord>,
         order: Vec<String>,
     ) -> Result<()>;
+
+    /// Store only what changed since the last save.
+    ///
+    /// `removed` applies first. A changed record keeps its place in the order
+    /// unless it was also removed; a new one goes last. The default returns
+    /// `Ok(false)`, which makes the buffer call [`Self::save_records`] with
+    /// everything instead.
+    fn save_changes(
+        &mut self,
+        _changed: &[&PersistentActivityRecord],
+        _removed: &[String],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn load_records(&mut self) -> Result<(HashMap<String, PersistentActivityRecord>, Vec<String>)>;
     fn clear(&mut self) -> Result<()>;
 }
 
 /// JSON file-based persistence backend
+///
+/// The file holds a full snapshot. Later changes are added to
+/// `<file>.journal`, so saving an ACK writes one record rather than all of
+/// them. Once that log is as large as the snapshot, the next save writes a new
+/// snapshot. Move or copy the two files together.
 #[derive(Debug)]
 pub struct JsonFilePersistence {
     file_path: std::path::PathBuf,
+    journal: ActivityJournal,
 }
 
 impl JsonFilePersistence {
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
+            journal: ActivityJournal::beside(file_path.as_ref()),
         }
     }
 }
@@ -41,6 +136,9 @@ struct PersistedData {
     records: HashMap<String, PersistentActivityRecord>,
     order: Vec<String>,
     version: String,
+    /// Names this full save; the log that extends it repeats the name.
+    #[serde(default)]
+    generation: Option<String>,
 }
 
 impl PersistenceBackend for JsonFilePersistence {
@@ -49,24 +147,37 @@ impl PersistenceBackend for JsonFilePersistence {
         records: HashMap<String, PersistentActivityRecord>,
         order: Vec<String>,
     ) -> Result<()> {
+        let generation = uuid::Uuid::new_v4().to_string();
         let data = PersistedData {
             records,
             order,
             version: "1.0".to_string(),
+            generation: Some(generation.clone()),
         };
 
-        // Atomic write: write to temp file, then rename
-        let temp_path = self.file_path.with_extension("tmp");
-        let json_data = serde_json::to_string_pretty(&data).map_err(Error::Serialization)?;
-
-        fs::write(&temp_path, json_data).map_err(Error::Io)?;
-
-        fs::rename(temp_path, &self.file_path).map_err(Error::Io)?;
-
+        // Payloads are arrays of numbers, so indenting would write a line per byte.
+        let json_data = serde_json::to_string(&data).map_err(Error::Serialization)?;
+        self.journal.stop();
+        replace_file(&self.file_path, &json_data, false).map_err(Error::Io)?;
+        self.journal.clear().map_err(Error::Io)?;
+        self.journal.start(generation, json_data.len());
         Ok(())
     }
 
+    fn save_changes(
+        &mut self,
+        changed: &[&PersistentActivityRecord],
+        removed: &[String],
+    ) -> Result<bool> {
+        if !self.file_path.exists() {
+            return Ok(false);
+        }
+        self.journal.append(changed, removed).map_err(Error::Io)
+    }
+
     fn load_records(&mut self) -> Result<(HashMap<String, PersistentActivityRecord>, Vec<String>)> {
+        // Until a load succeeds, changes have no snapshot they can extend.
+        self.journal.stop();
         if !self.file_path.exists() {
             return Ok((HashMap::new(), Vec::new()));
         }
@@ -74,16 +185,44 @@ impl PersistenceBackend for JsonFilePersistence {
         let content = fs::read_to_string(&self.file_path).map_err(Error::Io)?;
 
         if content.trim().is_empty() {
-            return Ok((HashMap::new(), Vec::new()));
+            return Err(Error::Persistence(format!(
+                "Activity buffer persistence file is empty: {}",
+                self.file_path.display()
+            )));
         }
 
-        let data: PersistedData = match serde_json::from_str(&content) {
-            Ok(d) => d,
-            Err(_) => {
-                // Gracefully handle corrupted/empty content by returning empty
-                return Ok((HashMap::new(), Vec::new()));
+        let mut data: PersistedData = serde_json::from_str(&content).map_err(|error| {
+            Error::Persistence(format!(
+                "Activity buffer persistence file is corrupted: {}: {}",
+                self.file_path.display(),
+                error
+            ))
+        })?;
+
+        let entries = self
+            .journal
+            .replay(data.generation.take(), content.len())
+            .map_err(|error| {
+                Error::Persistence(format!(
+                    "Activity buffer log is corrupted: {}.journal: {}",
+                    self.file_path.display(),
+                    error
+                ))
+            })?;
+        for entry in entries {
+            if !entry.remove.is_empty() {
+                data.order.retain(|id| !entry.remove.contains(id));
+                for id in &entry.remove {
+                    data.records.remove(id);
+                }
             }
-        };
+            for record in entry.put {
+                let id = record.message_id.clone();
+                if data.records.insert(id.clone(), record).is_none() {
+                    data.order.push(id);
+                }
+            }
+        }
 
         // Validate data consistency
         let valid_order: Vec<String> = data
@@ -99,7 +238,7 @@ impl PersistenceBackend for JsonFilePersistence {
         if self.file_path.exists() {
             fs::remove_file(&self.file_path).map_err(Error::Io)?;
         }
-        Ok(())
+        self.journal.clear().map_err(Error::Io)
     }
 }
 
@@ -168,15 +307,120 @@ mod tests {
     }
 
     #[test]
-    fn test_json_persistence_empty_file() {
+    fn test_json_persistence_empty_file_fails_loudly() {
         let temp_file = NamedTempFile::new().unwrap();
         temp_file.as_file().set_len(0).unwrap(); // Empty file
 
         let mut persistence = JsonFilePersistence::new(temp_file.path());
-        let (records, order) = persistence.load_records().unwrap();
+        assert!(matches!(
+            persistence.load_records(),
+            Err(Error::Persistence(message)) if message.contains("empty")
+        ));
+    }
 
-        assert!(records.is_empty());
-        assert!(order.is_empty());
+    #[test]
+    fn a_tmp_destination_survives_a_failed_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.tmp");
+        replace_file(&path, "old", false).unwrap();
+        // The temporary file cannot be created in a missing directory.
+        let failed = replace_file_via(&path, "new", false, || "missing/x.tmp".to_string());
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_links_at_a_temporary_name_are_left_alone() {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            fs::write(at("victim"), "victim").unwrap();
+            fs::write(at("planted"), "planted").unwrap();
+            std::os::unix::fs::symlink(at("victim"), at("link")).unwrap();
+            std::os::unix::fs::symlink(at("nowhere"), at("dangling")).unwrap();
+
+            let mut names = ["planted", "link", "dangling", "free"].into_iter();
+            let path = at("state.json");
+            replace_file_via(&path, "new", private, || names.next().unwrap().into()).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(at("planted")).unwrap(), "planted");
+            assert_eq!(fs::read_to_string(at("victim")).unwrap(), "victim");
+            assert!(!at("nowhere").exists() && !at("free").exists());
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_leave_one_complete_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        // Different lengths, so that mixed writes would show.
+        let versions: Vec<String> = (1..=8)
+            .map(|n: usize| n.to_string().repeat(n * 20_000))
+            .collect();
+        std::thread::scope(|scope| {
+            for version in &versions {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        replace_file(path, version, false).unwrap();
+                        let seen = fs::read_to_string(path).unwrap();
+                        assert!(seen.len() == 20_000 * seen[..1].parse::<usize>().unwrap());
+                    }
+                });
+            }
+        });
+        assert!(versions.contains(&fs::read_to_string(&path).unwrap()));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_keeps_permissions_unless_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, "old").unwrap();
+        for (before, private, after) in [
+            (0o600, false, 0o600),
+            (0o664, false, 0o664),
+            (0o644, true, 0o600),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+            replace_file(&path, "new", private).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_temporary_file() {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            // The new file is written, but it cannot be renamed over a directory.
+            let path = dir.path().join("secrets.json");
+            fs::create_dir(&path).unwrap();
+            assert!(replace_file(&path, "secret", private).is_err());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_load_stops_logging_changes() {
+        for damaged in ["", "{"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("activity.json");
+            let mut store = JsonFilePersistence::new(&path);
+            store.save_records(HashMap::new(), Vec::new()).unwrap();
+            fs::write(&path, damaged).unwrap();
+            assert!(store.load_records().is_err());
+
+            let record =
+                PersistentActivityRecord::new("a".into(), "in".into(), serde_json::json!({}));
+            assert!(!store.save_changes(&[&record], &[]).unwrap());
+        }
     }
 
     #[test]
@@ -399,10 +643,12 @@ mod tests {
 
         let mut persistence = JsonFilePersistence::new(&file_path);
 
-        // Loading corrupted file should return empty data (graceful degradation)
-        let (records, order) = persistence.load_records().unwrap();
-        assert!(records.is_empty());
-        assert!(order.is_empty());
+        // Loading corrupted file must fail loudly so callers cannot mistake
+        // data loss for a fresh start.
+        assert!(matches!(
+            persistence.load_records(),
+            Err(Error::Persistence(message)) if message.contains("corrupted")
+        ));
 
         // Should be able to write new data after corruption
         let mut new_records = HashMap::new();
@@ -454,5 +700,17 @@ mod tests {
         let (empty_records, empty_order) = persistence.load_records().unwrap();
         assert!(empty_records.is_empty());
         assert!(empty_order.is_empty());
+    }
+
+    #[test]
+    fn test_json_persistence_corrupt_file_fails_loudly() {
+        let temp_file = NamedTempFile::new().unwrap();
+        fs::write(temp_file.path(), b"{corrupted").unwrap();
+
+        let mut persistence = JsonFilePersistence::new(temp_file.path());
+        assert!(matches!(
+            persistence.load_records(),
+            Err(Error::Persistence(message)) if message.contains("corrupted")
+        ));
     }
 }

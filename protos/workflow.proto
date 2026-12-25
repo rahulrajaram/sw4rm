@@ -1,6 +1,5 @@
 // SW4RM Protocol - Workflow Proto Definition
 // Namespace Convention: sw4rm.{service} (e.g., sw4rm.workflow)
-// See: docs/IMPLEMENTATION_PLAN.md Phase 1.1 for namespace standards.
 
 syntax = "proto3";
 

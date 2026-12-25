@@ -13,9 +13,10 @@
 // limitations under the License.
 
 // SW4RM JavaScript SDK
-export const version = '0.6.0';
+export const version = '0.7.0';
 
 // Clients
+export * from './clients/protocol.js';
 export * from './clients/router.js';
 export * from './clients/scheduler.js';
 export * from './clients/schedulerPolicy.js';
@@ -50,7 +51,7 @@ export {
 } from './internal/envelope.js';
 export * from './internal/errorMapping.js';
 export {
-  ClientOptions,
+  type ClientOptions,
   BaseClient,
   // Skip RetryPolicy — canonical version exported from agentConfig.js
 } from './internal/baseClient.js';
@@ -60,12 +61,13 @@ export * from './internal/worktreeState.js';
 export * from './internal/worktreePolicy.js';
 export * from './internal/runtime/activityBuffer.js';
 export {
-  AckState,
+  type AckState,
   ACKLifecycleManager,
+  type ACKLifecycleOptions,
   // Skip AckStage — canonical version exported from constants/index.js
 } from './internal/runtime/ackLifecycle.js';
 export {
-  EnvelopeLike,
+  type EnvelopeLike,
   MessageProcessor,
   // Skip MessageType — canonical version exported from constants/index.js
 } from './internal/runtime/messageProcessor.js';
@@ -80,6 +82,7 @@ export * from './persistence/persistence.js';
 
 // Phase 2 Runtime (Voting, Policy Store, Agent State)
 export * from './runtime/voting.js';
+export * from './runtime/quorum.js';
 export * from './runtime/policyStore.js';
 export {
   AgentState,
@@ -121,6 +124,7 @@ export * from './agentConfig.js';
 // Persistent Activity Buffer (Three-ID model)
 export {
   type EnvelopeRecord,
+  ActivityBufferLoadError,
   PersistentActivityBuffer,
   // Skip PersistenceBackend, JSONFilePersistence — canonical versions exported from persistence/persistence.js
 } from './persistentActivityBuffer.js';

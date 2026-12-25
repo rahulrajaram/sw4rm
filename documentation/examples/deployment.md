@@ -1,11 +1,12 @@
-# 4. Deployment Patterns
+# 4.3 Deployment Patterns
 
-This guide is a pragmatic, step-by-step walkthrough for deploying SW4RM-based systems from local development to production. It includes actionable commands for macOS and Debian Linux, Python SDK usage snippets, and Infrastructure-as-Code examples with Docker Compose and Kubernetes. When a detail is ambiguous or environment-specific, we call it out explicitly and suggest a safe default. We also record outstanding ambiguities and assumptions in DEPLOYMENT_PATTERNS.md.
+This guide is a pragmatic, step-by-step walkthrough for deploying SW4RM-based systems from local development to production. It includes actionable commands for macOS and Debian Linux, Python SDK usage snippets, and Infrastructure-as-Code examples with Docker Compose and Kubernetes. When a detail is ambiguous or environment-specific, we call it out explicitly and suggest a safe default. Outstanding ambiguities and assumptions are called out inline where they arise.
 
 Important defaults used by the Python SDK (see `sdks/py_sdk/sw4rm/constants.py`):
 
 - Router address env var: `SW4RM_ROUTER_ADDR` (default `localhost:50051`)
 - Registry address env var: `SW4RM_REGISTRY_ADDR` (default `localhost:50052`)
+- Python accepts these with or without `http://`; its configuration removes the prefix. The Rust clients need the full URL.
 - Optional: `AGENT_ID`, `AGENT_NAME` for client identity; sensible defaults apply.
 
 Tip: After setup, validate SDK wiring:
@@ -14,7 +15,7 @@ Tip: After setup, validate SDK wiring:
 sw4rm-doctor
 ```
 
-## 4.1. Prerequisites
+## 4.3.1 Prerequisites
 
 Choose your OS to prepare a baseline environment for local development and operator workflows.
 
@@ -62,9 +63,9 @@ Choose your OS to prepare a baseline environment for local development and opera
 
 
 - `grpcurl` is optional but useful for quick gRPC health checks.
-- If your environment uses a proxy or corporate CA, ensure Docker and Python trust your CA (see `DEPLOYMENT_PATTERNS.md` for notes on custom CAs and mTLS).
+- If your environment uses a proxy or corporate CA, ensure Docker and Python trust your CA (custom CA and mTLS notes appear inline below where relevant).
 
-## 4.2. Local Development (Single Node)
+## 4.3.2 Local Development (Single Node)
 
 Run the core control plane services (Router, Registry, Scheduler) on localhost for fast iteration. Use file-backed persistence and allow insecure transport locally unless you are explicitly testing mTLS.
 
@@ -92,19 +93,28 @@ Option A — Python SDK only (connect to an existing control plane):
 **Option B — Start local control plane via Docker Compose**:
 
 
-1. Create `docker-compose.yml` with the example below (adjust tags/paths as needed).
-2. Start the stack:
+1. Start the stack from the repository root. It includes the A2A gateway, so
+   Compose stops with an error unless `A2A_API_KEY` is set.
     ```bash
-    docker compose up -d
+    export A2A_API_KEY="$(openssl rand -hex 32)"
+    docker compose up --build -d
     ```
-3. Verify ports are open (router and registry):
+2. Check that Router and Registry are listening:
     ```bash
-    grpcurl -plaintext localhost:50051 list || true
-    grpcurl -plaintext localhost:50052 list || true
+    grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
+    grpcurl -plaintext localhost:50052 grpc.health.v1.Health/Check
     ```
-4. Point SDK to local endpoints via environment variables (see the env block below).
+3. Point the SDK at them with the environment variables below.
 
-### Python: connecting to Router and Registry
+To run without Docker, start the same three services as local processes. Keep the
+virtual environment from Option A active:
+
+```bash
+cd sdks/py_sdk/reference-services
+./start_services.sh --local
+```
+
+### 4.3.2.1 Python: connecting to Router and Registry
 
 Ensure stubs are generated before running clients:
 
@@ -116,17 +126,21 @@ The example below demonstrates:
 
 
 - Reading endpoints from env via `sw4rm.config.from_env()`.
-- Creating gRPC channels with an optional correlation-id interceptor.
-- Registering an agent, sending a message, and starting an incoming stream.
+- Creating gRPC channels.
+- Registering an agent, sending a message, and reading an incoming stream.
+
+The reference Router delivers a message to every other agent that has opened a
+stream. If there is none, it answers `accepted=False`.
 
 ```python
-import os
-from sw4rm.config import from_env
-from sw4rm.interceptors import channel_with_interceptors, CorrelationIdClientInterceptor
-from sw4rm.clients.router import RouterClient
+import grpc
+from sw4rm import constants as C
 from sw4rm.clients.registry import RegistryClient
+from sw4rm.clients.router import RouterClient
+from sw4rm.config import from_env
+from sw4rm.envelope import build_envelope
 
-# Optionally set env vars before import or in your shell:
+# Optionally set these in your shell first:
 # export SW4RM_ROUTER_ADDR=localhost:50051
 # export SW4RM_REGISTRY_ADDR=localhost:50052
 # export AGENT_ID=agent-1
@@ -134,161 +148,118 @@ from sw4rm.clients.registry import RegistryClient
 
 cfg = from_env()
 
-# Create channels (plaintext for local dev). Use secure=True with proper TLS creds in production.
-router_ch = channel_with_interceptors(
-    cfg.endpoints.router_addr,
-    CorrelationIdClientInterceptor(correlation_id="local-dev-123"),
-    secure=False,
-)
-registry_ch = channel_with_interceptors(cfg.endpoints.registry_addr, secure=False)
+# Plaintext for local use. In production, use grpc.secure_channel with credentials.
+registry = RegistryClient(grpc.insecure_channel(cfg.endpoints.registry_addr))
+router = RouterClient(grpc.insecure_channel(cfg.endpoints.router_addr))
 
-router = RouterClient(router_ch)
-registry = RegistryClient(registry_ch)
-
-# Register the agent (shape must match your .proto definition)
-agent_desc = {
+registered = registry.register({
     "agent_id": cfg.agent_id,
     "name": cfg.name,
     "description": "Local dev agent",
-}
-try:
-    registry.register(agent_desc)
-    print("Registered agent:", agent_desc["agent_id"])
-except Exception as e:
-    print("Register failed; is Registry running?", e)
+})
+print("Registered:", registered.accepted, registered.reason)
 
-# Send a test message to the Router (shape must match Envelope in your .proto)
-envelope = {
-    "message_type": 1,  # CONTROL (see sw4rm.constants)
-    "source": cfg.agent_id,
-    "destination": "router",
-    "payload": b"hello from local dev",
-}
-try:
-    router.send_message(envelope)
-    print("Message sent")
-except Exception as e:
-    print("Send failed; is Router running?", e)
+envelope = build_envelope(
+    producer_id=cfg.agent_id,
+    message_type=C.DATA,
+    content_type="text/plain",
+    payload=b"hello from local dev",
+    correlation_id="local-dev-123",
+)
+sent = router.send_message(envelope)
+print("Sent:", sent.accepted, sent.reason)
 
-# Stream incoming messages for this agent (runs until interrupted)
+# Read messages for this agent until interrupted.
 try:
-    for msg in router.stream_incoming(cfg.agent_id):
-        print("incoming:", msg)
+    for item in router.stream_incoming(cfg.agent_id):
+        print("incoming:", item.msg.payload)
+        router.ack_delivery(cfg.agent_id, item.seq, item.msg.message_id)
 except KeyboardInterrupt:
     pass
-except Exception as e:
-    print("Stream failed; is Router running?", e)
 ```
 
-## 4.2.1. Build Your Own Images (Local Development)
+## 4.3.3 Build Your Own Images (Local Development)
 
-If you don't have published container images yet, build local images and reference them in Compose. Below are templates; replace paths/names with your implementation.
+The repository has no published container images. It ships Dockerfiles and four
+Compose stacks. Run every command from the repository root. The images generate
+their own protobuf files. The stacks were tested on amd64 only.
 
-Example Dockerfile for a service (Python-based):
+| Stack | Services | State | Metrics |
+|---|---|---|---|
+| Root | Python Router, Registry and Scheduler, and the A2A gateway | Named volumes | 9100-9102 |
+| Python | Router, Registry and Scheduler | Named volumes | 9100-9102 |
+| JavaScript | Router, Registry and Scheduler | In memory | None |
+| Rust | Router, Registry and Scheduler | In memory | None |
+
+All four publish Router on `50051`, Registry on `50052` and Scheduler on
+`50053`, so run one at a time. Metrics are on `9100` for Registry, `9101` for
+Router and `9102` for Scheduler. A restart of the JavaScript or Rust services
+loses their registrations and messages.
+
+Root stack:
+
+```bash
+export A2A_API_KEY="$(openssl rand -hex 32)"
+docker compose up --build -d
+```
+
+Compose needs `A2A_API_KEY` for every command on this stack, including stopping
+it. Keep it set, or put it in an untracked `.env` file. The gateway serves HTTP
+on `8080`; see the
+[gateway README](https://github.com/rahulrajaram/sw4rm/blob/master/a2a_gateway/README.md).
+
+Python stack, without the gateway:
+
+```bash
+docker compose -f sdks/py_sdk/reference-services/docker/docker-compose.yml up --build -d
+```
+
+JavaScript stack:
+
+```bash
+docker compose -f sdks/js_sdk/reference-services/docker/docker-compose.yml up --build -d
+```
+
+Rust stack:
+
+```bash
+docker compose -f sdks/rust_sdk/reference-services/docker/docker-compose.yml up --build -d
+```
+
+To stop a stack, use the same command with `down` in place of `up --build -d`.
+Named volumes are kept unless you add `-v`.
+
+To run your own service image instead, adapt this Dockerfile and Compose file:
 
 ```dockerfile
 FROM python:3.11-slim
 WORKDIR /app
 COPY . /app
-RUN pip install --no-cache-dir -e .
+RUN python -m pip install --no-cache-dir -e .
 EXPOSE 50051
 CMD ["python", "-m", "your_service.entrypoint", "--addr", "0.0.0.0:50051"]
 ```
 
-Compose referencing local builds:
-
 ```yaml
-version: '3.9'
 services:
   router:
-    build: ./examples/reference-services/        # path to your router source
+    build: .
     image: sw4rm-router:dev
     ports: ["50051:50051"]
     volumes: ["router-data:/var/lib/sw4rm"]
     restart: unless-stopped
 
-  registry:
-    build: ./examples/reference-services/
-    image: sw4rm-registry:dev
-    ports: ["50052:50052"]
-    restart: unless-stopped
-
-  scheduler:
-    build: ./examples/reference-services/
-    image: sw4rm-scheduler:dev
-    ports: ["50053:50053"]
-    restart: unless-stopped
-
 volumes:
   router-data:
 ```
 
-Build and start:
+Replace the entry point, image, and state directory with the service's actual
+implementation. Keep state on a named volume or external store rather than in
+the container layer. A Compose file starts processes; it does not provide
+shared-state failover, TLS, authorization, backups, or a guarantee that two
+Router instances coordinate pending rows.
 
-```bash
-docker compose build
-docker compose up -d
-```
-
-### Docker Compose: local dev stack (single-node)
-
-The following Compose file builds Router, Registry, and Scheduler from your local sources, publishes standard ports, and persists Router state to a local volume.
-
-```yaml
-version: '3.9'
-services:
-  router:
-    build: ./examples/reference-services/
-    image: sw4rm-router:dev
-    container_name: sw4rm-router
-    ports:
-      - "50051:50051"  # Router
-    volumes:
-      - router-data:/var/lib/sw4rm
-    restart: unless-stopped
-
-  registry:
-    build: ./examples/reference-services/
-    image: sw4rm-registry:dev
-    container_name: sw4rm-registry
-    ports:
-      - "50052:50052"  # Registry
-    restart: unless-stopped
-
-  scheduler:
-    build: ./examples/reference-services/
-    image: sw4rm-scheduler:dev
-    container_name: sw4rm-scheduler
-    ports:
-      - "50053:50053"  # Scheduler
-    restart: unless-stopped
-
-volumes:
-  router-data:
-```
-
-Environment variables for your Python clients:
-
-```bash
-export SW4RM_ROUTER_ADDR=localhost:50051
-export SW4RM_REGISTRY_ADDR=localhost:50052
-export AGENT_ID=my-agent
-export AGENT_NAME="My Agent"
-```
-
-macOS specific notes:
-
-
-- Use Docker Desktop; `docker compose` is available as part of it.
-- For grpcurl installs via Homebrew, omit `sudo`. Use `grpcurl -plaintext` for local.
-
-Debian specific notes:
-
-
-- If `docker compose` subcommand is not present, use `docker-compose` or install the compose plugin (`docker-compose-plugin`).
-- If `grpcurl` is not available via apt, use the binary release or `go install`.
-
-## 4.3. Single-Node Production (VM/Bare metal)
+## 4.3.4 Single-Node Production (VM/Bare metal)
 
 Consolidate services on one host/VM for a small production footprint. Add supervision, persistence, and security hardening.
 
@@ -321,7 +292,7 @@ WantedBy=multi-user.target
 
 Note: Binary names and flags may differ depending on your distribution or packaging. If you rely on containers even on single-node hosts, prefer the Docker Compose approach with pinned image tags.
 
-## 4.4. Multi-Node, Highly Available
+## 4.3.5 Multi-Node, Highly Available
 
 Scale out the control plane horizontally behind L4/L7 load balancers; use HA backends for shared state where applicable.
 
@@ -333,9 +304,9 @@ Checklist:
 - Networking: enforce mTLS for all east-west traffic; segment networks by environment/tenant. Use security groups and network policies.
 - Capacity: set HPA or autoscaling policies and budget headroom for failover.
 
-## 4.5. Kubernetes Reference Manifests
+## 4.3.6 Kubernetes Reference Manifests
 
-The snippet below targets a minimal, non-mTLS dev cluster. Replace image tags with your approved versions. For production, add PodSecurity, NetworkPolicy, Secrets for TLS, resource quotas, and PodDisruptionBudgets.
+The snippet below targets a minimal, non-mTLS dev cluster. The `emptyDir` volume is deleted with the Pod; use a PersistentVolumeClaim to keep Router state, and set the Pod's `securityContext.fsGroup` to `10001`, because the images run as that user. Replace image tags with your approved versions. For production, add PodSecurity, NetworkPolicy, Secrets for TLS, resource quotas, and PodDisruptionBudgets.
 
 ```yaml
 apiVersion: v1
@@ -358,6 +329,9 @@ spec:
       containers:
         - name: router
           image: localhost:5000/sw4rm-router:dev
+          env:
+            - name: REFERENCE_SERVICE_DB_DIR
+              value: /var/lib/sw4rm
           ports:
             - containerPort: 50051
           volumeMounts:
@@ -452,6 +426,11 @@ spec:
       containers:
         - name: scheduler
           image: localhost:5000/sw4rm-scheduler:dev
+          env:
+            - name: ROUTER_HOST
+              value: router
+            - name: REGISTRY_HOST
+              value: registry
           ports:
             - containerPort: 50053
           readinessProbe:
@@ -529,19 +508,20 @@ volumes:
 
 Client-side (Python SDK) would set `secure=True` when creating the channel and load CA/cert/key as needed.
 
-## 4.5.1. Build Your Own Images (Kubernetes)
+## 4.3.7 Build Your Own Images (Kubernetes)
 
 For dev clusters without published images, build and push images to a local registry, then reference them in the manifests:
 
 ```bash
-# Example: build and tag
-docker build -t localhost:5000/sw4rm-router:dev ./examples/reference-services/
-docker push localhost:5000/sw4rm-router:dev
-
-# Update Deployment image: localhost:5000/sw4rm-router:dev
+# From the repository root
+for service in router registry scheduler; do
+  docker build -t "localhost:5000/sw4rm-$service:dev" \
+    -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
+  docker push "localhost:5000/sw4rm-$service:dev"
+done
 ```
 
-## 4.6. Environment Configuration Cheatsheet
+## 4.3.8 Environment Configuration Cheatsheet
 
 Common environment variables used by the Python SDK and examples:
 
@@ -558,7 +538,7 @@ export AGENT_NAME="Agent"
 export LOG_LEVEL=DEBUG
 ```
 
-## 4.7. Rollout and Operations Checklist
+## 4.3.9 Rollout and Operations Checklist
 
 
 - Identity and transport: TLS/mTLS configured, cert rotation scheduled, authorization policies validated.
@@ -568,7 +548,7 @@ export LOG_LEVEL=DEBUG
 - Resilience: retry, DLQ, and backoff policies verified; chaos tests performed; runbooks documented and discoverable.
 - Release hygiene: pinned image tags; reproducible environment; automated rollbacks and change audit.
 
-## 4.8. Troubleshooting Quick Wins
+## 4.3.10 Troubleshooting Quick Wins
 
 
 - Python SDK errors about missing protobuf stubs:
@@ -581,7 +561,7 @@ export LOG_LEVEL=DEBUG
 - Kubernetes readiness flaps: relax initial delays, check CPU throttling, and ensure probes match actual listening ports.
 - Compose + macOS: ensure Docker Desktop is running and file sharing is permitted for the volume mount path.
 
-## 4.9. Storage Backends (Pluggable)
+## 4.3.11 Storage Backends (Pluggable)
 
 Implementers may choose storage backends per component using URI-style configuration. Examples (non-normative):
 
@@ -597,7 +577,7 @@ Implementers may choose storage backends per component using URI-style configura
 
 Document which backends each implementation supports; the protocol remains storage-agnostic.
 
-## 4.10. Observability (Optional)
+## 4.3.12 Observability (Optional)
 
 OpenTelemetry exporters (recommended neutral default):
 

@@ -6,21 +6,37 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import yargs from 'yargs/yargs';
-import { hideBin } from 'yargs/helpers';
+import { parseArgs } from 'node:util';
 
 import { RouterClient, buildEnvelope, MessageType } from '../../../../sdks/js_sdk/src/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-async function main() {
-  const argv = await yargs(hideBin(process.argv))
-    .option('file', { type: 'string', demandOption: true, describe: 'Path to plan or run file' })
-    .strict()
-    .parse();
+const USAGE = `Usage: prompter.ts --file <path>
 
-  const filePath = path.resolve(String(argv.file));
+  --file  Path to plan or run file (required)
+  --help  Show this help`;
+
+function parseFileOption(): string {
+  let error = 'Missing required argument: file';
+  try {
+    const { values } = parseArgs({ options: { file: { type: 'string' }, help: { type: 'boolean' } } });
+    if (values.help) {
+      console.log(USAGE);
+      process.exit(0);
+    }
+    if (values.file) return values.file;
+  } catch (e: any) {
+    error = e.message;
+  }
+  console.error(`${USAGE}\n\n${error}`);
+  process.exit(1);
+}
+
+async function main() {
+  const file = parseFileOption();
+  const filePath = path.resolve(file);
   if (!fs.existsSync(filePath)) {
     console.error('file not found:', filePath);
     process.exit(2);

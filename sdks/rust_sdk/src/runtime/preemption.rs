@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,19 +47,26 @@ impl PreemptionState {
 #[derive(Debug, Clone)]
 pub struct PreemptionManager {
     state: Arc<Mutex<PreemptionState>>,
+    /// Open non-preemptible sections, across every clone of this manager.
+    open_guards: Arc<AtomicUsize>,
 }
 
 impl PreemptionManager {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(PreemptionState::new())),
+            open_guards: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Check if preemption has been requested
+    /// Check whether the agent should stop now.
+    ///
+    /// A request waits while a [`Self::non_preemptible`] guard is held. A passed
+    /// deadline does not wait.
     pub fn is_preemption_requested(&self) -> bool {
         if let Ok(state) = self.state.lock() {
-            state.is_requested() || state.is_deadline_exceeded()
+            let guarded = self.open_guards.load(Ordering::SeqCst) > 0;
+            (state.is_requested() && !guarded) || state.is_deadline_exceeded()
         } else {
             false
         }
@@ -94,7 +102,10 @@ impl PreemptionManager {
         }
     }
 
-    /// Create a non-preemptible section guard
+    /// Start a non-preemptible section that lasts until the guard is dropped.
+    ///
+    /// A request made before or during the section takes effect when the last
+    /// open guard ends.
     pub fn non_preemptible(&self) -> NonPreemptibleGuard {
         NonPreemptibleGuard::new(self.clone())
     }
@@ -107,32 +118,71 @@ impl Default for PreemptionManager {
 }
 
 /// RAII guard for non-preemptible code sections
+#[must_use = "the section ends as soon as the guard is dropped"]
 pub struct NonPreemptibleGuard {
     manager: PreemptionManager,
-    previous_state: bool,
 }
 
 impl NonPreemptibleGuard {
     fn new(manager: PreemptionManager) -> Self {
-        let previous_state = if let Ok(mut state) = manager.state.lock() {
-            let prev = state.requested;
-            state.requested = false;
-            prev
-        } else {
-            false
-        };
-
-        Self {
-            manager,
-            previous_state,
-        }
+        manager.open_guards.fetch_add(1, Ordering::SeqCst);
+        Self { manager }
     }
 }
 
 impl Drop for NonPreemptibleGuard {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.manager.state.lock() {
-            state.requested = self.previous_state;
-        }
+        self.manager.open_guards.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_during_a_guard_takes_effect_when_it_ends() {
+        let manager = PreemptionManager::new();
+        let guard = manager.non_preemptible();
+        manager.request_preemption(Some("maintenance".to_string()));
+        assert!(!manager.is_preemption_requested());
+        drop(guard);
+        assert!(manager.is_preemption_requested());
+        assert_eq!(manager.preemption_reason().as_deref(), Some("maintenance"));
+    }
+
+    #[test]
+    fn a_request_waits_for_every_guard_in_any_order() {
+        let manager = PreemptionManager::new();
+        manager.request_preemption(None);
+        let first = manager.non_preemptible();
+        let second = manager.clone().non_preemptible();
+        // Ends on another thread, before the guard opened after it.
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        assert!(!manager.is_preemption_requested());
+        drop(second);
+        assert!(manager.is_preemption_requested());
+    }
+
+    #[test]
+    fn a_panic_ends_the_guard() {
+        let manager = PreemptionManager::new();
+        let inside = manager.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = inside.non_preemptible();
+            inside.request_preemption(None);
+            panic!("stop");
+        }));
+        assert!(result.is_err());
+        assert!(manager.is_preemption_requested());
+    }
+
+    #[test]
+    fn a_passed_deadline_overrides_a_guard() {
+        let manager = PreemptionManager::new();
+        let _guard = manager.non_preemptible();
+        manager.set_deadline(0);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(manager.is_preemption_requested());
     }
 }

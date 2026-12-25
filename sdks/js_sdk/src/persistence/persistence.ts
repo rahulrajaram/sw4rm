@@ -1,5 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { replaceFile } from '../internal/files.js';
 
 export interface PersistenceBackend {
   saveActivity(records: any[]): Promise<void>;
@@ -19,9 +20,7 @@ export class JSONFilePersistence implements PersistenceBackend {
 
   private async safeWrite(file: string, data: string) {
     await fsp.mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${Date.now()}`;
-    await fsp.writeFile(tmp, data, 'utf8');
-    await fsp.rename(tmp, file);
+    await replaceFile(file, data);
   }
 
   async saveActivity(records: any[]): Promise<void> {
@@ -54,4 +53,3 @@ export class JSONFilePersistence implements PersistenceBackend {
     }
   }
 }
-

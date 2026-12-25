@@ -12,16 +12,20 @@ Minimal, stateless Scheduler Service for the Python reference stack.
   dispatches CONTROL generate commands to agents.
 - On receiving a CONTROL run trigger addressed to the scheduler
   (content_type "application/vnd.sw4rm.scheduler.command+json;v=1", stage="run"),
-  it does not read or persist any plan. Instead, it accepts inline
-  {params: {plan: {...}}} or {params: {commands: {...}}} to compute run commands
-  and fans them out to agents. If absent, it falls back to safe defaults.
+  it does not read or persist any plan. It asks the LLM for one run command per
+  agent, passing on any {params: {commands: {...}}} or {params: {prompt: ...}} as
+  guidance. Nothing is sent unless both commands follow run_policy.
 """
 
 import json
 import os
+import re
+import signal
 import subprocess
+import tempfile
 from concurrent import futures
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Any, Optional
 import traceback
 import time
 import threading
@@ -60,6 +64,7 @@ from reference_config import (
 from graceful_shutdown import (
     ReferenceServiceShutdownCoordinator,
 )
+from run_policy import parse_run_command
 
 _DEFAULT_DB_DIR = os.getenv(
     "REFERENCE_SERVICE_DB_DIR",
@@ -73,6 +78,20 @@ from sw4rm.envelope import build_envelope
 
 # Track whether we've established a session in this process
 _SESSION_READY: bool = False
+
+# How long `claude` may take to exit after it has given its answer
+_CLAUDE_EXIT_TIMEOUT_SECONDS = 5.0
+
+# Pause before reopening a router stream that ended
+_RECONNECT_SECONDS = 2.0
+# Attempts at a message whose handling fails before it is given up
+_MAX_ATTEMPTS = 3
+# Finished deliveries remembered, so that a repeat is not handled twice
+_FINISHED_REMEMBERED = 1000
+
+_REPORT_CONTENT_TYPE = "application/vnd.sw4rm.agent.report+json;v=1"
+_COMMAND_CONTENT_TYPE = "application/vnd.sw4rm.scheduler.command+json;v=1"
+_SEED_CONTENT_TYPE = "application/vnd.sw4rm.scheduler.seed+json;v=1"
 
 
 def _default_db_path(env_var: str, filename: str) -> str:
@@ -122,6 +141,13 @@ def _transcript_path() -> Path:
 # removed per-cleanup: avoid writing raw stream jsonl logs
 
 
+# One program with arguments, run by the agent in ./generated_app; see run_policy.
+_EXAMPLE_RUN_COMMANDS = {
+    "backend": "python3 backend/server.py",
+    "frontend": "python3 -m http.server 5173 --directory frontend",
+}
+
+
 def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
     """Coerce planner output into normalized dict with prompt/run_cmd/expected_artifacts.
 
@@ -132,11 +158,11 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
     defaults = {
         "backend": {
             "expected_artifacts": ["backend/server.py"],
-            "run_cmd": "cd backend && python3 server.py",
+            "run_cmd": _EXAMPLE_RUN_COMMANDS["backend"],
         },
         "frontend": {
             "expected_artifacts": ["frontend/index.html", "frontend/index.js"],
-            "run_cmd": "cd frontend && python3 -m http.server 5173",
+            "run_cmd": _EXAMPLE_RUN_COMMANDS["frontend"],
         },
     }
     d = defaults.get(role, {})
@@ -153,11 +179,74 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
         prompt = plan.get("prompt") or plan.get("instructions") or plan.get("text")
         if not isinstance(prompt, str) or not prompt.strip():
             return None
-        out = dict(plan)
+        out = {**plan, "prompt": prompt}
         out.setdefault("expected_artifacts", d.get("expected_artifacts", []))
         out.setdefault("run_cmd", d.get("run_cmd", ""))
         return out
     return None
+
+
+# Shared footer for generate prompts (R45): both the legacy seed path and the
+# CONTROL plan/prompt path append this verbatim when dispatching generate.
+_GENERATE_FOOTER = (
+    "\n\nRespond with JSON ONLY, no prose or fences. Schema: "
+    '{"schema_version":1,"files":[{"path":string,"encoding":"base64","content_b64":string,"executable":boolean}]}. '
+    "Paths are relative to your generated app root. Encode all file contents in base64. "
+    "If you are the backend, implement CORS for browser access: add Access-Control-Allow-Origin: * and related headers on responses and handle OPTIONS preflight with 204."
+)
+
+
+def _plan_and_dispatch_generate(
+    router: Any,
+    agent_id: str,
+    corr: Optional[str],
+    result: dict,
+    sessions: dict,
+) -> bool:
+    """Normalize a planner result and fan out generate commands to both agents.
+
+    Shared by the legacy seed handler and the CONTROL plan/prompt handler
+    (R45): both feed an LLM result through the same plan validation (both
+    roles must yield a plan dict), ambient run-command capture, prompt footer,
+    and generate dispatch.  Returns False when the result is not a usable
+    plan so callers can continue without dispatching.
+    """
+    plan_front = _normalize_agent_plan("frontend", result.get("frontend"))
+    plan_back = _normalize_agent_plan("backend", result.get("backend"))
+    if not isinstance(plan_front, dict) or not isinstance(plan_back, dict):
+        _log_error(
+            "[scheduler] planner result missing required prompt(s) for "
+            f"frontend/backend. Got keys: {list(result.keys())}"
+        )
+        try:
+            _log(json.dumps(result)[:400])
+        except Exception:
+            pass
+        return False
+
+    sess = sessions.setdefault(corr, _new_session())
+    sess["plan"] = {"frontend": plan_front, "backend": plan_back}
+
+    # Optional run commands from the planner result.
+    commands = _llm_run_commands(result)
+    if commands is not None:
+        sess["run_argvs"] = _check_run_commands(commands, corr)
+
+    for role, plan in (("frontend", plan_front), ("backend", plan_back)):
+        prompt = plan.get("prompt", "") + _GENERATE_FOOTER
+        cmd = json.dumps({
+            "schema_version": 1,
+            "to": role,
+            "stage": "generate",
+            "params": {
+                "prompt": prompt,
+                "expected_artifacts": plan.get("expected_artifacts"),
+            },
+        }).encode("utf-8")
+        _send(router, agent_id, common_pb2.MessageType.CONTROL, _COMMAND_CONTENT_TYPE, cmd, corr)
+        _transcript_append({"event": "command", "corr": corr, "to": role, "stage": "generate"})
+    _log("[scheduler] dispatched generate commands to frontend/backend agents")
+    return True
 
 
 def _transcript_append(event: dict) -> None:
@@ -181,8 +270,25 @@ def _start_heartbeats(registry: RegistryClient, agent_id: str) -> None:
     t.start()
 
 
+def _session_dir() -> Path:
+    """Per-user cache directory for the scheduler session id.
+
+    Kept outside the package tree (R35): the reference services should never
+    write state into the checkout, and the directory is 0700 so other users
+    cannot walk it.
+    """
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    directory = Path(base) / "sw4rm"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
 def _session_file() -> Path:
-    return Path(__file__).parent / "client_server_llm" / ".scheduler_session_id"
+    return _session_dir() / "scheduler_session_id"
 
 
 def _read_session_id() -> Optional[str]:
@@ -198,7 +304,23 @@ def _read_session_id() -> Optional[str]:
 def _write_session_id(session_id: str) -> None:
     try:
         p = _session_file()
-        p.write_text(session_id, encoding="utf-8")
+        # Exclusive creation (mkstemp = O_CREAT|O_EXCL) with 0600, then an
+        # atomic rename: the session id cache cannot be redirected through a
+        # pre-planted symlink and never exposes readable plaintext (R35).
+        fd, tmp = tempfile.mkstemp(
+            dir=str(p.parent), prefix=".scheduler_session_id.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(session_id)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, p)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except Exception:
         pass
 
@@ -223,33 +345,125 @@ def _extract_first_json_object(text: str) -> Optional[dict]:
     return None
 
 
-def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
-    """Run `claude` CLI and reconstruct text from stream-json events.
+@dataclass
+class _ClaudeStream:
+    """What the scheduler has read so far from one `claude` stream-json run."""
 
-    We expect the CLI to emit JSONL events. We concatenate text from
-    `content_block_delta` events, then attempt to parse the final text as JSON.
-    """
-    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude prompt (first 400):\n{prompt[:400]}")
-    # Resolve CLI path and prepare command
+    text: list[str] = field(default_factory=list)
+    raw_sample: list[str] = field(default_factory=list)
+    type_counts: Counter = field(default_factory=Counter)
+    session_id: Optional[str] = None
+    last_result_text: str = ""
+
+    def feed(self, line: str) -> Optional[tuple[dict, str]]:
+        """Read one line. Returns the final answer once a usable result arrives."""
+        line = line.strip()
+        if not line:
+            return None
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        kind = str(event.get("type"))
+        self.type_counts[kind] += 1
+        if len(self.raw_sample) < 20:
+            self.raw_sample.append(line)
+        if kind == "result":
+            return self._result(event)
+        self.text.extend(_event_text(kind, event))
+        return None
+
+    def _result(self, event: dict) -> Optional[tuple[dict, str]]:
+        if isinstance(event.get("session_id"), str):
+            self.session_id = event["session_id"]
+        result = event.get("result")
+        if isinstance(result, dict):
+            return result, json.dumps(result)
+        if not isinstance(result, str):
+            return None
+        text = _strip_code_fence(result)
+        self.last_result_text = text
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            embedded = _extract_first_json_object(text)
+            if isinstance(embedded, dict):
+                return embedded, text
+            return {"text": result}, result
+        return (parsed, text) if isinstance(parsed, dict) else None
+
+
+_CODE_FENCE = re.compile(r"```[\w+-]*\s*(.*?)\s*(?:```)?", re.DOTALL)
+
+
+def _strip_code_fence(text: str) -> str:
+    text = text.strip()
+    fenced = _CODE_FENCE.fullmatch(text)
+    return fenced.group(1) if fenced else text
+
+
+def _event_text(kind: str, event: dict) -> list[str]:
+    """Text carried by one stream event, in any of the shapes the CLI emits."""
+    if kind == "message_delta":
+        delta = event.get("delta")
+        found = [delta.get("partial_json")] if isinstance(delta, dict) else []
+        return [text for text in found if isinstance(text, str)]
+
+    found = []
+    block_key, block_type = _TEXT_BLOCKS.get(kind, ("", ""))
+    block = event.get(block_key)
+    if isinstance(block, dict) and block.get("type") == block_type:
+        found.append(block.get("text", ""))
+    # e.g., {"message": {"content": [{"type":"text","text":"..."}]}}
+    message = event.get("message") or event.get("response")
+    content = message.get("content") if isinstance(message, dict) else None
+    for item in content if isinstance(content, list) else []:
+        if isinstance(item, dict) and item.get("type") in ("text", "output_text"):
+            found.append(item.get("text") or item.get("output_text"))
+    return [text for text in found if isinstance(text, str)]
+
+
+_TEXT_BLOCKS = {
+    "content_block_delta": ("delta", "text_delta"),
+    "content_block_start": ("content_block", "text"),
+}
+
+
+def _claude_command(prompt: str) -> list[str]:
     cli_path = shutil.which("claude") or "claude"
-    cmd = [
-        cli_path,
-        "-p",
-        prompt,
-        "--output-format",
-        "stream-json",
-        "--verbose",
-    ]
-    # Only pass a session id after the first successful call in this process
-    global _SESSION_READY
+    cmd = [cli_path, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+    # Continue the conversation only after a successful call in this process.
+    # `--session-id` would name a new conversation; `--resume` continues one.
     sid = _read_session_id()
     passing_sid = bool(sid and _SESSION_READY)
     if passing_sid:
-        cmd += ["--session-id", sid]
+        cmd += ["--resume", sid]
     _log(f"LLM invoke: cli={cli_path} pass_sid={passing_sid} sid={sid or '-'}")
+    return cmd
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    """Collect a child whose answer we already have, so it never stays a zombie."""
+    proc.stdout.close()
+    try:
+        proc.wait(timeout=_CLAUDE_EXIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
+    """Run `claude` CLI and reconstruct text from stream-json events.
+
+    We expect the CLI to emit JSONL events. A `result` event is the answer.
+    Without one, we join the streamed text and parse that as JSON.
+    """
+    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude prompt (first 400):\n{prompt[:400]}")
     try:
         proc = subprocess.Popen(
-            cmd,
+            _claude_command(prompt),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -259,122 +473,70 @@ def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
         _log_error("claude CLI not found on PATH. Please install and authenticate it.")
         return None, ""
 
-    # Accumulate textual content from stream events
-    text_buf: list[str] = []
-    raw_lines_sample: list[str] = []
     assert proc.stdout is not None
-    seen_session: Optional[str] = None
-    last_result_text: str = ""
-    type_counts: Counter[str] = Counter()
-    saw_result = False
-    # Do not persist raw frames to disk (keep console/transcript only)
-    stream_fp = None
+    stream = _ClaudeStream()
+    answer = None
     for line in proc.stdout:
-        line = line.strip()
-        if not line:
-            continue
-        # Persist raw line for troubleshooting
-        # raw frame persistence disabled
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        typ = str(obj.get("type"))
-        type_counts[typ] += 1
-        if len(raw_lines_sample) < 20:
-            raw_lines_sample.append(line)
-        # Accumulate text deltas
-        if typ == "content_block_delta":
-            delta = obj.get("delta") or {}
-            if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                frag = delta.get("text", "")
-                if isinstance(frag, str):
-                    text_buf.append(frag)
-        # Some CLIs emit initial full text chunk
-        elif typ == "content_block_start":
-            cb = obj.get("content_block") or {}
-            if isinstance(cb, dict) and cb.get("type") == "text":
-                initial = cb.get("text", "")
-                if isinstance(initial, str) and initial:
-                    text_buf.append(initial)
-        # Prefer structured result event
-        if typ == "result":
-            saw_result = True
-            res = obj.get("result")
-            if isinstance(obj.get("session_id"), str):
-                seen_session = obj["session_id"]
-            if isinstance(res, str):
-                # Preprocess: strip markdown code fences and extract JSON object
-                s = res.strip()
-                if s.startswith("```"):
-                    # Remove leading fence line
-                    s = "\n".join(s.splitlines()[1:])
-                    # Remove trailing fence if present
-                    if s.rstrip().endswith("```"):
-                        s = "\n".join(s.splitlines()[:-1])
-                last_result_text = s
-                # Try direct JSON
-                try:
-                    parsed = json.loads(s)
-                    if isinstance(parsed, dict):
-                        return parsed, s
-                except Exception:
-                    # Try to extract first JSON object from text
-                    obj2 = _extract_first_json_object(s)
-                    if isinstance(obj2, dict):
-                        return obj2, s
-                    # As a last resort, return text wrapper
-                    return {"text": res}, res
-            elif isinstance(res, dict):
-                try:
-                    last_result_text = json.dumps(res)
-                except Exception:
-                    last_result_text = ""
-                return res, json.dumps(res)
-        # Some variants stream JSON chunks
-        elif typ == "message_delta":
-            delta = obj.get("delta") or {}
-            if isinstance(delta, dict):
-                pj = delta.get("partial_json")
-                if isinstance(pj, str):
-                    text_buf.append(pj)
-        # Fallbacks: look for common fields carrying text arrays
-        else:
-            # e.g., {"message": {"content": [{"type":"text","text":"..."}]}}
-            msg = obj.get("message") or obj.get("response")
-            if isinstance(msg, dict):
-                content = msg.get("content")
-                if isinstance(content, list):
-                    for item in content:
-                        if isinstance(item, dict) and item.get("type") in ("text", "output_text"):
-                            t = item.get("text") or item.get("output_text")
-                            if isinstance(t, str):
-                                text_buf.append(t)
-
+        answer = stream.feed(line)
+        if answer is not None:
+            break
+    if answer is not None:
+        _reap(proc)
+    else:
+        # Wait only after the pipe is drained: waiting earlier can deadlock
+        # once the pipe buffer fills.
         proc.wait()
-        # no stream log to close
-        full_text = "".join(text_buf).strip()
-        if not full_text:
-            if raw_lines_sample:
-                _log("No reconstructed text; raw stream sample:")
-                for ln in raw_lines_sample:
-                    _log(ln)
-        # Write summary to transcript
-        _transcript_append({
-            "event": "llm_stream_summary",
-            "agent": "scheduler",
-            "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
-            "saw_result": saw_result,
-            "type_counts": dict(type_counts),
-            "full_text_len": 0,
-        })
+        answer = _answer_from_streamed_text(stream)
+    _record_call(prompt, stream, answer)
+    return answer
+
+
+def _record_call(
+    prompt: str, stream: _ClaudeStream, answer: tuple[Optional[dict], str]
+) -> None:
+    """Keep the session for the next call and add this call to the transcript."""
+    global _SESSION_READY
+    obj, text = answer
+    if stream.session_id:
+        _write_session_id(stream.session_id)
+    if obj is None:
+        _SESSION_READY = False  # do not continue a conversation that failed
+    elif stream.session_id:
+        _SESSION_READY = True
+    session_id = stream.session_id or _read_session_id() or ""
+    excerpt = (stream.last_result_text or text)[:400]
+    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={session_id or '-'}, result_excerpt (first 400):\n{excerpt}")
+    _transcript_append({
+        "event": "llm_call",
+        "agent": "scheduler",
+        "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
+        "session_id": session_id,
+        "prompt_excerpt": prompt[:800],
+        "result_excerpt": excerpt,
+    })
+
+
+def _answer_from_streamed_text(stream: _ClaudeStream) -> tuple[Optional[dict], str]:
+    full_text = "".join(stream.text).strip()
+    summary = {
+        "event": "llm_stream_summary",
+        "agent": "scheduler",
+        "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
+        "saw_result": stream.type_counts["result"] > 0,
+        "type_counts": dict(stream.type_counts),
+        "full_text_len": len(full_text),
+    }
+    if not full_text:
+        if stream.raw_sample:
+            _log("No reconstructed text; raw stream sample:")
+            for line in stream.raw_sample:
+                _log(line)
+        _transcript_append(summary)
         return None, ""
-    # Helpful diagnostic for common auth errors
+    _transcript_append({**summary, "full_text_excerpt": full_text[:400]})
+
     if "Invalid API key" in full_text:
         _log("Claude CLI reports Invalid API key. Run `claude login` or fix auth.")
-    # Try direct JSON parse first
     try:
         parsed = json.loads(full_text)
         if isinstance(parsed, dict):
@@ -382,40 +544,12 @@ def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
     except Exception:
         _log("JSON parse failed on reconstructed text; trying fallback extraction…")
         traceback.print_exc()
-    # Fallback: extract first JSON object from the text
     obj = _extract_first_json_object(full_text)
     if obj is None:
-                            _log("Fallback JSON object extraction failed. Text excerpt (first 400 chars):")
-                            _log(full_text[:400])
-    # Record summary for troubleshooting
-    _transcript_append({
-        "event": "llm_stream_summary",
-        "agent": "scheduler",
-        "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
-        "saw_result": saw_result,
-        "type_counts": dict(type_counts),
-        "full_text_len": len(full_text),
-        "full_text_excerpt": full_text[:400],
-    })
-    # Persist session id if seen
-    if seen_session:
-        _write_session_id(seen_session)
-        _SESSION_READY = True
-    # Log session and result excerpt
-    try:
-        excerpt = (last_result_text or full_text or "")[:400]
-        _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={seen_session or (_read_session_id() or '-')}, result_excerpt (first 400):\n{excerpt}")
-        _transcript_append({
-            "event": "llm_call",
-            "agent": "scheduler",
-            "ts": time.strftime('%Y-%m-%dT%H:%M:%S'),
-            "session_id": seen_session or (_read_session_id() or ""),
-            "prompt_excerpt": prompt[:800],
-            "result_excerpt": excerpt,
-        })
-    except Exception:
-        pass
+        _log("Fallback JSON object extraction failed. Text excerpt (first 400 chars):")
+        _log(full_text[:400])
     return obj, full_text
+
 
 def _send(router: RouterClient, producer_id: str, message_type: int, content_type: str, payload: bytes, corr: Optional[str] = None):
     env = build_envelope(
@@ -524,26 +658,18 @@ class SchedulerServiceImpl:
                     "status": "pending",
                     "submitted_at": time.time(),
                 }
-                self.tasks[task_id] = task_record
-                self.state.save_task(task_id, task_record)
-
-                # Record activity
-                if request.agent_id not in self.activity:
-                    self.activity[request.agent_id] = []
                 activity_entry = scheduler_pb2.ActivityEntry(
                     task_id=task_id,
                     description=f"Task submitted: {request.scope or 'default'}",
                     timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ'),
                 )
-                self.activity[request.agent_id].append(activity_entry)
-                self.state.append_activity(request.agent_id, {
-                    "task_id": task_id,
-                    "repo_id": "",
-                    "worktree_id": "",
-                    "branch": "",
+                # Store first: a failed write must leave memory unchanged.
+                self.state.submit_task(task_id, task_record, {
                     "description": activity_entry.description,
                     "timestamp": activity_entry.timestamp,
                 })
+                self.tasks[task_id] = task_record
+                self.activity.setdefault(request.agent_id, []).append(activity_entry)
 
                 logging.info(f"Task {task_id} submitted for agent {request.agent_id}")
                 return scheduler_pb2.SubmitTaskResponse(
@@ -560,9 +686,9 @@ class SchedulerServiceImpl:
             with self.lock:
                 task_id = request.task_id
                 if task_id in self.tasks:
+                    self.state.update_task_status(task_id, "preempted", request.reason)
                     self.tasks[task_id]["status"] = "preempted"
                     self.tasks[task_id]["preempt_reason"] = request.reason
-                    self.state.update_task_status(task_id, "preempted", request.reason)
                     logging.info(f"Task {task_id} marked for preemption: {request.reason}")
                     return scheduler_pb2.PreemptResponse(enqueued=True)
                 else:
@@ -617,6 +743,272 @@ class SchedulerServiceImpl:
                     self.activity[agent_id] = []
                 logging.info(f"Purged {purged} entries for agent {agent_id}")
                 return scheduler_pb2.PurgeActivityResponse(purged=purged)
+
+
+def _new_session() -> dict:
+    return {
+        "generate_ok": {"frontend": False, "backend": False},
+        "run_ok": {"frontend": False, "backend": False},
+        "done": False,
+    }
+
+
+def _llm_run_commands(result: dict) -> Optional[dict]:
+    """The commands object in an LLM result, or None when it has none."""
+    commands = result.get("commands") or result.get("run_commands") or result.get("run_cmds")
+    return commands if isinstance(commands, dict) else None
+
+
+def _check_run_commands(commands: dict, corr: Optional[str]) -> Optional[dict[str, list[str]]]:
+    """Both agents' commands as argument lists.
+
+    Returns None, after reporting why, unless both follow the run policy.
+    """
+    argvs, errors = {}, {}
+    for role in ("backend", "frontend"):
+        command = commands.get(role)
+        run_cmd = command.get("run_cmd") if isinstance(command, dict) else None
+        try:
+            argvs[role] = parse_run_command(run_cmd)
+        except ValueError as e:
+            errors[role] = str(e)
+            _log_error(f"[scheduler] run command for {role} rejected, not sent: {e} (command: {run_cmd!r})")
+    if errors:
+        _transcript_append({"event": "run_rejected", "corr": corr, "errors": errors})
+        return None
+    return argvs
+
+
+def _decode_object(payload: bytes, fallback: dict) -> dict:
+    """The JSON object in a message, or the fallback for anything else."""
+    try:
+        decoded = json.loads(payload.decode("utf-8", errors="replace"))
+    except ValueError:
+        return fallback
+    return decoded if isinstance(decoded, dict) else fallback
+
+
+def _run_prompt(params: object) -> str:
+    """Ask the LLM for run commands, passing on any suggestions from the caller."""
+    lines = [
+        "You are the Scheduler. Output run commands for two agents.",
+        "Respond JSON ONLY, no prose/fences, as {\"commands\":{",
+        "  \"backend\":{\"run_cmd\":string},",
+        "  \"frontend\":{\"run_cmd\":string}}}",
+        "Constraints: backend must run on port 8000; frontend serves static files on 5173.",
+        "Execution cwd is ./generated_app (do NOT include generated_app in paths).",
+        "Each command is a single program with arguments: python3, python, node, or npm start/test/run <script>.",
+        "No shell syntax, no quotes, no cd, no absolute paths, no '..'.",
+        f"Backend example: {_EXAMPLE_RUN_COMMANDS['backend']}",
+        f"Frontend example: {_EXAMPLE_RUN_COMMANDS['frontend']}",
+    ]
+    if not isinstance(params, dict):
+        return "\n".join(lines)
+    suggested = params.get("commands")
+    if isinstance(suggested, dict):
+        try:
+            commands = {
+                role: {"run_cmd": (suggested.get(role) or {}).get("run_cmd")}
+                for role in ("backend", "frontend")
+            }
+            if any(command["run_cmd"] for command in commands.values()):
+                encoded = json.dumps(commands)
+                lines += ["Suggested commands (may confirm or adjust):", encoded]
+        except Exception:
+            pass
+    freeform = params.get("prompt")
+    if isinstance(freeform, str) and freeform.strip():
+        lines += ["User guidance:", freeform.strip()]
+    return "\n".join(lines)
+
+
+class SchedulerStreamHandler:
+    """Drives the demo from the messages the Router delivers to the scheduler."""
+
+    def __init__(self, router: RouterClient, agent_id: str) -> None:
+        self._router = router
+        self._agent_id = agent_id
+        # In-memory progress per correlation id; see _new_session().
+        self.sessions: dict[str, dict] = {}
+        # Per delivery: failed attempts so far, and finished ones with whether
+        # they failed for good. The router may deliver a message again.
+        self._failures: Counter = Counter()
+        self._finished: dict[tuple[int, str], bool] = {}
+
+    def serve(self, stop: threading.Event) -> None:
+        """Handle messages until stopped, reopening the stream when it ends."""
+        while not stop.is_set():
+            try:
+                self.run()
+            except Exception as e:
+                _log_error(f"[scheduler] router stream ended: {e}")
+            stop.wait(_RECONNECT_SECONDS)
+
+    def run(self) -> None:
+        for item in self._router.stream_incoming(self._agent_id):
+            self._process(item.seq, item.msg)
+
+    def _process(self, seq: int, msg: "common_pb2.Envelope") -> None:
+        """Handle one delivery and acknowledge it.
+
+        Returning from handle() means the message was used or deliberately
+        ignored. After an exception the router delivers the message again, but
+        not for ever: the last attempt is acknowledged as a permanent failure.
+        """
+        delivery = (seq, msg.message_id)
+        if delivery not in self._finished:
+            try:
+                self.handle(msg)
+                failed = False
+            except Exception as e:
+                self._failures[delivery] += 1
+                attempt = self._failures[delivery]
+                _log_error(f"[scheduler] attempt {attempt} at message {msg.message_id} failed: {e}")
+                if attempt < _MAX_ATTEMPTS:
+                    return
+                failed = True
+            self._failures.pop(delivery, None)
+            self._finished[delivery] = failed
+            if len(self._finished) > _FINISHED_REMEMBERED:
+                del self._finished[next(iter(self._finished))]
+        try:
+            self._router.ack_delivery(
+                self._agent_id, seq, msg.message_id, permanent_failure=self._finished[delivery]
+            )
+        except Exception as e:
+            _log_error(f"[scheduler] ack failed, the router will deliver again: {e}")
+
+    def handle(self, msg: "common_pb2.Envelope") -> None:
+        payload = getattr(msg, "payload", b"") or b""
+        corr = getattr(msg, "correlation_id", None)
+        if corr:
+            self.sessions.setdefault(corr, _new_session())
+        with request_logging_context(
+            request=msg,
+            method_name="StreamIncoming",
+            fallback_correlation_id=corr,
+        ):
+            content_type = getattr(msg, "content_type", "")
+            if content_type == _REPORT_CONTENT_TYPE:
+                self._on_report(getattr(msg, "producer_id", ""), payload, corr)
+            elif content_type == _COMMAND_CONTENT_TYPE:
+                self._on_command(payload, corr)
+            elif content_type == _SEED_CONTENT_TYPE:
+                self._on_seed(payload, corr)
+
+    def _on_report(self, from_id: str, payload: bytes, corr: Optional[str]) -> None:
+        report = _decode_object(
+            payload, {"stage": "?", "status": "error", "logs": "<not a JSON object>"}
+        )
+        stage = report.get("stage")
+        status = report.get("status")
+        files = report.get("files")
+        files_n = len(files) if isinstance(files, list) else None
+        port = report.get("port")
+        extra = ""
+        if from_id == "backend" and stage == "run_probe" and isinstance(port, (int, float, str)):
+            extra = f" port={port}"
+        log = _log if status == "ok" else _log_error
+        log(f"report from {from_id} corr={corr} stage={stage} status={status} files={files_n}{extra}")
+        _transcript_append({
+            "event": "report",
+            "from": from_id,
+            "corr": corr,
+            "stage": stage,
+            "status": status,
+            "files": files_n,
+        })
+        session = self.sessions.get(corr)
+        if session is not None and not session["done"] and from_id in ("frontend", "backend"):
+            self._advance(session, from_id, stage, status == "ok", corr)
+
+    def _advance(self, session: dict, role: str, stage: object, ok: bool, corr: Optional[str]) -> None:
+        """Record one agent's progress and start the next stage once both are ready."""
+        if stage == "generate":
+            session["generate_ok"][role] = ok
+            argvs = session.get("run_argvs")
+            if all(session["generate_ok"].values()) and argvs:
+                self._dispatch_run(argvs, corr)
+                _log(f"dispatched run to frontend/backend corr={corr} (from LLM plan)")
+        elif stage == "run":
+            session["run_ok"][role] = ok
+            if all(session["run_ok"].values()):
+                session["done"] = True
+                _transcript_append({"event": "success_run", "corr": corr})
+                _log_success(f"completed session: both agents running (corr={corr})")
+
+    def _on_command(self, payload: bytes, corr: Optional[str]) -> None:
+        command = _decode_object(payload, {})
+        if command.get("to") not in (None, "scheduler"):
+            return
+        params = command.get("params") or {}
+        stage = command.get("stage")
+        if stage == "run":
+            self._run_via_llm(params, corr)
+        elif stage in ("plan", "prompt"):
+            seed = (params.get("seed") or params.get("prompt")) if isinstance(params, dict) else ""
+            if not isinstance(seed, str) or not seed.strip():
+                _log("scheduler CONTROL prompt missing seed/prompt text; ignoring")
+                return
+            _log(f"[scheduler] received prompt ({len(seed)} bytes)")
+            self._plan_from_seed(seed, corr)
+
+    def _on_seed(self, payload: bytes, corr: Optional[str]) -> None:
+        # Expect JSON payload {"seed": string}; anything else is the seed itself.
+        try:
+            seed = json.loads(payload.decode("utf-8", errors="replace")).get("seed", "")
+        except Exception:
+            seed = payload.decode("utf-8", errors="replace")
+        if not isinstance(seed, str):
+            _log_error("[scheduler] seed is not text; ignoring")
+            return
+        _log(f"[scheduler] received seed ({len(seed)} bytes)")
+        self._plan_from_seed(seed, corr)
+
+    def _plan_from_seed(self, seed: str, corr: Optional[str]) -> None:
+        _transcript_append({"event": "seed", "len": len(seed)})
+        result, full_text = run_claude_stream_json(seed)
+        if not isinstance(result, dict):
+            _log_error("[scheduler] invalid result from claude: not a dict. Excerpt of text:")
+            if full_text:
+                _log(full_text[:400])
+            return
+        _plan_and_dispatch_generate(self._router, self._agent_id, corr, result, self.sessions)
+
+    def _run_via_llm(self, params: object, corr: Optional[str]) -> None:
+        """Run commands always go through the LLM; the caller's input is guidance."""
+        result, _ = run_claude_stream_json(_run_prompt(params))
+        if not isinstance(result, dict):
+            _log_error("run LLM did not return a JSON object; aborting run dispatch")
+            return
+        commands = _llm_run_commands(result)
+        if commands is None:
+            _log_error("run LLM response missing 'commands' object; aborting run dispatch")
+            return
+        argvs = _check_run_commands(commands, corr)
+        if argvs is None:
+            return
+        self._dispatch_run(argvs, corr)
+        _log_success(f"dispatched run (via LLM) to frontend/backend: {argvs}")
+
+    def _dispatch_run(self, argvs: dict[str, list[str]], corr: Optional[str]) -> None:
+        for role, argv in argvs.items():
+            # `confirm` says the LLM reviewed it. The agent's operator still has
+            # to allow running commands at all.
+            payload = json.dumps({
+                "schema_version": 1,
+                "to": role,
+                "stage": "run",
+                "params": {"cmd_argv": argv, "confirm": True},
+            }).encode("utf-8")
+            _send(
+                self._router,
+                self._agent_id,
+                common_pb2.MessageType.CONTROL,
+                _COMMAND_CONTENT_TYPE,
+                payload,
+                corr,
+            )
 
 
 def main() -> int:
@@ -678,291 +1070,9 @@ def main() -> int:
         pass
     _start_heartbeats(registry, agent_id)
 
-    # Simple in-memory session tracker
-    # sessions[corr] = {
-    #   generate_ok: {frontend: bool, backend: bool},
-    #   probe_ok: {frontend: bool, backend: bool},
-    #   iter: int,
-    #   backend_port: int,
-    # }
-    sessions: dict[str, dict] = {}
-
-    def handle_stream():
-        for item in router.stream_incoming(agent_id):
-            try:
-                msg = item.msg
-                ct = getattr(msg, "content_type", "")
-                payload = getattr(msg, "payload", b"") or b""
-                corr = getattr(msg, "correlation_id", None)
-                if corr and corr not in sessions:
-                    sessions[corr] = {
-                        "generate_ok": {"frontend": False, "backend": False},
-                        "run_ok": {"frontend": False, "backend": False},
-                        "done": False,
-                    }
-
-                with request_logging_context(
-                    request=msg,
-                    method_name="StreamIncoming",
-                    fallback_correlation_id=corr,
-                ):
-                    # Endpoint mediation/relay removed in simplified flow
-                    # Handle agent reports first (NOTIFICATION)
-                    if ct == "application/vnd.sw4rm.agent.report+json;v=1":
-                        try:
-                            rep = json.loads(payload.decode("utf-8", errors="replace"))
-                        except Exception:
-                            rep = {"stage": "?", "status": "error", "logs": "<invalid json>"}
-                        from_id = getattr(msg, "producer_id", "")
-                        corr = getattr(msg, "correlation_id", "")
-                        stage = rep.get("stage")
-                        status = rep.get("status")
-                        files = rep.get("files")
-                        files_n = len(files) if isinstance(files, list) else None
-                        extra = ''
-                        try:
-                            if from_id == 'backend' and stage == 'run_probe' and isinstance(rep.get('port'), (int, float, str)):
-                                extra = f" port={rep.get('port')}"
-                        except Exception:
-                            pass
-                        # Highlight failures
-                        if status == "ok":
-                            _log(f"report from {from_id} corr={corr} stage={stage} status={status} files={files_n}{extra}")
-                        else:
-                            _log_error(f"report from {from_id} corr={corr} stage={stage} status={status} files={files_n}{extra}")
-                        _transcript_append({
-                            "event": "report",
-                            "from": from_id,
-                            "corr": corr,
-                            "stage": stage,
-                            "status": status,
-                            "files": files_n,
-                        })
-                        # Update session state and drive next commands
-                        sess = sessions.get(corr)
-                        if isinstance(sess, dict) and not sess.get("done"):
-                            role = from_id if from_id in ("frontend", "backend") else None
-                            if stage == "generate" and role:
-                                sess["generate_ok"][role] = (status == "ok")
-                                if all(sess["generate_ok"].values()):
-                                    # Auto-run if commands present from unified plan
-                                    cmds = sess.get("run_cmds") if isinstance(sess, dict) else None
-                                    if isinstance(cmds, dict):
-                                        back_cmd_s = (cmds.get("backend") or "")
-                                        front_cmd_s = (cmds.get("frontend") or "")
-                                        if back_cmd_s and front_cmd_s:
-                                            cmd_ct = "application/vnd.sw4rm.scheduler.command+json;v=1"
-                                            back_cmd = json.dumps({"schema_version": 1, "to": "backend", "stage": "run", "params": {"cmd": back_cmd_s}}).encode("utf-8")
-                                            front_cmd = json.dumps({"schema_version": 1, "to": "frontend", "stage": "run", "params": {"cmd": front_cmd_s}}).encode("utf-8")
-                                            _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, back_cmd, corr)
-                                            _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, front_cmd, corr)
-                                            _log(f"dispatched run to frontend/backend corr={corr} (from LLM plan)")
-                            elif stage == "run" and role:
-                                sess["run_ok"][role] = (status == "ok")
-                                if all(sess["run_ok"].values()):
-                                    sess["done"] = True
-                                    _transcript_append({"event": "success_run", "corr": corr})
-                                    _log_success(f"completed session: both agents running (corr={corr})")
-                        continue
-
-                # Operator control: allow external run trigger (stage=run), and unified prompt (stage=plan/prompt)
-                if ct == "application/vnd.sw4rm.scheduler.command+json;v=1":
-                    try:
-                        obj = json.loads(payload.decode("utf-8", errors="replace"))
-                    except Exception:
-                        obj = {}
-                    if isinstance(obj, dict) and (obj.get("to") in (None, "scheduler")) and obj.get("stage") == "run":
-                        # ALWAYS route run through LLM: treat input as guidance to produce canonical commands
-                        params = obj.get("params") or {}
-                        suggested = params.get("commands") if isinstance(params, dict) else None
-                        # Build a concise run prompt
-                        run_prompt = [
-                            "You are the Scheduler. Output run commands for two agents.",
-                            "Respond JSON ONLY, no prose/fences, as {\"commands\":{",
-                            "  \"backend\":{\"run_cmd\":string},",
-                            "  \"frontend\":{\"run_cmd\":string}}}",
-                            "Constraints: backend must run on port 8000; frontend serves static files on 5173.",
-                            "Execution cwd is ./generated_app. Use 'cd backend' and 'cd frontend' (do NOT include generated_app in paths).",
-                        ]
-                        if isinstance(suggested, dict):
-                            try:
-                                b = (suggested.get("backend") or {}).get("run_cmd")
-                                f = (suggested.get("frontend") or {}).get("run_cmd")
-                                if b or f:
-                                    run_prompt.append("Suggested commands (may confirm or adjust):")
-                                    run_prompt.append(json.dumps({"backend": {"run_cmd": b}, "frontend": {"run_cmd": f}}))
-                            except Exception:
-                                pass
-                        # If caller provided a freeform message, include it
-                        freeform = params.get("prompt") if isinstance(params, dict) else None
-                        if isinstance(freeform, str) and freeform.strip():
-                            run_prompt.append("User guidance:")
-                            run_prompt.append(freeform.strip())
-                        prompt_text = "\n".join(run_prompt)
-
-                        # Call LLM to obtain commands
-                        result, full_text = run_claude_stream_json(prompt_text)
-                        if not isinstance(result, dict):
-                            _log_error("run LLM did not return a JSON object; aborting run dispatch")
-                            continue
-                        commands_obj = result.get("commands") or result.get("run_commands") or result.get("run_cmds")
-                        if not isinstance(commands_obj, dict):
-                            _log_error("run LLM response missing 'commands' object; aborting run dispatch")
-                            continue
-                        back_cmd_s = str(((commands_obj.get("backend") or {}).get("run_cmd")) or "")
-                        front_cmd_s = str(((commands_obj.get("frontend") or {}).get("run_cmd")) or "")
-                        if not back_cmd_s or not front_cmd_s:
-                            _log_error("run LLM response missing backend/frontend run_cmd; aborting run dispatch")
-                            continue
-                        # Dispatch run commands from LLM output
-                        cmd_ct = "application/vnd.sw4rm.scheduler.command+json;v=1"
-                        back_cmd = json.dumps({"schema_version": 1, "to": "backend", "stage": "run", "params": {"cmd": back_cmd_s}}).encode("utf-8")
-                        front_cmd = json.dumps({"schema_version": 1, "to": "frontend", "stage": "run", "params": {"cmd": front_cmd_s}}).encode("utf-8")
-                        _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, back_cmd, corr)
-                        _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, front_cmd, corr)
-                        _log_success("dispatched run (via LLM) to frontend/backend")
-                        _log(f"run cmds: backend='{back_cmd_s}', frontend='{front_cmd_s}'")
-                        continue
-                    if isinstance(obj, dict) and (obj.get("to") in (None, "scheduler")) and obj.get("stage") in ("plan", "prompt"):
-                        params = obj.get("params") or {}
-                        seed = (params.get("seed") or params.get("prompt") or "") if isinstance(params, dict) else ""
-                        if not isinstance(seed, str) or not seed.strip():
-                            _log("scheduler CONTROL prompt missing seed/prompt text; ignoring")
-                            continue
-                        _log(f"[scheduler] received prompt ({len(seed)} bytes)")
-                        _transcript_append({"event": "seed", "len": len(seed)})
-                        # Use same flow as legacy seed
-                        result, full_text = run_claude_stream_json(seed)
-                        if not isinstance(result, dict):
-                            _log_error("[scheduler] invalid result from claude: not a dict. Excerpt of text:")
-                            if full_text:
-                                _log(full_text[:400])
-                            continue
-                        raw_front = result.get("frontend")
-                        raw_back = result.get("backend")
-                        plan_front = _normalize_agent_plan("frontend", raw_front)
-                        plan_back = _normalize_agent_plan("backend", raw_back)
-                        # Save session
-                        sess = sessions.setdefault(corr, {"generate_ok": {"frontend": False, "backend": False}, "run_ok": {"frontend": False, "backend": False}, "done": False})
-                        sess["plan"] = {"frontend": plan_front, "backend": plan_back}
-                        # Optional run commands
-                        commands_obj = result.get("commands") or result.get("run_commands") or result.get("run_cmds")
-                        if isinstance(commands_obj, dict):
-                            b = str(((commands_obj.get("backend") or {}).get("run_cmd")) or "")
-                            f = str(((commands_obj.get("frontend") or {}).get("run_cmd")) or "")
-                            if b and f:
-                                sess["run_cmds"] = {"backend": b, "frontend": f}
-                        # Dispatch generate if present
-                        cmd_ct = "application/vnd.sw4rm.scheduler.command+json;v=1"
-                        if isinstance(plan_front, dict):
-                            front_prompt = plan_front.get("prompt", "") + (
-                                "\n\nRespond with JSON ONLY, no prose or fences. Schema: "
-                                "{\"schema_version\":1,\"files\":[{\"path\":string,\"encoding\":\"base64\",\"content_b64\":string,\"executable\":boolean}]}. "
-                                "Paths are relative to your generated app root. Encode all file contents in base64. "
-                                "If you are the backend, implement CORS for browser access: add Access-Control-Allow-Origin: * and related headers on responses and handle OPTIONS preflight with 204."
-                            )
-                            cmd_front = json.dumps({"schema_version": 1, "to": "frontend", "stage": "generate", "params": {"prompt": front_prompt, "expected_artifacts": plan_front.get("expected_artifacts")}}).encode("utf-8")
-                            _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, cmd_front, corr)
-                            _transcript_append({"event": "command", "corr": corr, "to": "frontend", "stage": "generate"})
-                        if isinstance(plan_back, dict):
-                            back_prompt = plan_back.get("prompt", "") + (
-                                "\n\nRespond with JSON ONLY, no prose or fences. Schema: "
-                                "{\"schema_version\":1,\"files\":[{\"path\":string,\"encoding\":\"base64\",\"content_b64\":string,\"executable\":boolean}]}. "
-                                "Paths are relative to your generated app root. Encode all file contents in base64. "
-                                "If you are the backend, implement CORS for browser access: add Access-Control-Allow-Origin: * and related headers on responses and handle OPTIONS preflight with 204."
-                            )
-                            cmd_back = json.dumps({"schema_version": 1, "to": "backend", "stage": "generate", "params": {"prompt": back_prompt, "expected_artifacts": plan_back.get("expected_artifacts")}}).encode("utf-8")
-                            _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, cmd_back, corr)
-                            _transcript_append({"event": "command", "corr": corr, "to": "backend", "stage": "generate"})
-                        continue
-                    # Not a scheduler-directed control; ignore and continue
-                    continue
-
-                if ct != "application/vnd.sw4rm.scheduler.seed+json;v=1":
-                    continue
-
-                # Expect JSON payload {"seed": string}
-                try:
-                    seed_obj = json.loads(payload.decode("utf-8", errors="replace"))
-                    seed = seed_obj.get("seed", "")
-                except Exception:
-                    seed = payload.decode("utf-8", errors="replace")
-                _log(f"[scheduler] received seed ({len(seed)} bytes)")
-                _transcript_append({"event": "seed", "len": len(seed)})
-
-                # Always use Claude CLI stream-json
-                result, full_text = run_claude_stream_json(seed)
-                if not isinstance(result, dict):
-                    _log_error("[scheduler] invalid result from claude: not a dict. Excerpt of text:")
-                    if full_text:
-                        _log(full_text[:400])
-                    continue
-                # Normalize planner schema: accept string prompts and fill defaults
-                raw_front = result.get("frontend")
-                raw_back = result.get("backend")
-                plan_front = _normalize_agent_plan("frontend", raw_front)
-                plan_back = _normalize_agent_plan("backend", raw_back)
-                if not isinstance(plan_front, dict) or not isinstance(plan_back, dict):
-                    _log_error(f"[scheduler] planner result missing required prompt(s) for frontend/backend. Got keys: {list(result.keys())}")
-                    try:
-                        _log(json.dumps(result)[:400])
-                    except Exception:
-                        pass
-                    continue
-
-                # Persist per-correlation plan in-memory only (stateless process)
-                corr = getattr(msg, "correlation_id", None)
-                sess = sessions.setdefault(corr, {
-                    "generate_ok": {"frontend": False, "backend": False},
-                    "run_ok": {"frontend": False, "backend": False},
-                    "done": False,
-                })
-                sess["plan"] = {"frontend": plan_front, "backend": plan_back}
-                # Optional run commands from planner result
-                try:
-                    commands_obj = result.get("commands") or result.get("run_commands") or result.get("run_cmds")
-                    if isinstance(commands_obj, dict):
-                        b = str(((commands_obj.get("backend") or {}).get("run_cmd")) or "")
-                        f = str(((commands_obj.get("frontend") or {}).get("run_cmd")) or "")
-                        if b and f:
-                            sess["run_cmds"] = {"backend": b, "frontend": f}
-                except Exception:
-                    pass
-
-                # Build prompts with strict base64 schema footer
-                FOOTER = (
-                    "\n\nRespond with JSON ONLY, no prose or fences. Schema: "
-                    "{\"schema_version\":1,\"files\":[{\"path\":string,\"encoding\":\"base64\",\"content_b64\":string,\"executable\":boolean}]}. "
-                    "Paths are relative to your generated app root. Encode all file contents in base64. "
-                    "If you are the backend, implement CORS for browser access: add Access-Control-Allow-Origin: * and related headers on responses and handle OPTIONS preflight with 204."
-                )
-                front_prompt = plan_front.get("prompt", "") + FOOTER
-                back_prompt = plan_back.get("prompt", "") + FOOTER
-
-                # Fan out generate commands
-                cmd_ct = "application/vnd.sw4rm.scheduler.command+json;v=1"
-                cmd_front = json.dumps({
-                    "schema_version": 1,
-                    "to": "frontend",
-                    "stage": "generate",
-                    "params": {"prompt": front_prompt, "expected_artifacts": plan_front.get("expected_artifacts")},
-                }).encode("utf-8")
-                cmd_back = json.dumps({
-                    "schema_version": 1,
-                    "to": "backend",
-                    "stage": "generate",
-                    "params": {"prompt": back_prompt, "expected_artifacts": plan_back.get("expected_artifacts")},
-                }).encode("utf-8")
-                _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, cmd_front, corr)
-                _send(router, agent_id, common_pb2.MessageType.CONTROL, cmd_ct, cmd_back, corr)
-                _transcript_append({"event": "command", "corr": corr, "to": "frontend", "stage": "generate"})
-                _transcript_append({"event": "command", "corr": corr, "to": "backend", "stage": "generate"})
-                _log("[scheduler] dispatched generate commands to frontend/backend agents")
-            except Exception as e:
-                _log_error(f"[scheduler] stream error: {e}")
-
-    t = threading.Thread(target=handle_stream, daemon=True)
-    t.start()
+    handler = SchedulerStreamHandler(router, agent_id)
+    stream_stop = threading.Event()
+    threading.Thread(target=handler.serve, args=(stream_stop,), daemon=True).start()
 
     def signal_handler(signum, frame):
         logging.info(f"Received signal {signum}, shutting down...")
@@ -985,6 +1095,7 @@ def main() -> int:
             pre_stop_hook=lambda: logging.info("Scheduler service entering graceful drain mode"),
         )
     finally:
+        stream_stop.set()
         config_watcher.close()
         if _CONFIG_WATCHER is config_watcher:
             _CONFIG_WATCHER = None

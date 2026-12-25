@@ -1,6 +1,7 @@
 # SW4RM Reference Services — Quick Start
 #
 # Usage:
+#   export A2A_API_KEY="$(openssl rand -hex 32)"   # or put it in .env
 #   docker compose up --build -d
 #   docker compose logs -f
 #   docker compose down -v
@@ -9,6 +10,9 @@
 #   Registry  — Agent discovery & heartbeat (port 50052, metrics 9100)
 #   Router    — Message routing & delivery  (port 50051, metrics 9101)
 #   Scheduler — Task scheduling & preemption (port 50053, metrics 9102)
+#   A2A gateway — HTTP/JSON-RPC (port 8080); POSTs need "Authorization: Bearer $A2A_API_KEY"
+#
+# Compose reads A2A_API_KEY for every command, including logs and down.
 
 services:
   registry:
@@ -63,6 +67,13 @@ services:
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9102"
+      ROUTER_HOST: router
+      REGISTRY_HOST: registry
+    depends_on:
+      registry:
+        condition: service_healthy
+      router:
+        condition: service_healthy
     ports:
       - "50053:50053"
       - "9102:9102"
@@ -85,8 +96,12 @@ services:
       REGISTRY_ADDR: "registry:50052"
       ROUTER_ADDR: "router:50051"
       SCHEDULER_ADDR: "scheduler:50053"
+      # The published port only reaches a non-loopback bind, which needs a token.
+      A2A_HTTP_HOST: "0.0.0.0"
+      # The address the Agent Card gives to clients. Set it when they are elsewhere.
+      A2A_PUBLIC_URL: "${A2A_PUBLIC_URL:-http://localhost:8080}"
+      A2A_API_KEY: "${A2A_API_KEY:?set A2A_API_KEY to the bearer token for the A2A gateway}"
     ports:
-      - "50054:50054"
       - "8080:8080"
     depends_on:
       registry:

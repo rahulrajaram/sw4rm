@@ -13,7 +13,29 @@ Worktree bindings follow a simple state machine:
 - `BOUND_HOME` -> `SWITCH_PENDING` via `request_switch`.
 - `SWITCH_PENDING` -> `BOUND_NON_HOME` via `approve_switch`.
 - `SWITCH_PENDING` -> `BOUND_HOME` via `reject_switch`.
-- Any state -> `UNBOUND` via `unbind`.
+- `BOUND_NON_HOME` -> `BOUND_HOME` when the approval expires or is revoked.
+- `UNBOUND` -> `BIND_FAILED` when a bind fails. Retry with `bind`, or clear the
+  error with `unbind`.
+- `BOUND_HOME`, `BOUND_NON_HOME` or `BIND_FAILED` -> `UNBOUND` via `unbind`.
+
+Reject or approve a pending switch before you unbind. The JavaScript, Elixir and
+Common Lisp local state machines refuse `unbind` from `SWITCH_PENDING`; the
+Python and Rust ones allow it and drop the pending switch.
+
+```mermaid
+stateDiagram-v2
+    [*] --> UNBOUND
+    UNBOUND --> BOUND_HOME: bind (home worktree)
+    UNBOUND --> BIND_FAILED: bind fails
+    BOUND_HOME --> SWITCH_PENDING: request_switch
+    SWITCH_PENDING --> BOUND_NON_HOME: approve_switch
+    SWITCH_PENDING --> BOUND_HOME: reject_switch
+    BOUND_HOME --> UNBOUND: unbind
+    BOUND_NON_HOME --> BOUND_HOME: approval expires or is revoked
+    BOUND_NON_HOME --> UNBOUND: unbind
+    BIND_FAILED --> BOUND_HOME: bind retry succeeds
+    BIND_FAILED --> UNBOUND: unbind
+```
 
 ## 6.18.1. Service Overview
 
@@ -100,20 +122,20 @@ The service exposes six RPCs:
 
 `WorktreeClient(channel: grpc.Channel)`
 
-- `channel`: A gRPC channel connected to the WorktreeService endpoint (default port: 50062).
+- `channel`: A gRPC channel connected to the WorktreeService endpoint (default port: 50055).
 
 ### JavaScript/TypeScript
 
 `new WorktreeClient(options: ClientOptions)`
 
-- `options.address`: `host:port` for the WorktreeService endpoint (default port: 50062).
-- Optional: `deadlineMs`, `retry`, `userAgent`, `interceptors`, `errorMapper`.
+- `options.address`: `host:port` for the WorktreeService endpoint (default port: 50055).
+- `ClientOptions` also accepts optional `deadlineMs`, `retry`, `userAgent`, `interceptors`, and `errorMapper` fields — see [client conventions](index.md#61-conventions).
 
 ### Rust
 
 `WorktreeClient::new(endpoint: &str) -> Result<WorktreeClient>`
 
-- `endpoint`: Full gRPC URL (for example, `http://host:50062`).
+- `endpoint`: Full gRPC URL (for example, `http://host:50055`).
 
 ## 6.18.3. Key Methods
 
@@ -203,7 +225,7 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
     import grpc
     from sw4rm.clients import WorktreeClient
 
-    channel = grpc.insecure_channel("localhost:50062")
+    channel = grpc.insecure_channel("localhost:50055")
     client = WorktreeClient(channel)
 
     client.bind(agent_id="dev-agent-1", repo_id="repo-main", worktree_id="wt-feature-123")
@@ -227,7 +249,7 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
     ```ts
     import { WorktreeClient } from '@sw4rm/js-sdk';
 
-    const client = new WorktreeClient({ address: 'localhost:50062' });
+    const client = new WorktreeClient({ address: 'localhost:50055' });
 
     await client.bind('dev-agent-1', 'repo-main', 'wt-feature-123');
     const status = await client.status('dev-agent-1');
@@ -240,9 +262,9 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
 
 === "Rust"
     ```rust
-    use sw4rm::clients::WorktreeClient;
+    use sw4rm_sdk::clients::worktree::WorktreeClient;
 
-    let mut client = WorktreeClient::new("http://localhost:50062").await?;
+    let mut client = WorktreeClient::new("http://localhost:50055").await?;
     client.bind_worktree("dev-agent-1", "repo-main", "wt-feature-123").await?;
     let status = client.worktree_status("dev-agent-1").await?;
     println!("{} {}", status.state, status.worktree_id);

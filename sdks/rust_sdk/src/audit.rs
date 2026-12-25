@@ -17,25 +17,34 @@
 //! This module provides audit trail capabilities with optional proof generation
 //! and verification, inspired by ZK-MCP research.
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::envelope::EnvelopeData;
+use crate::{Error, Result};
+
+const SIMPLE_HASH: &str = "simple_hash";
+const HMAC_SHA256: &str = "hmac_sha256";
 
 /// Represents a cryptographic or logical proof for an audit event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditProof {
     /// Unique identifier for this proof
     pub proof_id: String,
-    /// Type of proof (e.g., "simple_hash", "zk_proof", "signature", "noop")
+    /// Type of proof ("simple_hash", "hmac_sha256", "noop", or your own)
     pub proof_type: String,
     /// The actual proof data as bytes
     pub proof_data: Vec<u8>,
     /// Timestamp when the proof was created (HLC or unix ms)
     pub created_at: String,
-    /// Whether this proof has been verified
+    /// Set by the application; the SDK's checks do not read it
     pub verified: bool,
+    /// Who performed the action, covered by the proof
+    pub actor_id: String,
+    /// What was done to the envelope, covered by the proof
+    pub action: String,
 }
 
 impl AuditProof {
@@ -52,10 +61,13 @@ impl AuditProof {
             proof_data,
             created_at,
             verified: false,
+            actor_id: String::new(),
+            action: String::new(),
         }
     }
 
-    /// Create a no-op proof (always verified)
+    /// Create a no-op proof. It proves nothing, and only [`NoOpAuditor`]
+    /// accepts it.
     pub fn noop() -> Self {
         Self {
             proof_id: Uuid::new_v4().to_string(),
@@ -63,6 +75,8 @@ impl AuditProof {
             proof_data: Vec::new(),
             created_at: chrono::Utc::now().timestamp_millis().to_string(),
             verified: true,
+            actor_id: String::new(),
+            action: String::new(),
         }
     }
 }
@@ -132,8 +146,8 @@ pub trait Auditor: Send + Sync {
     /// Create a proof for an envelope action
     fn create_proof(&self, envelope: &EnvelopeData, action: &str) -> AuditProof;
 
-    /// Verify a proof
-    fn verify_proof(&self, proof: &AuditProof) -> bool;
+    /// Verify that a proof was made for an envelope
+    fn verify_proof(&self, envelope: &EnvelopeData, proof: &AuditProof) -> bool;
 
     /// Record an audit event
     fn record(
@@ -162,7 +176,7 @@ impl Auditor for NoOpAuditor {
         AuditProof::noop()
     }
 
-    fn verify_proof(&self, _proof: &AuditProof) -> bool {
+    fn verify_proof(&self, _envelope: &EnvelopeData, _proof: &AuditProof) -> bool {
         true
     }
 
@@ -185,26 +199,54 @@ impl Auditor for NoOpAuditor {
     }
 }
 
-/// In-memory auditor implementation with simple hash proofs
-#[derive(Debug, Default)]
+/// In-memory auditor. Its records are lost when the process ends.
+#[derive(Default)]
 pub struct InMemoryAuditor {
     records: HashMap<String, Vec<AuditRecord>>,
+    actor_id: Option<String>,
+    key: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for InMemoryAuditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryAuditor")
+            .field("records", &self.records)
+            .field("actor_id", &self.actor_id)
+            .field("keyed", &self.key.is_some())
+            .finish()
+    }
 }
 
 impl InMemoryAuditor {
     pub fn new() -> Self {
-        Self {
-            records: HashMap::new(),
-        }
+        Self::default()
+    }
+
+    /// Name the agent using this auditor.
+    ///
+    /// The default is the producer of each envelope, which is wrong for an
+    /// agent that received it.
+    pub fn with_actor(mut self, actor_id: impl Into<String>) -> Self {
+        self.actor_id = Some(actor_id.into());
+        self
+    }
+
+    /// Make and accept keyed proofs only. Without a key anyone can make a valid
+    /// proof. An empty key is an error.
+    pub fn with_key(mut self, key: impl Into<Vec<u8>>) -> Result<Self> {
+        let key = key.into();
+        require_key(&key)?;
+        self.key = Some(key);
+        Ok(self)
+    }
+
+    fn actor<'a>(&'a self, envelope: &'a EnvelopeData) -> &'a str {
+        self.actor_id.as_deref().unwrap_or(&envelope.producer_id)
     }
 
     /// Get all records across all envelopes
     pub fn get_all_records(&self) -> Vec<AuditRecord> {
-        self.records
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
+        self.records.values().flatten().cloned().collect()
     }
 
     /// Clear all audit records
@@ -214,12 +256,19 @@ impl InMemoryAuditor {
 }
 
 impl Auditor for InMemoryAuditor {
-    fn create_proof(&self, envelope: &EnvelopeData, _action: &str) -> AuditProof {
-        create_simple_proof(envelope)
+    fn create_proof(&self, envelope: &EnvelopeData, action: &str) -> AuditProof {
+        let actor_id = self.actor(envelope);
+        match &self.key {
+            Some(key) => keyed_proof(envelope, actor_id, action, key),
+            None => create_simple_proof(envelope, actor_id, action),
+        }
     }
 
-    fn verify_proof(&self, proof: &AuditProof) -> bool {
-        verify_audit_proof(proof)
+    fn verify_proof(&self, envelope: &EnvelopeData, proof: &AuditProof) -> bool {
+        match &self.key {
+            Some(key) => verify_keyed_proof(envelope, proof, key),
+            None => verify_audit_proof(envelope, proof),
+        }
     }
 
     fn record(
@@ -231,7 +280,7 @@ impl Auditor for InMemoryAuditor {
         let record = AuditRecord::new(
             envelope.message_id.clone(),
             action.to_string(),
-            envelope.producer_id.clone(),
+            self.actor(envelope).to_string(),
             proof,
         );
 
@@ -244,112 +293,186 @@ impl Auditor for InMemoryAuditor {
     }
 
     fn query(&self, envelope_id: &str) -> Vec<AuditRecord> {
-        self.records
-            .get(envelope_id)
-            .cloned()
-            .unwrap_or_default()
+        self.records.get(envelope_id).cloned().unwrap_or_default()
     }
 }
 
-/// Compute a deterministic hash of an envelope
+/// Join parts with their lengths, so that no two part lists look the same.
+fn frame<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut framed = Vec::new();
+    for part in parts {
+        framed.extend((part.len() as u64).to_be_bytes());
+        framed.extend(part);
+    }
+    framed
+}
+
+fn envelope_digest(envelope: &EnvelopeData) -> [u8; 32] {
+    // Naming every field makes a new one a compile error here until someone
+    // decides whether proofs cover it.
+    let EnvelopeData {
+        message_id,
+        idempotency_token,
+        producer_id,
+        correlation_id,
+        parent_correlation_id,
+        sequence_number,
+        retry_count,
+        message_type,
+        content_type,
+        content_length,
+        repo_id,
+        worktree_id,
+        hlc_timestamp,
+        timestamp,
+        ttl_ms,
+        payload,
+        // Changes while the message is being handled.
+        state: _,
+        // Local to this SDK, so a receiver never sees them.
+        effective_policy_id: _,
+        audit_proof: _,
+        audit_policy_id: _,
+    } = envelope;
+    let (seconds, nanos) = timestamp
+        .map(|t| (t.seconds.to_string(), t.nanos.to_string()))
+        .unwrap_or_default();
+    Sha256::digest(frame([
+        b"sw4rm-envelope-v1".as_slice(),
+        message_id.as_bytes(),
+        idempotency_token.as_bytes(),
+        producer_id.as_bytes(),
+        correlation_id.as_bytes(),
+        parent_correlation_id.as_bytes(),
+        sequence_number.to_string().as_bytes(),
+        retry_count.to_string().as_bytes(),
+        message_type.to_string().as_bytes(),
+        content_type.as_bytes(),
+        content_length.to_string().as_bytes(),
+        repo_id.as_bytes(),
+        worktree_id.as_bytes(),
+        hlc_timestamp.as_bytes(),
+        ttl_ms.to_string().as_bytes(),
+        seconds.as_bytes(),
+        nanos.as_bytes(),
+        payload,
+    ]))
+    .into()
+}
+
+/// Hash the wire fields of an envelope, except its delivery `state`.
 pub fn compute_envelope_hash(envelope: &EnvelopeData) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(envelope.message_id.as_bytes());
-    hasher.update(envelope.producer_id.as_bytes());
-    hasher.update(&envelope.payload);
-    hasher.update(envelope.message_type.to_le_bytes());
-    let result = hasher.finalize();
-    hex::encode(result)
+    hex::encode(envelope_digest(envelope))
 }
 
-/// Create a simple hash-based proof for an envelope
-pub fn create_simple_proof(envelope: &EnvelopeData) -> AuditProof {
-    let hash = compute_envelope_hash(envelope);
-    let proof_data = hex::decode(&hash).unwrap_or_default();
+/// The bytes a proof is computed over. Every SDK builds the same ones; see
+/// `tests/conformance_vectors/README.md`.
+fn proof_message(envelope: &EnvelopeData, proof: &AuditProof) -> Vec<u8> {
+    frame([
+        b"sw4rm-audit-proof-v1".as_slice(),
+        &envelope_digest(envelope),
+        proof.proof_id.as_bytes(),
+        proof.actor_id.as_bytes(),
+        proof.action.as_bytes(),
+        proof.created_at.as_bytes(),
+    ])
+}
 
+fn require_key(key: &[u8]) -> Result<()> {
+    if key.is_empty() {
+        return Err(Error::Validation(
+            "an audit proof key must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn keyed(key: &[u8], message: &[u8]) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(key)
+        .expect("HMAC accepts a key of any length")
+        .chain_update(message)
+}
+
+fn unsigned_proof(proof_type: &str, actor_id: &str, action: &str) -> AuditProof {
     AuditProof {
-        proof_id: Uuid::new_v4().to_string(),
-        proof_type: "simple_hash".to_string(),
-        proof_data,
-        created_at: chrono::Utc::now().timestamp_millis().to_string(),
-        verified: false,
+        actor_id: actor_id.to_string(),
+        action: action.to_string(),
+        ..AuditProof::new(
+            Uuid::new_v4().to_string(),
+            proof_type.to_string(),
+            Vec::new(),
+            chrono::Utc::now().timestamp_millis().to_string(),
+        )
     }
 }
 
-/// Verify an audit proof
-pub fn verify_audit_proof(proof: &AuditProof) -> bool {
-    match proof.proof_type.as_str() {
-        "noop" => true,
-        "simple_hash" => proof.proof_data.len() == 32, // SHA256 output is 32 bytes
-        _ => false,
-    }
+/// Record that `actor_id` performed `action` on this exact envelope.
+///
+/// The proof is a plain hash. It shows that the envelope, actor, action or time
+/// was changed by accident or mixed up, but anyone who can change them can also
+/// make a new proof. Use [`create_keyed_proof`] to prevent that. Any SDK can
+/// check the result.
+pub fn create_simple_proof(envelope: &EnvelopeData, actor_id: &str, action: &str) -> AuditProof {
+    let mut proof = unsigned_proof(SIMPLE_HASH, actor_id, action);
+    proof.proof_data = Sha256::digest(proof_message(envelope, &proof)).to_vec();
+    proof
+}
+
+/// Like [`create_simple_proof`], but only holders of `key` can make one.
+///
+/// Every holder can, so a shared key does not show which of them did. Use a
+/// random key of at least 32 bytes. An empty key is an error.
+pub fn create_keyed_proof(
+    envelope: &EnvelopeData,
+    actor_id: &str,
+    action: &str,
+    key: &[u8],
+) -> Result<AuditProof> {
+    require_key(key)?;
+    Ok(keyed_proof(envelope, actor_id, action, key))
+}
+
+fn keyed_proof(envelope: &EnvelopeData, actor_id: &str, action: &str, key: &[u8]) -> AuditProof {
+    let mut proof = unsigned_proof(HMAC_SHA256, actor_id, action);
+    let mac = keyed(key, &proof_message(envelope, &proof));
+    proof.proof_data = mac.finalize().into_bytes().to_vec();
+    proof
+}
+
+/// Check that a simple proof matches this envelope and its own details.
+///
+/// A no-op proof proves nothing and is rejected. So is a keyed proof, which
+/// needs [`verify_keyed_proof`].
+pub fn verify_audit_proof(envelope: &EnvelopeData, proof: &AuditProof) -> bool {
+    proof.proof_type == SIMPLE_HASH
+        && proof.proof_data == Sha256::digest(proof_message(envelope, proof)).as_slice()
+}
+
+/// Check that a holder of `key` made this proof for this envelope.
+///
+/// A simple proof is rejected, so nobody can swap one in for a keyed proof. An
+/// empty key verifies nothing.
+pub fn verify_keyed_proof(envelope: &EnvelopeData, proof: &AuditProof, key: &[u8]) -> bool {
+    proof.proof_type == HMAC_SHA256
+        && !key.is_empty()
+        && keyed(key, &proof_message(envelope, proof))
+            .verify_slice(&proof.proof_data)
+            .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
+    // Proofs are tested through the public API in tests/audit_proofs.rs.
     use super::*;
     use crate::constants::message_type;
     use crate::envelope::EnvelopeBuilder;
 
-    /// Helper function to create a test envelope
-    fn create_test_envelope(producer_id: &str) -> EnvelopeData {
+    fn envelope(producer_id: &str) -> EnvelopeData {
         EnvelopeBuilder::new(producer_id.to_string(), message_type::DATA).build()
     }
 
-    /// Helper function to create a test envelope with payload
-    fn create_test_envelope_with_payload(producer_id: &str, payload: Vec<u8>) -> EnvelopeData {
-        EnvelopeBuilder::new(producer_id.to_string(), message_type::DATA)
-            .with_payload(payload)
-            .build()
-    }
-
-    /// Test AuditProof creation
     #[test]
-    fn test_audit_proof_creation() {
-        let proof = AuditProof::new(
-            "proof-123".to_string(),
-            "simple_hash".to_string(),
-            b"test_proof_data".to_vec(),
-            "1234567890".to_string(),
-        );
-
-        assert_eq!(proof.proof_id, "proof-123");
-        assert_eq!(proof.proof_type, "simple_hash");
-        assert_eq!(proof.proof_data, b"test_proof_data");
-        assert_eq!(proof.created_at, "1234567890");
-        assert!(!proof.verified);
-    }
-
-    /// Test AuditProof noop creation
-    #[test]
-    fn test_audit_proof_noop() {
-        let proof = AuditProof::noop();
-
-        assert_eq!(proof.proof_type, "noop");
-        assert!(proof.proof_data.is_empty());
-        assert!(proof.verified);
-        assert!(!proof.proof_id.is_empty());
-    }
-
-    /// Test AuditPolicy creation
-    #[test]
-    fn test_audit_policy_creation() {
-        let policy = AuditPolicy {
-            policy_id: "policy-456".to_string(),
-            require_proof: true,
-            verification_level: "strict".to_string(),
-            retention_days: 90,
-        };
-
-        assert_eq!(policy.policy_id, "policy-456");
-        assert!(policy.require_proof);
-        assert_eq!(policy.verification_level, "strict");
-        assert_eq!(policy.retention_days, 90);
-    }
-
-    /// Test AuditPolicy default values
-    #[test]
-    fn test_audit_policy_default() {
+    fn default_policy_requires_no_proof() {
         let policy = AuditPolicy::default();
 
         assert!(policy.policy_id.is_empty());
@@ -358,151 +481,10 @@ mod tests {
         assert_eq!(policy.retention_days, 90);
     }
 
-    /// Test AuditRecord creation
     #[test]
-    fn test_audit_record_creation() {
-        let proof = AuditProof::noop();
-        let record = AuditRecord::new(
-            "env-123".to_string(),
-            "send".to_string(),
-            "agent-1".to_string(),
-            Some(proof.clone()),
-        );
-
-        assert!(!record.record_id.is_empty());
-        assert_eq!(record.envelope_id, "env-123");
-        assert_eq!(record.action, "send");
-        assert_eq!(record.actor_id, "agent-1");
-        assert!(!record.timestamp.is_empty());
-        assert!(record.proof.is_some());
-    }
-
-    /// Test AuditRecord without proof
-    #[test]
-    fn test_audit_record_without_proof() {
-        let record = AuditRecord::new(
-            "env-123".to_string(),
-            "send".to_string(),
-            "agent-1".to_string(),
-            None,
-        );
-
-        assert!(record.proof.is_none());
-    }
-
-    /// Test compute_envelope_hash is deterministic
-    #[test]
-    fn test_compute_envelope_hash_deterministic() {
-        let envelope = create_test_envelope_with_payload("agent-1", b"test payload".to_vec());
-
-        let hash1 = compute_envelope_hash(&envelope);
-        let hash2 = compute_envelope_hash(&envelope);
-
-        assert_eq!(hash1, hash2);
-        assert_eq!(hash1.len(), 64); // SHA256 hex digest
-    }
-
-    /// Test compute_envelope_hash different for different envelopes
-    #[test]
-    fn test_compute_envelope_hash_different() {
-        let envelope1 = create_test_envelope_with_payload("agent-1", b"payload1".to_vec());
-        let envelope2 = create_test_envelope_with_payload("agent-2", b"payload2".to_vec());
-
-        let hash1 = compute_envelope_hash(&envelope1);
-        let hash2 = compute_envelope_hash(&envelope2);
-
-        assert_ne!(hash1, hash2);
-    }
-
-    /// Test create_simple_proof
-    #[test]
-    fn test_create_simple_proof() {
-        let envelope = create_test_envelope_with_payload("agent-1", b"test".to_vec());
-
-        let proof = create_simple_proof(&envelope);
-
-        assert_eq!(proof.proof_type, "simple_hash");
-        assert_eq!(proof.proof_data.len(), 32); // SHA256 output
-        assert!(!proof.verified);
-        assert!(!proof.proof_id.is_empty());
-        assert!(!proof.created_at.is_empty());
-    }
-
-    /// Test verify_audit_proof simple_hash
-    #[test]
-    fn test_verify_audit_proof_simple_hash() {
-        let envelope = create_test_envelope_with_payload("agent-1", b"test".to_vec());
-
-        let proof = create_simple_proof(&envelope);
-
-        assert!(verify_audit_proof(&proof));
-    }
-
-    /// Test verify_audit_proof noop
-    #[test]
-    fn test_verify_audit_proof_noop() {
-        let proof = AuditProof::noop();
-        assert!(verify_audit_proof(&proof));
-    }
-
-    /// Test verify_audit_proof invalid simple_hash
-    #[test]
-    fn test_verify_audit_proof_invalid_simple_hash() {
-        let proof = AuditProof::new(
-            "test-id".to_string(),
-            "simple_hash".to_string(),
-            b"invalid".to_vec(), // Wrong size
-            "1234567890".to_string(),
-        );
-
-        assert!(!verify_audit_proof(&proof));
-    }
-
-    /// Test verify_audit_proof unknown type
-    #[test]
-    fn test_verify_audit_proof_unknown_type() {
-        let proof = AuditProof::new(
-            "test-id".to_string(),
-            "unknown_type".to_string(),
-            b"some data".to_vec(),
-            "1234567890".to_string(),
-        );
-
-        assert!(!verify_audit_proof(&proof));
-    }
-
-    /// Test NoOpAuditor create_proof
-    #[test]
-    fn test_noop_auditor_create_proof() {
-        let auditor = NoOpAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        let proof = auditor.create_proof(&envelope, "send");
-
-        assert_eq!(proof.proof_type, "noop");
-        assert!(proof.proof_data.is_empty());
-        assert!(proof.verified);
-    }
-
-    /// Test NoOpAuditor verify_proof always true
-    #[test]
-    fn test_noop_auditor_verify_proof() {
-        let auditor = NoOpAuditor::new();
-        let proof = AuditProof::new(
-            "test".to_string(),
-            "anything".to_string(),
-            b"anything".to_vec(),
-            "123".to_string(),
-        );
-
-        assert!(auditor.verify_proof(&proof));
-    }
-
-    /// Test NoOpAuditor record creates record
-    #[test]
-    fn test_noop_auditor_record() {
+    fn noop_auditor_returns_a_record_but_keeps_none() {
         let mut auditor = NoOpAuditor::new();
-        let envelope = create_test_envelope("agent-1");
+        let envelope = envelope("agent-1");
 
         let record = auditor.record(&envelope, "send", None);
 
@@ -510,261 +492,27 @@ mod tests {
         assert_eq!(record.action, "send");
         assert_eq!(record.actor_id, "agent-1");
         assert!(record.proof.is_none());
-    }
-
-    /// Test NoOpAuditor query always empty
-    #[test]
-    fn test_noop_auditor_query() {
-        let auditor = NoOpAuditor::new();
-        assert!(auditor.query("any-id").is_empty());
-    }
-
-    /// Test InMemoryAuditor create_proof
-    #[test]
-    fn test_inmemory_auditor_create_proof() {
-        let auditor = InMemoryAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        let proof = auditor.create_proof(&envelope, "send");
-
-        assert_eq!(proof.proof_type, "simple_hash");
-        assert_eq!(proof.proof_data.len(), 32);
-        assert!(!proof.verified);
-    }
-
-    /// Test InMemoryAuditor verify_proof simple_hash
-    #[test]
-    fn test_inmemory_auditor_verify_proof() {
-        let auditor = InMemoryAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        let proof = auditor.create_proof(&envelope, "send");
-        assert!(auditor.verify_proof(&proof));
-    }
-
-    /// Test InMemoryAuditor verify_proof noop
-    #[test]
-    fn test_inmemory_auditor_verify_noop() {
-        let auditor = InMemoryAuditor::new();
-        let proof = AuditProof::noop();
-        assert!(auditor.verify_proof(&proof));
-    }
-
-    /// Test InMemoryAuditor verify_proof invalid
-    #[test]
-    fn test_inmemory_auditor_verify_invalid() {
-        let auditor = InMemoryAuditor::new();
-        let proof = AuditProof::new(
-            "test".to_string(),
-            "unknown".to_string(),
-            b"data".to_vec(),
-            "123".to_string(),
-        );
-
-        assert!(!auditor.verify_proof(&proof));
-    }
-
-    /// Test InMemoryAuditor record stores record
-    #[test]
-    fn test_inmemory_auditor_record() {
-        let mut auditor = InMemoryAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        let record = auditor.record(&envelope, "send", None);
-
-        assert_eq!(record.envelope_id, envelope.message_id);
-        assert_eq!(record.action, "send");
-
-        // Query should return the record
-        let records = auditor.query(&envelope.message_id);
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0], record);
-    }
-
-    /// Test InMemoryAuditor record multiple actions
-    #[test]
-    fn test_inmemory_auditor_multiple_actions() {
-        let mut auditor = InMemoryAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        auditor.record(&envelope, "send", None);
-        auditor.record(&envelope, "receive", None);
-        auditor.record(&envelope, "process", None);
-
-        let records = auditor.query(&envelope.message_id);
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].action, "send");
-        assert_eq!(records[1].action, "receive");
-        assert_eq!(records[2].action, "process");
-    }
-
-    /// Test InMemoryAuditor query nonexistent envelope
-    #[test]
-    fn test_inmemory_auditor_query_nonexistent() {
-        let auditor = InMemoryAuditor::new();
-        let records = auditor.query("nonexistent-id");
-        assert!(records.is_empty());
-    }
-
-    /// Test InMemoryAuditor get_all_records
-    #[test]
-    fn test_inmemory_auditor_get_all_records() {
-        let mut auditor = InMemoryAuditor::new();
-        let envelope1 = create_test_envelope("agent-1");
-        let envelope2 = create_test_envelope("agent-2");
-
-        auditor.record(&envelope1, "send", None);
-        auditor.record(&envelope1, "receive", None);
-        auditor.record(&envelope2, "send", None);
-
-        let all_records = auditor.get_all_records();
-        assert_eq!(all_records.len(), 3);
-    }
-
-    /// Test InMemoryAuditor clear
-    #[test]
-    fn test_inmemory_auditor_clear() {
-        let mut auditor = InMemoryAuditor::new();
-        let envelope = create_test_envelope("agent-1");
-
-        auditor.record(&envelope, "send", None);
-        assert_eq!(auditor.get_all_records().len(), 1);
-
-        auditor.clear();
-        assert!(auditor.get_all_records().is_empty());
         assert!(auditor.query(&envelope.message_id).is_empty());
     }
 
-    /// Test full audit workflow
     #[test]
-    fn test_full_audit_workflow() {
+    fn inmemory_auditor_keeps_records_in_order_per_envelope() {
         let mut auditor = InMemoryAuditor::new();
+        let (first, second) = (envelope("agent-1"), envelope("agent-2"));
+        let proof = auditor.create_proof(&first, "send");
 
-        // Build envelope
-        let envelope = create_test_envelope_with_payload("agent-1", b"test payload".to_vec());
+        let sent = auditor.record(&first, "send", Some(proof.clone()));
+        let received = auditor.record(&first, "receive", None);
+        let other = auditor.record(&second, "send", None);
 
-        // Create proof
-        let proof = auditor.create_proof(&envelope, "send");
-        assert!(auditor.verify_proof(&proof));
+        assert_eq!(sent.proof, Some(proof));
+        assert_eq!(auditor.query(&first.message_id), [sent, received]);
+        assert_eq!(auditor.query(&second.message_id), [other]);
+        assert!(auditor.query("nonexistent-id").is_empty());
+        assert_eq!(auditor.get_all_records().len(), 3);
 
-        // Record action with proof
-        let record = auditor.record(&envelope, "send", Some(proof.clone()));
-        assert!(record.proof.is_some());
-
-        // Query records
-        let records = auditor.query(&envelope.message_id);
-        assert_eq!(records.len(), 1);
-        assert!(records[0].proof.is_some());
-    }
-
-    /// Test audit trail across multiple agents
-    #[test]
-    fn test_audit_trail_multiple_agents() {
-        let mut auditor = InMemoryAuditor::new();
-
-        // Agent 1 sends
-        let envelope = create_test_envelope("agent-1");
-
-        let proof1 = auditor.create_proof(&envelope, "send");
-        auditor.record(&envelope, "send", Some(proof1));
-
-        // Agent 2 receives
-        let proof2 = auditor.create_proof(&envelope, "receive");
-        auditor.record(&envelope, "receive", Some(proof2));
-
-        // Agent 2 processes
-        let proof3 = auditor.create_proof(&envelope, "process");
-        auditor.record(&envelope, "process", Some(proof3));
-
-        // Verify audit trail
-        let records = auditor.query(&envelope.message_id);
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[0].action, "send");
-        assert_eq!(records[1].action, "receive");
-        assert_eq!(records[2].action, "process");
-
-        // Each has a proof
-        for record in &records {
-            assert!(record.proof.is_some());
-            assert!(auditor.verify_proof(record.proof.as_ref().unwrap()));
-        }
-    }
-
-    /// Test AuditProof clone
-    #[test]
-    fn test_audit_proof_clone() {
-        let proof = AuditProof::new(
-            "proof-1".to_string(),
-            "simple_hash".to_string(),
-            b"data".to_vec(),
-            "123".to_string(),
-        );
-
-        let cloned = proof.clone();
-        assert_eq!(proof, cloned);
-    }
-
-    /// Test AuditPolicy clone
-    #[test]
-    fn test_audit_policy_clone() {
-        let policy = AuditPolicy {
-            policy_id: "policy-1".to_string(),
-            require_proof: true,
-            verification_level: "strict".to_string(),
-            retention_days: 30,
-        };
-
-        let cloned = policy.clone();
-        assert_eq!(policy, cloned);
-    }
-
-    /// Test AuditRecord clone
-    #[test]
-    fn test_audit_record_clone() {
-        let record = AuditRecord::new(
-            "env-1".to_string(),
-            "send".to_string(),
-            "agent-1".to_string(),
-            None,
-        );
-
-        let cloned = record.clone();
-        assert_eq!(record.envelope_id, cloned.envelope_id);
-        assert_eq!(record.action, cloned.action);
-        assert_eq!(record.actor_id, cloned.actor_id);
-    }
-
-    /// Test proof with different verification levels
-    #[test]
-    fn test_verification_levels() {
-        let levels = vec!["none", "basic", "strict"];
-
-        for level in levels {
-            let policy = AuditPolicy {
-                policy_id: format!("policy-{}", level),
-                require_proof: level != "none",
-                verification_level: level.to_string(),
-                retention_days: 90,
-            };
-
-            assert_eq!(policy.verification_level, level);
-        }
-    }
-
-    /// Test different retention periods
-    #[test]
-    fn test_retention_periods() {
-        let periods = vec![7, 30, 90, 365];
-
-        for days in periods {
-            let policy = AuditPolicy {
-                policy_id: "policy-1".to_string(),
-                require_proof: false,
-                verification_level: "none".to_string(),
-                retention_days: days,
-            };
-
-            assert_eq!(policy.retention_days, days);
-        }
+        auditor.clear();
+        assert!(auditor.get_all_records().is_empty());
+        assert!(auditor.query(&first.message_id).is_empty());
     }
 }

@@ -37,6 +37,15 @@ NEGOTIATION_VOTE = "application/vnd.sw4rm.negotiation.vote+json"
 TOOL_CALL = "application/vnd.sw4rm.tool.call+json"
 TOOL_RESULT = "application/vnd.sw4rm.tool.result+json"
 
+# The JSON Schema types this lightweight validator checks; others are accepted
+_JSON_TYPES = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "number": (int, float),
+    "boolean": bool,
+}
+
 
 class ContentTypeRegistry:
     """Registry for managing content types and their schemas.
@@ -149,35 +158,20 @@ class ContentTypeRegistry:
         Returns:
             True if validation succeeds, False otherwise
         """
-        # Check type constraint
-        if "type" in schema:
-            expected_type = schema["type"]
-            if expected_type == "object" and not isinstance(data, dict):
-                return False
-            elif expected_type == "array" and not isinstance(data, list):
-                return False
-            elif expected_type == "string" and not isinstance(data, str):
-                return False
-            elif expected_type == "number" and not isinstance(data, (int, float)):
-                return False
-            elif expected_type == "boolean" and not isinstance(data, bool):
-                return False
-
-        # Check required fields
-        if "required" in schema and isinstance(data, dict):
-            for field in schema["required"]:
-                if field not in data:
-                    return False
-
-        # Check property types
-        if "properties" in schema and isinstance(data, dict):
-            for prop_name, prop_schema in schema["properties"].items():
-                if prop_name in data:
-                    # Recursively validate nested properties
-                    if not self._validate_against_schema(data[prop_name], prop_schema):
-                        return False
-
-        return True
+        type_name = schema.get("type")
+        # A list of types is valid JSON Schema but is not checked here.
+        expected = _JSON_TYPES.get(type_name, object) if isinstance(type_name, str) else object
+        if not isinstance(data, expected):
+            return False
+        if not isinstance(data, dict):
+            return True
+        if any(name not in data for name in schema.get("required", ())):
+            return False
+        return all(
+            self._validate_against_schema(data[name], property_schema)
+            for name, property_schema in schema.get("properties", {}).items()
+            if name in data
+        )
 
     def parse_content_type(self, ct: str) -> Tuple[str, Dict[str, str]]:
         """Parse a content type string into base type and parameters.

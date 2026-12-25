@@ -90,12 +90,18 @@ defmodule Sw4rm.Persistence.JsonFile do
   @impl true
   def handle_call({:save, records, opts}, _from, s) do
     path = ns_path(s.base_dir, opts)
-    File.mkdir_p!(Path.dirname(path))
 
     case Jason.encode(records, pretty: true) do
       {:ok, json} ->
-        File.write!(path, json)
-        {:reply, {:ok, length(records)}, s}
+        result = Sw4rm.DurableFile.write(path, json)
+
+        reply =
+          case result do
+            :ok -> {:ok, length(records)}
+            {:error, reason} -> {:error, reason}
+          end
+
+        {:reply, reply, s}
 
       {:error, reason} ->
         {:reply, {:error, reason}, s}
@@ -130,8 +136,15 @@ defmodule Sw4rm.Persistence.JsonFile do
           0
       end
 
-    File.rm(path)
-    {:reply, {:ok, count}, s}
+    result =
+      case File.rm(path) do
+        :ok -> Sw4rm.DurableFile.sync_directory(Path.dirname(path))
+        {:error, :enoent} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+
+    reply = if result == :ok, do: {:ok, count}, else: result
+    {:reply, reply, s}
   end
 
   def handle_call(:list_namespaces, _from, s) do

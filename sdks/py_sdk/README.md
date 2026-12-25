@@ -1,6 +1,24 @@
 # SW4RM Python SDK
 
+> Development target: 0.7.0 (unpublished). PyPI currently provides 0.6.0.
+> Read [migration and delivery limits](../../documentation/release-status.md).
+> Server durability belongs to the separately run Python reference services;
+> installing this SDK does not upgrade those services.
+
+
 Reference Python SDK for the SW4RM Agentic Protocol. This is one of five SDKs in this repository (Python, Rust, JavaScript, Elixir, Common Lisp) and provides clients, a lightweight runtime, and helpers for ACK lifecycle, worktree/state handling, and more.
+
+## Complete wire interface (0.7.0 development target)
+
+`from sw4rm.clients import ProtocolClient` provides `call()` and `stream()` for
+all 15 canonical services and 57 RPCs. Requests are generated `sw4rm.protos`
+messages. The local `HandoffClient`, `WorkflowClient` and `NegotiationRoomClient`
+keep their local behavior; use `ProtocolClient` for remote service calls.
+A channel passed to the local `HandoffClient` now raises an error.
+
+See the [SDK parity contract](../../documentation/sdk-parity.md) for message
+representations, portable idempotency, local-only helpers and verification.
+
 
 ## Install
 
@@ -10,45 +28,12 @@ From the repo root (recommended during development):
 python -m pip install -e ".[dev]"
 ```
 
-## Quick Start with Working Services
+## Running services
 
-🎉 **NEW**: Complete working example with services included! You can now run a full SW4RM setup locally.
-
-### 1. Start the Services
-
-```bash
-cd ../../examples/reference-services/
-./start_services_local.sh
-```
-
-### 2. Test the Setup
-
-```bash
-python test_complete_setup.py
-```
-
-### 3. Run the Echo Agent
-
-```bash
-cd ..
-python examples/echo_agent.py --router localhost:50051 --registry localhost:50052
-```
-
-You should see:
-```
-✅ Registered successfully
-🚀 Starting message loop for echo-1
-```
-
-### 4. Send Test Messages
-
-In another terminal:
-```bash
-cd examples/reference-services/
-python test_complete_setup.py
-```
-
-Your echo agent will receive and process the test message!
+SDKs connect to separately running services. Follow the [Python reference service
+setup](reference-services/README.md) for the services implemented in this repository, and
+use the [SDK parity examples](../../documentation/sdk-parity.md) for the complete
+wire interface. A generated client does not imply that its server is implemented.
 
 Runtime-only install (no dev tooling):
 
@@ -93,7 +78,9 @@ registry.register({
 # (optional) Stream incoming messages
 for item in router.stream_incoming("my-agent"):
     envelope = item.msg  # protobuf message
-    # process envelope...
+    # Complete processing or persist responsibility before releasing delivery.
+    print(envelope.message_id, envelope.payload)
+    router.ack_delivery("my-agent", item.seq, envelope.message_id)
 ```
 
 ## Client Reference
@@ -186,7 +173,7 @@ Manages worktree bindings and state transitions for agents that need file system
 from sw4rm.clients.worktree import WorktreeClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50062")  # Worktree service port
+channel = grpc.insecure_channel("localhost:50055")  # Worktree service port
 worktree = WorktreeClient(channel)
 
 # Bind agent to a worktree (UNBOUND -> BOUND_HOME)
@@ -232,7 +219,7 @@ Executes tool calls with unary and streaming support.
 from sw4rm.clients.tool import ToolClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50063")  # Tool service port
+channel = grpc.insecure_channel("localhost:50056")  # Tool service port
 tool_client = ToolClient(channel)
 
 # Execute a unary tool call
@@ -312,7 +299,7 @@ from datetime import datetime, timezone
 import grpc
 import json
 
-channel = grpc.insecure_channel("localhost:50066")  # Logging service port
+channel = grpc.insecure_channel("localhost:50060")  # Logging service port
 logging_client = LoggingClient(channel)
 
 ts = Timestamp()
@@ -402,7 +389,7 @@ Manages multi-agent negotiation sessions for collaborative decision-making.
 from sw4rm.clients.negotiation import NegotiationClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50064")  # Negotiation service port
+channel = grpc.insecure_channel("localhost:50058")  # Negotiation service port
 neg_client = NegotiationClient(channel)
 
 # Open a negotiation session
@@ -515,6 +502,10 @@ agent.run()
 # Complete the task
 agent.complete()
 assert agent.state == AgentState.COMPLETED
+
+# After cleanup and reporting the result, take the next task
+agent.ready()
+assert agent.state == AgentState.RUNNABLE
 ```
 
 ### State Machine
@@ -529,7 +520,7 @@ The agent runtime implements a 12-state lifecycle state machine:
 - WAITING_RESOURCES: Waiting for resources
 - SUSPENDED: Preempted/suspended
 - RESUMED: Resuming from suspension
-- COMPLETED: Successfully finished
+- COMPLETED: Finished its task; `ready()` makes it runnable again
 - FAILED: Encountered a failure
 - SHUTTING_DOWN: Shutting down
 - RECOVERING: Recovering from failure
@@ -991,13 +982,15 @@ Ensure services are running and accessible:
 nc -zv localhost 50051  # Router
 nc -zv localhost 50052  # Registry
 nc -zv localhost 50053  # Scheduler
-nc -zv localhost 50062  # Worktree
-nc -zv localhost 50063  # Tool
-nc -zv localhost 50064  # Negotiation
 
-# Start reference services
-cd ../../examples/reference-services/
-./start_services_local.sh
+# If you run your own services on the default ports
+nc -zv localhost 50055  # Worktree
+nc -zv localhost 50056  # Tool
+nc -zv localhost 50058  # Negotiation
+
+# Start the reference Router, Registry and Scheduler
+cd reference-services
+./start_services.sh --local
 ```
 
 ### Priority Validation Error
@@ -1020,6 +1013,17 @@ If your IDE complains about missing types, ensure you have the latest stubs:
 pip install -e ".[dev]"
 make protos
 ```
+
+## Runtime-neutral policies
+
+The `sw4rm_policies` package contains stdlib-only policy primitives for
+quorum, confidence-weighted vote aggregation, and escalation decisions. Its
+aggregation functions accept ordinary objects or neutral `Mapping` values,
+so policy logic does not depend on the SDK, gRPC, protobuf, or a workflow
+runtime. Existing applications may continue importing
+`sw4rm.quorum_policy` and `sw4rm.negotiation_coordinator` as compatibility
+surfaces. The optional [Temporal reference skeleton](examples/temporal/README.md)
+is illustrative only: it has no default dependency and is not runtime-verified.
 
 ## Operational Contracts
 

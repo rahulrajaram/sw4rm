@@ -108,6 +108,38 @@ defmodule Sw4rm.NegotiationRoomTest do
       assert decision.votes_expected == 2
     end
 
+    test "an invalid quorum policy is refused when submitted" do
+      {:ok, room} = NegotiationRoom.start_link(room_id: "invalid-quorum-policy")
+
+      proposal = %Proposal{
+        artifact_id: "art-1",
+        producer_id: "agent-1",
+        quorum_policy: %{rule: {:minimum_votes, -1}, on_failure: :fail_closed}
+      }
+
+      assert {:error, {:invalid_quorum_policy, _}} =
+               NegotiationRoom.submit_proposal(room, proposal)
+
+      assert NegotiationRoom.list_proposals(room) == []
+    end
+
+    test "a critic requested twice is unavailable once" do
+      {:ok, room} = NegotiationRoom.start_link(room_id: "duplicate-critics")
+
+      {:ok, _} =
+        NegotiationRoom.submit_proposal(room, %Proposal{
+          artifact_id: "art-1",
+          producer_id: "agent-1",
+          requested_critics: ["c1", "c1"],
+          vote_collection_timeout_s: 60
+        })
+
+      send(room, {:collection_timeout, "art-1"})
+      decision = NegotiationRoom.get_decision(room, "art-1")
+      assert decision.unavailable_critics == ["c1"]
+      assert decision.votes_expected == 1
+    end
+
     test "timeout fires and escalates with fail-closed when quorum not met" do
       {:ok, room} = NegotiationRoom.start_link(room_id: "timeout-quorum-fail")
 

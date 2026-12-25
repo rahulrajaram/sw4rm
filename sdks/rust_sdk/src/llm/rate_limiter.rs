@@ -182,10 +182,7 @@ impl TokenBucket {
         if new_limit > self.current_tpm {
             self.current_tpm = new_limit;
             self.successes_since_limit = 0;
-            tracing::info!(
-                current_tpm = self.current_tpm,
-                "Rate limiter recovered"
-            );
+            tracing::info!(current_tpm = self.current_tpm, "Rate limiter recovered");
         }
     }
 
@@ -260,9 +257,8 @@ impl TokenBucket {
 ///
 /// Protected by a `Mutex` for thread safety. The `acquire` free function
 /// releases the lock between polling iterations to avoid blocking other tasks.
-static GLOBAL_BUCKET: Lazy<Mutex<TokenBucket>> = Lazy::new(|| {
-    Mutex::new(TokenBucket::new(RateLimiterConfig::default()))
-});
+static GLOBAL_BUCKET: Lazy<Mutex<TokenBucket>> =
+    Lazy::new(|| Mutex::new(TokenBucket::new(RateLimiterConfig::default())));
 
 /// Acquire tokens from the global rate limiter, waiting if necessary.
 ///
@@ -438,20 +434,25 @@ mod tests {
     }
 
     #[test]
-    fn test_record_success_increments() {
+    fn budget_recovers_only_after_enough_successes() {
         let config = RateLimiterConfig {
             tokens_per_minute: 10_000,
             enabled: true,
             adaptive_enabled: true,
+            reduction_factor: 0.5,
+            recovery_factor: 1.5,
+            cooldown_seconds: 0.0,
+            successes_for_recovery: 3,
             ..Default::default()
         };
         let mut bucket = TokenBucket::new(config);
         bucket.record_rate_limit();
-        for _ in 0..5 {
+
+        for expected in [5_000.0, 5_000.0, 7_500.0] {
             bucket.record_success();
+            assert!(bucket.try_acquire(1));
+            assert!((bucket.current_tokens_per_minute() - expected).abs() < 1.0);
         }
-        // successes_since_limit should be 5 (internal, can't directly check,
-        // but we verify it doesn't panic)
     }
 
     #[test]
@@ -470,10 +471,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_acquire_immediate_when_disabled() {
-        // This test uses the global bucket which may have state from other
-        // tests. We just verify the function signature works.
-        // A real disabled test would need a non-global bucket.
+    async fn acquire_waits_only_when_enabled() {
+        let limited = |enabled| {
+            TokenBucket::new(RateLimiterConfig {
+                tokens_per_minute: 1_000,
+                max_wait_seconds: 0.0,
+                enabled,
+                ..Default::default()
+            })
+        };
+        // The bucket is shared by the process, so put it back afterwards.
+        let original = std::mem::replace(&mut *GLOBAL_BUCKET.lock().unwrap(), limited(false));
+        let disabled = acquire(1_000_000).await;
+        *GLOBAL_BUCKET.lock().unwrap() = limited(true);
+        let enabled = acquire(1_000_000).await;
+        *GLOBAL_BUCKET.lock().unwrap() = original;
+
+        assert_eq!(disabled.unwrap(), 0.0);
+        assert!(matches!(enabled, Err(LlmError::Timeout(_))));
     }
 
     #[test]

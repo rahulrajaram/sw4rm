@@ -53,14 +53,13 @@ Example:
 (defmethod evaluate ((client reasoning-client) scope-a scope-b)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-parallelism-check-request scope-a scope-b))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.reasoning.ReasoningProxy/CheckParallelism"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-parallelism-check-response response-bytes)))))
+    (let* ((request-bytes (encode-parallelism-check-request scope-a scope-b))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.reasoning.ReasoningProxy/CheckParallelism"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-parallelism-check-response response-bytes))))
 
 (defgeneric parallel-evaluate (client negotiation-id proposal-a proposal-b
                                        &optional intensity)
@@ -99,15 +98,14 @@ Example:
                               proposal-a proposal-b &optional (intensity "low"))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-debate-evaluate-request
-                             negotiation-id proposal-a proposal-b intensity))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.reasoning.ReasoningProxy/EvaluateDebate"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-debate-evaluate-response response-bytes)))))
+    (let* ((request-bytes (encode-debate-evaluate-request
+                           negotiation-id proposal-a proposal-b intensity))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.reasoning.ReasoningProxy/EvaluateDebate"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-debate-evaluate-response response-bytes))))
 
 (defgeneric summarize (client session-id segments &key max-tokens mode)
   (:documentation "Summarize text segments using AI.
@@ -153,13 +151,12 @@ Example:
                       &key (max-tokens 256) (mode "rolling"))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-summarize-request
-                             session-id segments
-                             :max-tokens max-tokens :mode mode))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.reasoning.ReasoningProxy/Summarize"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-summarize-response response-bytes)))))
+    (let* ((request-bytes (encode-summarize-request
+                           session-id segments
+                           :max-tokens max-tokens :mode mode))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.reasoning.ReasoningProxy/Summarize"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-summarize-response response-bytes))))

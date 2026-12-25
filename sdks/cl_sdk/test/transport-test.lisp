@@ -162,6 +162,23 @@
     (is (string= "parent-corr" (getf decoded :parent-correlation-id)))
     (is (equalp payload (getf decoded :payload)))))
 
+(test envelope-skips-fields-with-the-wrong-wire-type
+  "A field number with a contradicting wire type counts as absent."
+  (flet ((decode (&rest contents)
+           (sw4rm-sdk:decode-envelope
+            (coerce contents '(simple-array (unsigned-byte 8) (*))))))
+    ;; Field 14 (timestamp) as varint, fixed64 and fixed32.
+    (is (eq :absent (getf (decode 112 5) :timestamp :absent)))
+    (is (eq :absent (getf (decode 113 8 1 16 1 8 1 16 1) :timestamp :absent)))
+    (is (eq :absent (getf (decode 117 8 1 16 1) :timestamp :absent)))
+    ;; A mismatched field does not hide a valid one that follows it.
+    (is (equal '(:seconds 1 :nanos 2)
+               (getf (decode 112 5 114 4 8 1 16 2) :timestamp)))
+    (is (equal '(:seconds 0 :nanos 0) (getf (decode 114 0) :timestamp)))
+    ;; Field 1 (string) as varint; field 15 (bytes) as fixed64.
+    (is (equal "" (getf (decode 8 42) :message-id)))
+    (is (equalp #() (getf (decode 121 1 2 3 4 5 6 7 8) :payload)))))
+
 ;;; =======================================================================
 ;;;  4. Router codec round-trip
 ;;; =======================================================================
@@ -222,10 +239,30 @@
                     :payload (make-array 0 :element-type '(unsigned-byte 8))
                     :state 0
                     :parent-correlation-id ""))
-         (item-bytes (sw4rm-sdk::encode-field-submessage 1 (sw4rm-sdk:encode-envelope env)))
+         (item-bytes (concatenate '(simple-array (unsigned-byte 8) (*))
+                                  (sw4rm-sdk::encode-field-submessage 1 (sw4rm-sdk:encode-envelope env))
+                                  (sw4rm-sdk:encode-field-varint 2 42)))
          (decoded (sw4rm-sdk::decode-stream-item item-bytes)))
     (is (string= "s-msg" (getf decoded :message-id)))
-    (is (string= "sender" (getf decoded :producer-id)))))
+    (is (string= "sender" (getf decoded :producer-id)))
+    (is (= 42 (getf decoded :delivery-seq)))
+    (is (= 42 (sw4rm-sdk:stream-item-seq decoded)))))
+
+(test delivery-ack-codec-roundtrip
+  "DeliveryAckRequest carries agent, sequence, message ID, and outcome."
+  (let* ((encoded (sw4rm-sdk:encode-delivery-ack-request
+                   "agent-test" 42 :message-id "s-msg" :permanent-failure t))
+         (fields (sw4rm-sdk::decode-fields encoded)))
+    (is (string= "agent-test" (sw4rm-sdk::field-string fields 1)))
+    (is (= 42 (sw4rm-sdk::field-int fields 2)))
+    (is (string= "s-msg" (sw4rm-sdk::field-string fields 3)))
+    (is (= 1 (sw4rm-sdk::field-int fields 4)))))
+
+(test delivery-ack-response-decode
+  "DeliveryAckResponse exposes whether the sequence was recorded."
+  (let ((response (sw4rm-sdk::decode-delivery-ack-response
+                   (sw4rm-sdk:encode-field-varint 1 1))))
+    (is (eq t (getf response :recorded)))))
 
 ;;; =======================================================================
 ;;;  5. Registry codec round-trip

@@ -33,6 +33,7 @@ use tonic::transport::Server;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
+use sw4rm_services::shutdown;
 use sw4rm_services::coordination::{
     HandoffServiceImpl, NegotiationRoomServiceImpl, WorkflowServiceImpl,
 };
@@ -84,12 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("  - NegotiationRoomService");
 
     // Build and run server
-    Server::builder()
+    let services = Server::builder()
         .add_service(handoff.into_service())
         .add_service(workflow.into_service())
-        .add_service(negotiation_room.into_service())
-        .serve(addr)
-        .await?;
-
-    Ok(())
+        .add_service(negotiation_room.into_service());
+    Ok(shutdown::serve(services, addr).await?)
 }

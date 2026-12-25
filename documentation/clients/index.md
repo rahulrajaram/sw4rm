@@ -5,10 +5,20 @@ of SDK-specific helpers. Python is the reference bar; JavaScript/TypeScript,
 Rust, Common Lisp, and Elixir follow the same public protocol surface where
 they implement it, but helper coverage is intentionally not identical.
 
+As an agent developer, these clients take over the plumbing the protocol
+already specifies: sending envelopes, receiving durable deliveries and
+acknowledging them, tracking task and activity state, escalating HITL
+decisions, and coordinating negotiation rooms — without hand-writing proto
+bindings per service. Wire clients map one-to-one onto protocol services;
+a few helpers (policy-store, shared-context, workflow-engine) run entirely in
+your process. For what each SDK implements and how parity is verified, see
+[SDK parity](../sdk-parity.md); for the service catalog, see
+[protocol services](../protocol/services.md).
+
 ## 6.1. Conventions
 
 - Python clients accept a gRPC channel and generated protobuf stubs.
-- JavaScript/TypeScript clients accept `ClientOptions` with an `address` string and handle metadata, deadlines, and retries internally.
+- JavaScript/TypeScript clients accept `ClientOptions` with an `address` string and handle metadata, deadlines, and retries internally. Use `host:port`; an `http://` prefix is removed and `https://` is refused.
 - Rust clients are async and return `Result<T>` for calls.
 - SDK-only helpers such as `policy-store`, `shared-context`, and `workflow-engine` are documented alongside the language-specific pages that implement them.
 

@@ -1,0 +1,240 @@
+{
+  "profile": "sw4rm-audit-proof-v1",
+  "vectors": [
+    {
+      "id": "full",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "repo",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "timestamp": {
+          "seconds": "1766620800",
+          "nanos": "123456789"
+        },
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "3839a6ffa4f843ba32b25701f0133cc5947f28bc46c8bc34678658110e386a0b",
+      "proof_id": "proof-0",
+      "actor_id": "agent-1",
+      "action": "send",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "4fac5f085ba16c4c7d6a2626d615bfa8080f9f25792f53d2b55204a887b0ce83",
+      "hmac_sha256": "840b8ac1e21266f801721f38bfbb3e4fa4b87e92af9162f9ffeaed6320a7f52e"
+    },
+    {
+      "id": "minimal",
+      "envelope": {
+        "message_id": "m1",
+        "producer_id": "p"
+      },
+      "envelope_sha256": "7b126484bde3499fa52b6dfeafc74baee80ac9c93c0773a7e360cacf8ac9d4bc",
+      "proof_id": "proof-1",
+      "actor_id": "p",
+      "action": "",
+      "created_at": "1",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "33707afd2ba438a6d0d1a05cdc5b91d3df7c9e33f0201a5e926fa34b70d5a9c7",
+      "hmac_sha256": "a503d8f5f7a9fc751c6856cadeb8db77865eb6c9ea768cf616408c5a6e04e951"
+    },
+    {
+      "id": "no-timestamp",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "repo",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "9e86b52e122693d2519f1bb3232ac653690042aa8fbd91061479e5b50a185f6c",
+      "proof_id": "proof-2",
+      "actor_id": "agent-1",
+      "action": "send",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "d0f222dacf912eb78ed370b2d76e05e9ef5145be486ca9f9048427e2eb83db4a",
+      "hmac_sha256": "f34165cabe833fdea7d75121053701b90200e3dfe8269040ab064dfcb3436e4c"
+    },
+    {
+      "id": "zero-timestamp",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "repo",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "timestamp": {
+          "seconds": "0",
+          "nanos": "0"
+        },
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "9b54c81114d49c31d41a11882f3f33808fecba7edddf9bf41fce949d61c509af",
+      "proof_id": "proof-3",
+      "actor_id": "agent-1",
+      "action": "send",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "23f85b7db21bda263fd26db9c00d3dbe7965d60cc02b70351ce616b8deaafc1d",
+      "hmac_sha256": "deae3d2520069260ab88521e61b4949d99f937e600948900bd0b219c281b911c"
+    },
+    {
+      "id": "unicode",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agént-世界",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "🎉",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "timestamp": {
+          "seconds": "1766620800",
+          "nanos": "123456789"
+        },
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "dfaf17fc4111e7f40f46d2ed588930c41d95a176dad670f45c002ac0f0759c4d",
+      "proof_id": "proof-4",
+      "actor_id": "réviseur",
+      "action": "revue",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "32274f74a51e7506e82c2fd596bb14023aa514a3ff21c8b49412904cc28bd048",
+      "hmac_sha256": "6486130fb6817d5dc7821e65829b57da25d6d50bbbdcba5ff65bd07ffe9cd36e"
+    },
+    {
+      "id": "large-integers",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "9007199254740993",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "repo",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "18446744073709551615",
+        "timestamp": {
+          "seconds": "1766620800",
+          "nanos": "123456789"
+        },
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "794de4f3712cf05e889b3508b28fde7da1134670474aa038c68fd74668f1c540",
+      "proof_id": "proof-5",
+      "actor_id": "agent-1",
+      "action": "send",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "37ef8180eb32cc86b7060cd58b946f76dbac1405ae59c9131482619fc624c061",
+      "hmac_sha256": "25b2b69c27677dbbe4ac8e55112b0ce51384f365039d9cb846be3a7e67185bc1"
+    },
+    {
+      "id": "binary-payload",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "256",
+        "repo_id": "repo",
+        "worktree_id": "tree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "timestamp": {
+          "seconds": "1766620800",
+          "nanos": "123456789"
+        },
+        "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+      },
+      "envelope_sha256": "9869330b565fbccb1239f84f3fa4a4dc7a01fc947f54fa594dc1d864cfb5a3c9",
+      "proof_id": "proof-6",
+      "actor_id": "agent-1",
+      "action": "receive",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "82cec0ec8b0c2fa8849152f19cb7e2a87b1736f128b2790d224e9296415509ce",
+      "hmac_sha256": "50ca838f47f59663c8d68318f902e13074b3c0c401a586894cadb754472d34f2"
+    },
+    {
+      "id": "shifted-boundary",
+      "envelope": {
+        "message_id": "11111111-1111-4111-8111-111111111111",
+        "idempotency_token": "agent-1:work:abc",
+        "producer_id": "agent-1",
+        "correlation_id": "22222222-2222-4222-8222-222222222222",
+        "parent_correlation_id": "parent",
+        "sequence_number": "7",
+        "retry_count": "2",
+        "message_type": "2",
+        "content_type": "application/json",
+        "content_length": "13",
+        "repo_id": "repot",
+        "worktree_id": "ree",
+        "hlc_timestamp": "HLC:1:0:host",
+        "ttl_ms": "5000",
+        "timestamp": {
+          "seconds": "1766620800",
+          "nanos": "123456789"
+        },
+        "payload_hex": "7b2261223a2022625c6e227d"
+      },
+      "envelope_sha256": "e3d621f7e8a37ceecc0154c2838af7505e9e5e55b2e7c376ceee1b071a1da52d",
+      "proof_id": "proof-7",
+      "actor_id": "agent-1s",
+      "action": "end",
+      "created_at": "1766620800123",
+      "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "simple_hash": "a724292abd10d53e2eb67c773f12859666d44b4fbf60c163df47b7ef105b8063",
+      "hmac_sha256": "1b551af15a0ae1093ec411d93d0838968cefa63fd7bf7ef714c29fa69dbf16fe"
+    }
+  ]
+}

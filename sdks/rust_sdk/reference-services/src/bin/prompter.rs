@@ -2,7 +2,6 @@ use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 use clap::Parser;
-use tracing::info;
 
 use sw4rm_sdk::clients::router::RouterClient;
 use sw4rm_sdk::constants;

@@ -208,10 +208,8 @@ class ThreadSpawner:
                 logger.info("Agent %s: READY", agent_id)
 
                 # Run until stop requested
-                while not stop_event.is_set():
-                    # Agent main loop - would call agent_instance.run() if real
-                    if not stop_event.wait(0.1):
-                        continue
+                # Agent main loop - would call agent_instance.run() if real
+                stop_event.wait()
 
             # Graceful shutdown
             self._update_status(agent_id, AgentStatus.TERMINATING)

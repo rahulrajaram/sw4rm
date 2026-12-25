@@ -26,6 +26,23 @@ see the workflow engine implementation."))
 
 ;;;; RPC Methods
 
+(defgeneric start-workflow (client workflow-id &key workflow-data metadata)
+  (:documentation "Start a previously created workflow through WorkflowService.StartWorkflow.
+
+Transient failures are retried. If the first attempt started the workflow but
+its response was lost, the retry can return :SUCCESS NIL with an error saying
+that the workflow is already running; GET-WORKFLOW-STATUS tells the two apart."))
+
+(defmethod start-workflow ((client workflow-client) workflow-id &key workflow-data metadata)
+  (ensure-connected client)
+  (with-retry ((client-retry-max-attempts client))
+    (decode-start-workflow-response
+     (grpc-unary-call
+      (client-channel client)
+      "/sw4rm.workflow.WorkflowService/StartWorkflow"
+      (encode-start-workflow-request workflow-id :workflow-data workflow-data :metadata metadata)
+      :deadline-ms (client-timeout-ms client)))))
+
 (defgeneric submit-dag (client workflow-definition)
   (:documentation "Submit a workflow DAG for execution.
 
@@ -80,14 +97,13 @@ Example:
 (defmethod submit-dag ((client workflow-client) workflow-definition)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-create-workflow-request workflow-definition))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.workflow.WorkflowService/CreateWorkflow"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-create-workflow-response response-bytes)))))
+    (let* ((request-bytes (encode-create-workflow-request workflow-definition))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.workflow.WorkflowService/CreateWorkflow"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-create-workflow-response response-bytes))))
 
 (defgeneric get-workflow-status (client workflow-id)
   (:documentation "Get the current status of a workflow.
@@ -129,14 +145,13 @@ Example:
 (defmethod get-workflow-status ((client workflow-client) workflow-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-get-workflow-state-request workflow-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.workflow.WorkflowService/GetWorkflowState"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-get-workflow-state-response response-bytes)))))
+    (let* ((request-bytes (encode-get-workflow-state-request workflow-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.workflow.WorkflowService/GetWorkflowState"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-get-workflow-state-response response-bytes))))
 
 (defgeneric cancel-workflow (client workflow-id &optional reason)
   (:documentation "Cancel a running workflow.
@@ -163,11 +178,10 @@ Example:
 (defmethod cancel-workflow ((client workflow-client) workflow-id &optional (reason ""))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      ;; Stub: In real implementation, this would call gRPC WorkflowService.Cancel
-      (error 'rpc-error
-             :message "CancelWorkflow not implemented - requires gRPC integration"
-             :status-code "UNIMPLEMENTED" :details "Stub implementation"))))
+    ;; Stub: In real implementation, this would call gRPC WorkflowService.Cancel
+    (error 'rpc-error
+           :message "CancelWorkflow not implemented - requires gRPC integration"
+           :status-code "UNIMPLEMENTED" :details "Stub implementation")))
 
 (defgeneric resume-workflow (client workflow-id node-id &key workflow-data metadata)
   (:documentation "Resume a workflow by marking a node as completed (spec §17.7 MUST).
@@ -198,17 +212,16 @@ Example:
                             &key workflow-data metadata)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-resume-workflow-request
-                             workflow-id node-id
-                             :workflow-data workflow-data
-                             :metadata metadata))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.workflow.WorkflowService/ResumeWorkflow"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-resume-workflow-response response-bytes)))))
+    (let* ((request-bytes (encode-resume-workflow-request
+                           workflow-id node-id
+                           :workflow-data workflow-data
+                           :metadata metadata))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.workflow.WorkflowService/ResumeWorkflow"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-resume-workflow-response response-bytes))))
 
 ;;;; Additional Workflow Management
 
@@ -276,8 +289,7 @@ Example:
 (defmethod list-workflows ((client workflow-client) &key status limit)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      ;; Stub: In real implementation, this would call gRPC WorkflowService.List
-      (error 'rpc-error
-             :message "ListWorkflows not implemented - requires gRPC integration"
-             :status-code "UNIMPLEMENTED" :details "Stub implementation"))))
+    ;; Stub: In real implementation, this would call gRPC WorkflowService.List
+    (error 'rpc-error
+           :message "ListWorkflows not implemented - requires gRPC integration"
+           :status-code "UNIMPLEMENTED" :details "Stub implementation")))

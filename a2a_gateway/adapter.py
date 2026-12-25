@@ -6,20 +6,29 @@ Scheduler Tasks, Registry Agents).
 
 Mapping:
     A2A SendMessage   → SW4RM Router.SendMessage + Scheduler.SubmitTask
-    A2A GetTask        → SW4RM Scheduler.PollActivityBuffer (task state)
-    A2A CancelTask     → SW4RM Scheduler.RequestPreemption
-    A2A SubscribeToTask → SW4RM Router.StreamIncoming (filtered)
-    A2A GetAgentCard   → SW4RM Registry agent descriptors → AgentCard
+    A2A GetTask       → the gateway's own task store; agents do not update it
+    A2A CancelTask    → SW4RM Scheduler.RequestPreemption
+    A2A GetAgentCard  → a card built by the gateway; the Registry is not queried
 """
 
 import json
+import logging
 import sqlite3
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from a2a_gateway.agent_card import agent_descriptor_to_card, make_gateway_card
+from sw4rm import constants as C
+from sw4rm.envelope import build_envelope
+
+from a2a_gateway.agent_card import (
+    DEFAULT_GATEWAY_URL,
+    agent_descriptor_to_card,
+    make_gateway_card,
+)
+
+logger = logging.getLogger("a2a-gateway")
 
 
 # --- A2A TaskState enum (string form) ---
@@ -31,6 +40,8 @@ class TaskState:
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELED = "canceled"
+
+    FINAL = frozenset({COMPLETED, FAILED, CANCELED})
 
 
 # --- Task Store (in-memory for MVP) ---
@@ -161,7 +172,7 @@ class SqliteTaskStore:
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self._path))
         con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA synchronous=NORMAL;")
+        con.execute("PRAGMA synchronous=FULL;")
         con.execute("PRAGMA busy_timeout=5000;")
         return con
 
@@ -322,26 +333,38 @@ def a2a_message_to_sw4rm_envelope(
     message: dict[str, Any],
     target_agent_id: str,
     task_id: str,
+    producer_id: str = "a2a-gateway",
 ) -> dict[str, Any]:
     """Convert an A2A Message to a SW4RM Envelope dict.
 
     A2A Messages contain Parts (text, file, data). We serialize
     the parts list as JSON in the envelope payload.
 
+    An Envelope has no destination field, and the reference routers send every
+    message to all known agents except the producer. The payload therefore names
+    the target in `to`, as scheduler commands do, and agents must ignore
+    messages addressed to another agent.
+
     Args:
         message: A2A Message dict with role, parts, etc.
-        target_agent_id: The SW4RM agent_id to route to.
+        target_agent_id: The SW4RM agent_id that should act on the message.
         task_id: The A2A task ID for correlation.
+        producer_id: Server-derived producer identity for the envelope.
+            Callers cannot set this; the gateway derives it from the
+            authenticated caller, never from message metadata.
 
     Returns:
         SW4RM Envelope dict ready for RouterClient.send_message().
     """
-    # Extract sender from metadata or default to "a2a-client"
-    sender = message.get("metadata", {}).get("sw4rm.sender", "a2a-gateway")
+    # SECURITY: producer identity is server-derived. Caller-supplied
+    # `sw4rm.sender` metadata is deliberately ignored: an unauthenticated
+    # A2A caller must not be able to choose the SW4RM producer identity.
+    sender = producer_id
 
     # Serialize parts as JSON payload
     parts = message.get("parts", [])
     payload_dict = {
+        "to": target_agent_id,
         "a2a_task_id": task_id,
         "role": message.get("role", "user"),
         "parts": parts,
@@ -349,14 +372,15 @@ def a2a_message_to_sw4rm_envelope(
     }
     payload_bytes = json.dumps(payload_dict).encode("utf-8")
 
-    return {
-        "producer_id": sender,
-        "consumer_id": target_agent_id,
-        "message_type": 2,  # DATA
-        "content_type": "application/json",
-        "correlation_id": task_id,
-        "payload": payload_bytes,
-    }
+    return build_envelope(
+        producer_id=sender,
+        message_type=C.DATA,
+        content_type="application/json",
+        payload=payload_bytes,
+        correlation_id=task_id,
+        # One task is one logical operation, however often it is delivered.
+        idempotency_token=task_id,
+    )
 
 
 def sw4rm_envelope_to_a2a_message(
@@ -425,6 +449,10 @@ def sw4rm_agent_state_to_a2a_task_state(agent_state: int) -> str:
     return _AGENT_STATE_TO_TASK_STATE.get(agent_state, TaskState.WORKING)
 
 
+def _status_message(text: str) -> dict[str, Any]:
+    return {"role": "agent", "parts": [{"text": {"text": text}}]}
+
+
 # --- Adapter Class ---
 
 class A2AToSW4RMAdapter:
@@ -444,7 +472,7 @@ class A2AToSW4RMAdapter:
         registry_client=None,
         router_client=None,
         scheduler_client=None,
-        gateway_url: str = "http://localhost:50054",
+        gateway_url: str = DEFAULT_GATEWAY_URL,
         task_store=None,
     ):
         self.registry = registry_client
@@ -482,21 +510,27 @@ class A2AToSW4RMAdapter:
         message: dict[str, Any],
         target_agent_id: str,
         context_id: str | None = None,
+        producer_id: str = "a2a-gateway",
     ) -> dict[str, Any]:
         """Handle A2A SendMessage — create task + route to SW4RM agent.
 
         1. Creates an A2A Task in the task store
         2. Converts the A2A Message to a SW4RM Envelope
         3. Sends via SW4RM Router
-        4. Optionally submits as a Scheduler task
+        4. If the router accepted it, records it with the Scheduler
+
+        WORKING means the router queued the message for at least one agent. The
+        router does not say which, so it is not proof that the target got it.
 
         Args:
             message: A2A Message dict.
-            target_agent_id: SW4RM agent to route to.
+            target_agent_id: SW4RM agent that should act on the message.
             context_id: Optional context for grouping related tasks.
+            producer_id: Server-derived producer identity (never taken
+                from caller-supplied message metadata).
 
         Returns:
-            A2A Task dict with status SUBMITTED or WORKING.
+            A2A Task dict with status WORKING or FAILED.
         """
         # Create task
         task = self.task_store.create_task(
@@ -511,22 +545,22 @@ class A2AToSW4RMAdapter:
             message=message,
             target_agent_id=target_agent_id,
             task_id=task_id,
+            producer_id=producer_id,
         )
 
         try:
             if self.router:
-                self.router.send_message(envelope)
+                response = self.router.send_message(envelope)
+                if not response.accepted:
+                    raise RuntimeError(response.reason or "the router rejected the message")
             # Update task state to WORKING
             self.task_store.update_state(task_id, TaskState.WORKING)
         except Exception as e:
-            # Update task state to FAILED
-            error_message = {
-                "role": "agent",
-                "parts": [{"text": {"text": f"Routing failed: {e}"}}],
-            }
+            logger.warning("Task %s was not routed: %s", task_id, e)
             self.task_store.update_state(
-                task_id, TaskState.FAILED, message=error_message,
+                task_id, TaskState.FAILED, message=_status_message(f"Routing failed: {e}"),
             )
+            return self.task_store.get_task(task_id)
 
         # Optionally submit to scheduler for priority tracking
         if self.scheduler:
@@ -538,32 +572,48 @@ class A2AToSW4RMAdapter:
                     params=envelope.get("payload", b""),
                     content_type="application/json",
                 )
-            except Exception:
-                pass  # Scheduler integration is best-effort
+            except Exception as e:  # Scheduler integration is best-effort
+                logger.warning("Task %s was not recorded by the scheduler: %s", task_id, e)
 
         return self.task_store.get_task(task_id)
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        """Handle A2A GetTask — return current task state."""
+        """Handle A2A GetTask — return the gateway's record of the task.
+
+        Agents' replies do not reach the gateway, so a routed task stays
+        WORKING until it is canceled.
+        """
         return self.task_store.get_task(task_id)
 
     def cancel_task(self, task_id: str) -> dict[str, Any] | None:
-        """Handle A2A CancelTask — preempt via SW4RM Scheduler."""
+        """Handle A2A CancelTask — preempt via SW4RM Scheduler.
+
+        CANCELED means the scheduler recorded the preemption; it does not
+        notify the agent. If the scheduler did not, the state is unchanged and
+        the status message says why. Finished tasks are returned as they are.
+        """
         task = self.task_store.get_task(task_id)
-        if task is None:
-            return None
+        if task is None or task["status"]["state"] in TaskState.FINAL:
+            return task
 
         target = task.get("metadata", {}).get("sw4rm.target_agent")
 
         if self.scheduler and target:
             try:
-                self.scheduler.request_preemption(
+                response = self.scheduler.request_preemption(
                     agent_id=target,
                     task_id=task_id,
                     reason="A2A CancelTask request",
                 )
-            except Exception:
-                pass  # Best-effort
+                error = None if response.enqueued else "the scheduler does not know this task"
+            except Exception as e:
+                error = str(e)
+            if error is not None:
+                logger.warning("Task %s was not canceled: %s", task_id, error)
+                return self.task_store.update_state(
+                    task_id, task["status"]["state"],
+                    message=_status_message(f"Cancel failed: {error}"),
+                )
 
         self.task_store.update_state(task_id, TaskState.CANCELED)
         return self.task_store.get_task(task_id)

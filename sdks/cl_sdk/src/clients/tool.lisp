@@ -59,14 +59,13 @@ Example:
 (defmethod call-tool ((client tool-client) tool-call)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-tool-call tool-call))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.tool.ToolService/Call"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-tool-frame response-bytes)))))
+    (let* ((request-bytes (encode-tool-call tool-call))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.tool.ToolService/Call"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-tool-frame response-bytes))))
 
 (defgeneric stream-tool-call (client tool-call handler-fn)
   (:documentation "Execute a streaming tool call.
@@ -139,14 +138,13 @@ Example:
 (defmethod cancel-tool-call ((client tool-client) call-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-tool-call (list :call-id call-id)))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.tool.ToolService/Cancel"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-tool-error response-bytes)))))
+    (let* ((request-bytes (encode-tool-call (list :call-id call-id)))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.tool.ToolService/Cancel"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-tool-error response-bytes))))
 
 (defgeneric list-tools (client &optional provider-id)
   (:documentation "List available tools, optionally filtered by provider.
@@ -182,11 +180,10 @@ Example:
 (defmethod list-tools ((client tool-client) &optional provider-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-list-tools-request provider-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.tool.ToolService/ListTools"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-list-tools-response response-bytes)))))
+    (let* ((request-bytes (encode-list-tools-request provider-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.tool.ToolService/ListTools"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-list-tools-response response-bytes))))

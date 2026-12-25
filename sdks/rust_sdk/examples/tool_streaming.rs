@@ -22,7 +22,7 @@
 //!
 //! Execution mode: Mock/stub — no gRPC service required.
 //! The `MockToolProvider` simulates the behaviour of a real `ToolClient`
-//! that would connect to a running Tool service on `localhost:50054`.
+//! that would connect to a running Tool service on `localhost:50056`.
 //!
 //! Run:
 //! ```bash
@@ -125,7 +125,7 @@ pub struct CancelResult {
 /// Mock tool provider simulating a gRPC-backed Tool service.
 ///
 /// In production this logic lives inside the real `ToolClient`, which
-/// speaks to `localhost:50054`.  Here every tool is executed in a
+/// speaks to `localhost:50056`.  Here every tool is executed in a
 /// `tokio::spawn` background task and frames are delivered through an
 /// `mpsc` channel so callers receive an async `Receiver<ToolFrame>`.
 pub struct MockToolProvider {
@@ -755,7 +755,7 @@ To use the real ToolClient with a running Tool service:
     use tonic::transport::Channel;
 
     // Connect to the Tool service.
-    let channel = Channel::from_static("http://localhost:50054")
+    let channel = Channel::from_static("http://localhost:50056")
         .connect()
         .await?;
     let mut client = ToolClient::new(channel);

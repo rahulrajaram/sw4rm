@@ -27,6 +27,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-1"
@@ -46,6 +50,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-loop",
@@ -69,6 +77,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-bound",
@@ -89,6 +101,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-no-spillover",
@@ -125,6 +141,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-blank",
@@ -172,7 +192,10 @@ defmodule Sw4rm.DelegationTest do
           to_agent: "gateway-a",
           from_agent: "parent",
           request_id: "req-budget",
-          budget: %{wall_time_remaining_ms: 10_000},
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           delegation_policy: %{allow_spillover_routing: true, max_redirects: 3},
           now_ms_fn: now_ms_fn
         })
@@ -184,6 +207,32 @@ defmodule Sw4rm.DelegationTest do
       [{_, budget_b}] = :ets.lookup(budgets, "gateway-b")
       assert budget_b.wall_time_remaining_ms < 10_000
       :ets.delete(budgets)
+    end
+
+    test "the deadline is checked against the time the hop ended" do
+      # Advances 100ms per call: the hop starts at 100 and ends at 200.
+      clock = :counters.new(1, [])
+
+      now_ms_fn = fn ->
+        :counters.add(clock, 1, 100)
+        :counters.get(clock, 1)
+      end
+
+      delegate = fn deadline ->
+        :counters.put(clock, 1, 0)
+
+        Delegation.delegate_to_swarm(%{
+          send_handoff_fn: fn _ ->
+            %{accepted: false, rejection_code: 5, rejection_reason: "busy"}
+          end,
+          budget: %{deadline_epoch_ms: deadline, wall_time_remaining_ms: 10_000},
+          to_agent: "gateway-a",
+          now_ms_fn: now_ms_fn
+        })
+      end
+
+      assert delegate.(200).rejection_code == 5
+      assert delegate.(199).rejection_code == Sw4rm.ErrorCodes.ack_timeout()
     end
 
     test "explicit max_redirects is used when non-zero" do
@@ -198,6 +247,10 @@ defmodule Sw4rm.DelegationTest do
       result =
         Delegation.delegate_to_swarm(%{
           send_handoff_fn: send_fn,
+          budget: %{
+            deadline_epoch_ms: System.system_time(:millisecond) + 3_600_000,
+            wall_time_remaining_ms: 10_000
+          },
           to_agent: "a",
           from_agent: "parent",
           request_id: "req-explicit",

@@ -226,53 +226,63 @@
    :updated-at (cdr (assoc :updated-at alist))
    :metadata (cdr (assoc :metadata alist))))
 
+(defun read-policies (file-path)
+  "Return the policies stored in FILE-PATH. Anything else in it is an error."
+  (with-open-file (stream file-path :direction :input)
+    (let ((policies (mapcar #'alist-to-policy (json:decode-json stream))))
+      (when (peek-char t stream nil)
+        (error "Unexpected text after the policies"))
+      (unless (every #'policy-policy-id policies)
+        (error "A policy has no ID"))
+      policies)))
+
 (defun load-policies-from-file (store)
   "Load policies from JSON file into cache.
 
+   A missing file holds no policies. A damaged one is an error, because treating
+   it as empty would erase it on the next save.
+
    Args:
-     store: json-file-policy-store instance"
+     store: json-file-policy-store instance
+
+   Signals:
+     POLICY-STORE-ERROR: If the file cannot be read"
   (bt:with-lock-held ((store-lock store))
     (let ((file-path (store-file-path store)))
       (when (probe-file file-path)
         (handler-case
-            (with-open-file (stream file-path :direction :input)
-              (let ((json-data (json:decode-json stream)))
-                (clrhash (store-cache store))
-                (dolist (policy-alist json-data)
-                  (let ((policy (alist-to-policy policy-alist)))
-                    (setf (gethash (policy-policy-id policy) (store-cache store)) policy)))))
+            (let ((policies (read-policies file-path)))
+              (clrhash (store-cache store))
+              (dolist (policy policies)
+                (setf (gethash (policy-policy-id policy) (store-cache store)) policy)))
           (error (e)
-            (warn "Failed to load policies from ~A: ~A" file-path e)))))))
+            (error 'policy-store-error
+                   :store store
+                   :operation :load
+                   :reason (format nil "~A: ~A" file-path e))))))))
 
 (defun save-policies-to-file (store)
-  "Save policies from cache to JSON file.
+  "Save policies from cache to JSON file. The caller holds the store's lock.
 
    Args:
      store: json-file-policy-store instance"
-  (bt:with-lock-held ((store-lock store))
-    (let ((file-path (store-file-path store))
-          (policies nil))
-
-      ;; Build list of policy alists
-      (maphash (lambda (id policy)
-                 (declare (ignore id))
-                 (push (policy-to-alist policy) policies))
-               (store-cache store))
-
-      ;; Write to file
-      (handler-case
-          (progn
-            (ensure-directories-exist file-path)
-            (with-open-file (stream file-path
-                                   :direction :output
-                                   :if-exists :supersede
-                                   :if-does-not-exist :create)
-              (json:encode-json policies stream)))
-        (error (e)
-          (error 'policy-store-error
-                 :store store
-                 :operation :save
-                 :reason (format nil "~A" e)))))))
+  (let ((file-path (store-file-path store))
+        (policies nil))
+    ;; Build list of policy alists
+    (maphash (lambda (id policy)
+               (declare (ignore id))
+               (push (policy-to-alist policy) policies))
+             (store-cache store))
+    ;; Write to file
+    (handler-case
+        (progn
+          (ensure-directories-exist file-path)
+          (%atomic-json-write file-path policies))
+      (error (e)
+        (error 'policy-store-error
+               :store store
+               :operation :save
+               :reason (format nil "~A" e))))))
 
 (defmethod get-policy ((store json-file-policy-store) policy-id)
   "Get a policy from the JSON file store.

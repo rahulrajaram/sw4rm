@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, watch, Mutex, RwLock};
 use tokio_stream::Stream;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -1106,7 +1106,7 @@ impl SW4RMAgent for CriticAgent {
 /// Runs an agent, handling registration and message processing.
 pub struct AgentRunner<A: SW4RMAgent + 'static> {
     agent: Arc<A>,
-    running: Arc<std::sync::atomic::AtomicBool>,
+    running: Arc<watch::Sender<bool>>,
 }
 
 impl<A: SW4RMAgent + 'static> AgentRunner<A> {
@@ -1114,7 +1114,7 @@ impl<A: SW4RMAgent + 'static> AgentRunner<A> {
     pub fn new(agent: A) -> Self {
         Self {
             agent: Arc::new(agent),
-            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            running: Arc::new(watch::Sender::new(false)),
         }
     }
 
@@ -1131,7 +1131,7 @@ impl<A: SW4RMAgent + 'static> AgentRunner<A> {
             )
             .await?;
 
-        self.running.store(true, Ordering::SeqCst);
+        self.running.send_replace(true);
         info!(
             "{} started with capabilities: {:?}",
             self.agent.name(),
@@ -1143,7 +1143,7 @@ impl<A: SW4RMAgent + 'static> AgentRunner<A> {
 
     /// Stop the agent.
     pub async fn stop(&self) -> Result<()> {
-        self.running.store(false, Ordering::SeqCst);
+        self.running.send_replace(false);
         self.agent
             .context()
             .registry
@@ -1162,7 +1162,8 @@ impl<A: SW4RMAgent + 'static> AgentRunner<A> {
             .stream_incoming(self.agent.agent_id())
             .await?;
 
-        while self.running.load(Ordering::SeqCst) {
+        let mut running = self.running.subscribe();
+        while *running.borrow_and_update() {
             tokio::select! {
                 Some(result) = stream.next() => {
                     match result {
@@ -1192,12 +1193,7 @@ impl<A: SW4RMAgent + 'static> AgentRunner<A> {
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    // Periodic check
-                    if !self.running.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
+                _ = running.changed() => {}
             }
         }
 

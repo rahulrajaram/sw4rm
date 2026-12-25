@@ -1,6 +1,11 @@
-import { describe, it, expect } from 'vitest';
-import { EventEmitter } from 'node:events';
-import { createResilientIncomingStream } from '../src/runtime/streams.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { EventEmitter, once } from 'node:events';
+import { createResilientIncomingStream, type ResilientStream } from '../src/runtime/streams.js';
+import * as grpc from '@grpc/grpc-js';
+import * as protoLoader from '@grpc/proto-loader';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { RouterClient } from '../src/clients/router.js';
 
 class FakeRouter {
   calls = 0;
@@ -34,3 +39,153 @@ describe('createResilientIncomingStream', () => {
   });
 });
 
+describe('a router that goes away and comes back', () => {
+  const protos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../protos');
+  const service = protoLoader.loadSync(path.join(protos, 'router.proto'), {
+    keepCase: true, includeDirs: [protos],
+  })['sw4rm.router.RouterService'] as grpc.ServiceDefinition;
+
+  let server: grpc.Server | undefined;
+  let stream: ResilientStream | undefined;
+  let streams: grpc.ServerWritableStream<any, any>[] = [];
+  afterEach(() => {
+    stream?.stop();
+    server?.forceShutdown();
+    streams = [];
+  });
+
+  /** Start a router that sends `id` on each new stream. */
+  async function startRouter(id: string, port = 0): Promise<number> {
+    server = new grpc.Server();
+    server.addService(service, {
+      StreamIncoming(call: grpc.ServerWritableStream<any, any>) {
+        streams.push(call);
+        call.write({ msg: { message_id: id }, seq: '1' });
+      },
+    });
+    return new Promise((resolve, reject) => {
+      server!.bindAsync(`127.0.0.1:${port}`, grpc.ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound));
+    });
+  }
+
+  const nextId = async () => (await once(stream!, 'data'))[0].msg.message_id;
+
+  it('reconnects each time, with one stream, and starts its delays afresh', async () => {
+    const port = await startRouter('first');
+    stream = createResilientIncomingStream(
+      new RouterClient({ address: `127.0.0.1:${port}` }), 'agent', { initialBackoffMs: 20, maxBackoffMs: 100 },
+    );
+    const nextDelays: number[] = [];
+    stream.on('reconnecting', (nextDelay) => { nextDelays.push(nextDelay); });
+    expect(await nextId()).toBe('first');
+
+    for (const id of ['second', 'third']) {
+      server!.forceShutdown();
+      streams = [];
+      nextDelays.length = 0;
+      while (nextDelays.length < 4) await once(stream, 'reconnecting');
+      expect(nextDelays.slice(0, 4)).toEqual([40, 80, 100, 100]);
+      const received = nextId();
+      await startRouter(id, port);
+      expect(await received).toBe(id);
+    }
+    expect(streams).toHaveLength(1);
+
+    streams[0].end(); // The router closes the stream but stays up.
+    expect(await nextId()).toBe('third');
+    expect(streams).toHaveLength(2);
+  }, 30_000);
+
+  it('stays stopped, whether connected or waiting to reconnect', async () => {
+    const port = await startRouter('only');
+    const router = new RouterClient({ address: `127.0.0.1:${port}` });
+    stream = createResilientIncomingStream(router, 'agent', { initialBackoffMs: 20 });
+    await nextId();
+    const closed = once(streams[0], 'cancelled');
+    stream.stop();
+    await closed;
+
+    stream = createResilientIncomingStream(router, 'agent', { initialBackoffMs: 20 });
+    await nextId();
+    const reconnecting = vi.fn();
+    stream.on('reconnecting', reconnecting);
+    streams[1].end();
+    await once(streams[1], 'finish');
+    stream.stop();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reconnecting).not.toHaveBeenCalled();
+    expect(streams).toHaveLength(2);
+  });
+});
+
+describe('Router delivery ACK wire contract', () => {
+  it('round-trips StreamItem.seq losslessly and acknowledges by seq', async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const protos = path.resolve(here, '../../../protos');
+    const definition = protoLoader.loadSync(
+      [path.join(protos, 'common.proto'), path.join(protos, 'router.proto')],
+      { keepCase: true, longs: String, enums: String, defaults: true, oneofs: true, includeDirs: [protos] },
+    );
+    const loaded = grpc.loadPackageDefinition(definition) as any;
+    const server = new grpc.Server();
+    let ackRequest: any;
+    let streamCall: grpc.ServerWritableStream<any, any> | undefined;
+    server.addService(loaded.sw4rm.router.RouterService.service, {
+      StreamIncoming(call: grpc.ServerWritableStream<any, any>) {
+        streamCall = call;
+        call.write({
+          msg: { message_id: 'wire-message', producer_id: 'producer', message_type: 2, payload: Buffer.from('hello') },
+          seq: '9007199254740993',
+        });
+      },
+      AckDelivery(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>) {
+        ackRequest = call.request;
+        callback(null, { recorded: true });
+      },
+    });
+
+    const port = await new Promise<number>((resolve, reject) => {
+      server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, boundPort) => {
+        if (error) reject(error);
+        else resolve(boundPort);
+      });
+    });
+    const router = new RouterClient({ address: `127.0.0.1:${port}`, deadlineMs: 2_000 });
+    const stream = router.streamIncoming('consumer');
+    const item = await new Promise<any>((resolve, reject) => {
+      stream.once('data', resolve);
+      stream.once('error', reject);
+    });
+    expect(item.seq).toBe('9007199254740993');
+    // StreamItem.msg is the WIRE shape: enums decode to their names and
+    // uint64s to decimal strings, never the numeric construction types.
+    expect(item.msg.message_type).toBe('DATA');
+    expect(typeof item.msg.message_type).toBe('string');
+    expect(item.msg.state).toBe('ENVELOPE_STATE_UNSPECIFIED');
+    expect(item.msg.sequence_number).toBe('0');
+    expect(item.msg.retry_count).toBe(0);
+    expect(item.msg.producer_id).toBe('producer');
+    const ack = await router.ackStreamItem('consumer', item, true);
+    expect(ack).toEqual({ recorded: true });
+    expect(ackRequest).toMatchObject({
+      agent_id: 'consumer',
+      seq: '9007199254740993',
+      message_id: 'wire-message',
+      outcome: 'DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE',
+    });
+    streamCall?.end();
+    stream.cancel();
+    await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+  });
+});
+
+
+describe('delivery sequence validation', () => {
+  it('rejects rounded numeric sequences and values outside signed int64', async () => {
+    const router = new RouterClient({ address: '127.0.0.1:1' });
+    for (const seq of [Number.MAX_SAFE_INTEGER + 1, '9223372036854775808', '-1', '0', '1.5']) {
+      await expect(router.ackDelivery('consumer', seq)).rejects.toThrow(TypeError);
+    }
+  });
+});

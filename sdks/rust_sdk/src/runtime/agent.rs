@@ -1,13 +1,15 @@
-use crate::ack_integration::AckLifecycleManager;
+use crate::ack_integration::{AckLifecycleManager, SendResult};
 use crate::activity_buffer::PersistentActivityBuffer;
 use crate::clients::*;
 use crate::config::AgentConfig;
 use crate::envelope::EnvelopeData;
+use crate::persistence::JsonFilePersistence;
 use crate::proto::sw4rm::common::AgentState;
 use crate::runtime::preemption::PreemptionManager;
 use crate::{Error, Result};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
@@ -86,6 +88,15 @@ pub trait Agent: Send + Sync {
         Ok(())
     }
 
+    /// Handle an ACK for a message this agent sent
+    ///
+    /// The runtime has already updated its activity log. ACKs are not passed to
+    /// `on_message` and are never acknowledged themselves.
+    async fn on_ack(&mut self, envelope: EnvelopeData) -> Result<()> {
+        let _ = envelope; // Default: the activity log update is enough
+        Ok(())
+    }
+
     /// Get the agent's configuration
     fn config(&self) -> &AgentConfig;
 
@@ -93,13 +104,31 @@ pub trait Agent: Send + Sync {
     fn preemption_manager(&self) -> &PreemptionManager;
 }
 
+const DEFAULT_ACTIVITY_CAPACITY: usize = 1000;
+
 /// Runtime for executing SW4RM agents
+///
+/// The runtime tracks messages in an activity file, by default
+/// `sw4rm_activity.json` in the working directory. The file supports a single
+/// writer: give each agent its own with [`AgentRuntime::with_activity_file`].
 pub struct AgentRuntime {
     config: AgentConfig,
     preemption: PreemptionManager,
     registry_client: Option<RegistryClient>,
     router_client: Option<RouterClient>,
     scheduler_client: Option<SchedulerClient>,
+    activity_file: Option<PathBuf>,
+    activity_capacity: usize,
+}
+
+/// Message handling continues when an ACK cannot be sent, tracked or saved, but
+/// the problem must be visible.
+fn log_ack_problem(stage: &str, message_id: &str, result: Result<SendResult>) {
+    match result {
+        Ok(sent) if sent.accepted => {}
+        Ok(sent) => tracing::warn!("{} ACK for {} refused: {}", stage, message_id, sent.reason),
+        Err(error) => tracing::error!("{} ACK for {} failed: {}", stage, message_id, error),
+    }
 }
 
 impl AgentRuntime {
@@ -111,7 +140,25 @@ impl AgentRuntime {
             registry_client: None,
             router_client: None,
             scheduler_client: None,
+            activity_file: None,
+            activity_capacity: DEFAULT_ACTIVITY_CAPACITY,
         }
+    }
+
+    /// Store message activity in this file. Its directory must already exist.
+    pub fn with_activity_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.activity_file = Some(path.into());
+        self
+    }
+
+    /// Set how many activity records to keep (default 1000).
+    ///
+    /// Each handled message uses three: itself and two ACKs. When the log is
+    /// full, the oldest finished records are dropped. If only unfinished records
+    /// remain, new messages are still handled and acknowledged but not tracked.
+    pub fn with_activity_capacity(mut self, max_records: usize) -> Self {
+        self.activity_capacity = max_records;
+        self
     }
 
     /// Initialize the runtime by connecting to services
@@ -210,21 +257,31 @@ impl AgentRuntime {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
 
+            // The connection is kept, and it reconnects by itself after a failure.
+            let mut connected = None;
+
             loop {
                 interval.tick().await;
 
-                if let Ok(mut client) = RegistryClient::new(&registry_endpoint).await {
-                    let health = HashMap::from([
-                        ("status".to_string(), "healthy".to_string()),
-                        ("timestamp".to_string(), crate::types::now_hlc_stub()),
-                    ]);
-
-                    if let Err(e) = client
-                        .heartbeat(&agent_id, AgentState::Running, Some(health))
-                        .await
-                    {
-                        tracing::warn!("Heartbeat failed: {}", e);
-                    }
+                let client = match &mut connected {
+                    Some(client) => client,
+                    None => match RegistryClient::new(&registry_endpoint).await {
+                        Ok(client) => connected.insert(client),
+                        Err(e) => {
+                            tracing::warn!("Heartbeat failed: {}", e);
+                            continue;
+                        }
+                    },
+                };
+                let health = BTreeMap::from([
+                    ("status".to_string(), "healthy".to_string()),
+                    ("timestamp".to_string(), crate::types::now_hlc_stub()),
+                ]);
+                if let Err(e) = client
+                    .heartbeat(&agent_id, AgentState::Running, Some(health))
+                    .await
+                {
+                    tracing::warn!("Heartbeat failed: {}", e);
                 }
             }
         })
@@ -239,64 +296,117 @@ impl AgentRuntime {
     where
         A: Agent + Send + 'static,
     {
-        if let Some(router_client) = &mut self.router_client {
-            // Initialize ACK manager for automatic ACK lifecycle handling
-            let buffer = PersistentActivityBuffer::new(1000, None)?;
-            let ack_manager = AckLifecycleManager::new(
-                router_client.clone(),
-                buffer,
-                self.config.agent_id.clone(),
-                true,
-                10,
-            );
+        let Some(router_client) = &mut self.router_client else {
+            return Err(Error::Internal("Router client not initialized".to_string()));
+        };
 
-            let mut stream = router_client.stream_incoming(&self.config.agent_id).await?;
+        // Initialize ACK manager for automatic ACK lifecycle handling
+        let persistence = match &self.activity_file {
+            Some(path) => JsonFilePersistence::new(path),
+            None => JsonFilePersistence::default(),
+        };
+        let buffer =
+            PersistentActivityBuffer::new(self.activity_capacity, Some(Box::new(persistence)))?;
+        let ack_manager = AckLifecycleManager::new(
+            router_client.clone(),
+            buffer,
+            self.config.agent_id.clone(),
+            true,
+            10,
+        );
 
-            let handle = tokio::spawn(async move {
-                while let Some(envelope_result) = stream.next().await {
-                    match envelope_result {
-                        Ok(envelope) => {
-                            // Send RECEIVED ACK immediately
-                            let _ = ack_manager.auto_ack_received(&envelope).await;
+        let mut stream = router_client
+            .stream_incoming_with_seq(&self.config.agent_id)
+            .await?;
+        let mut delivery_ack_client = router_client.clone();
+        let delivery_agent_id = self.config.agent_id.clone();
 
-                            let message_id = envelope.message_id.clone();
-                            let msg_type = envelope.message_type;
-
-                            if let Err(e) = Self::dispatch_message(&mut agent, envelope).await {
-                                tracing::error!("Error processing message: {}", e);
-                                let _ = ack_manager.auto_ack_failed(message_id.clone(), &e).await;
-                            } else {
-                                let note = if msg_type == crate::constants::message_type::CONTROL {
-                                    "Processed CONTROL"
-                                } else {
-                                    "Processed successfully"
-                                };
-                                let _ = ack_manager
-                                    .auto_ack_fulfilled(message_id.clone(), Some(note.to_string()))
-                                    .await;
-                            }
-
-                            // Check for preemption
-                            if agent.preemption_manager().is_preemption_requested() {
-                                tracing::info!("Preemption requested, shutting down");
-                                let _ = shutdown_tx.send(()).await;
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Stream error: {}", e);
-                            break;
-                        }
+        Ok(tokio::spawn(async move {
+            while let Some(received) = stream.next().await {
+                let incoming = match received {
+                    Ok(incoming) => incoming,
+                    Err(e) => {
+                        tracing::error!("Stream error: {}", e);
+                        break;
+                    }
+                };
+                let seq = incoming.seq;
+                if Self::handle_message(&mut agent, &ack_manager, incoming.envelope).await {
+                    if let Err(error) = delivery_ack_client
+                        .ack_delivered(&delivery_agent_id, seq)
+                        .await
+                    {
+                        tracing::error!(
+                            "Failed to acknowledge router delivery seq {}: {}",
+                            seq,
+                            error
+                        );
                     }
                 }
 
-                // Shutdown hook
-                let _ = agent.on_shutdown().await;
-            });
+                if agent.preemption_manager().is_preemption_requested() {
+                    tracing::info!("Preemption requested, shutting down");
+                    let _ = shutdown_tx.send(()).await;
+                    break;
+                }
+            }
 
-            Ok(handle)
-        } else {
-            Err(Error::Internal("Router client not initialized".to_string()))
+            // Shutdown hook
+            let _ = agent.on_shutdown().await;
+        }))
+    }
+
+    /// Hand one message to the agent and report its progress to the sender.
+    ///
+    /// Returns whether the agent accepted it, so the router can release it.
+    async fn handle_message<A>(
+        agent: &mut A,
+        ack_manager: &AckLifecycleManager,
+        envelope: EnvelopeData,
+    ) -> bool
+    where
+        A: Agent,
+    {
+        use crate::constants::message_type;
+
+        let message_id = envelope.message_id.clone();
+        let msg_type = envelope.message_type;
+        // Answering an ACK with an ACK would make two agents acknowledge each
+        // other forever.
+        if msg_type == message_type::ACKNOWLEDGEMENT {
+            if let Err(e) = ack_manager.receive_ack(&envelope).await {
+                tracing::warn!("Unusable ACK {}: {}", message_id, e);
+            }
+            return match Self::dispatch_message(agent, envelope).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!("Error processing message: {}", e);
+                    false
+                }
+            };
+        }
+
+        let received = ack_manager.auto_ack_received(&envelope).await;
+        log_ack_problem("RECEIVED", &message_id, received);
+        match Self::dispatch_message(agent, envelope).await {
+            Ok(()) => {
+                let note = if msg_type == message_type::CONTROL {
+                    "Processed CONTROL"
+                } else {
+                    "Processed successfully"
+                };
+                let fulfilled = ack_manager
+                    .auto_ack_fulfilled(message_id.clone(), Some(note.to_string()))
+                    .await;
+                log_ack_problem("FULFILLED", &message_id, fulfilled);
+                true
+            }
+            Err(e) => {
+                tracing::error!("Error processing message: {}", e);
+                let failed = ack_manager.auto_ack_failed(message_id.clone(), &e).await;
+                log_ack_problem("FAILED", &message_id, failed);
+                false
+            }
         }
     }
 
@@ -313,6 +423,7 @@ impl AgentRuntime {
             x if x == MessageType::ToolCall as i32 => agent.on_tool_call(envelope).await,
             x if x == MessageType::HitlInvocation as i32 => agent.on_hitl(envelope).await,
             x if x == MessageType::Negotiation as i32 => agent.on_negotiation(envelope).await,
+            x if x == MessageType::Acknowledgement as i32 => agent.on_ack(envelope).await,
             _ => {
                 tracing::warn!("Unknown message type: {}", envelope.message_type);
                 agent.on_message(envelope).await

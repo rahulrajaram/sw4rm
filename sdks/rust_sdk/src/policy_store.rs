@@ -422,6 +422,22 @@ impl std::fmt::Debug for InMemoryPolicyStore {
     }
 }
 
+/// Read one policy file. Only a missing file is `None`.
+fn read_policy_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    serde_json::from_slice(&content).map(Some).map_err(|error| {
+        Error::Persistence(format!(
+            "Policy file is damaged: {}: {}",
+            path.display(),
+            error
+        ))
+    })
+}
+
 /// File-based implementation of PolicyStore using JSON.
 ///
 /// Persists policies to disk as JSON files with full version history.
@@ -470,24 +486,23 @@ impl JsonFilePolicyStore {
         self.storage_dir.join(format!("{}.json", safe_id))
     }
 
-    fn load_from_file(&self, policy_id: &str) -> Result<Vec<EffectivePolicy>> {
-        let policy_file = self.get_policy_file(policy_id);
-
-        if !policy_file.exists() {
-            return Err(Error::Config(format!("Policy not found: {}", policy_id)));
-        }
-
-        let content = fs::read_to_string(&policy_file).map_err(Error::Io)?;
-
+    /// Return the stored versions, or `None` if the policy has no file yet.
+    ///
+    /// A damaged file is an error: treating it as empty would erase it on the
+    /// next save.
+    fn read_versions(&self, policy_id: &str) -> Result<Option<Vec<EffectivePolicy>>> {
         #[derive(Deserialize)]
         struct StoredPolicy {
             versions: Vec<EffectivePolicy>,
         }
 
-        let stored: StoredPolicy =
-            serde_json::from_str(&content).map_err(Error::Serialization)?;
+        let stored: Option<StoredPolicy> = read_policy_file(&self.get_policy_file(policy_id))?;
+        Ok(stored.map(|stored| stored.versions))
+    }
 
-        Ok(stored.versions)
+    fn load_from_file(&self, policy_id: &str) -> Result<Vec<EffectivePolicy>> {
+        self.read_versions(policy_id)?
+            .ok_or_else(|| Error::Config(format!("Policy not found: {}", policy_id)))
     }
 
     fn save_to_file(&self, policy_id: &str, versions: &[EffectivePolicy]) -> Result<()> {
@@ -506,12 +521,7 @@ impl JsonFilePolicyStore {
 
         let content = serde_json::to_string_pretty(&stored).map_err(Error::Serialization)?;
 
-        // Atomic write: write to temp file, then rename
-        let temp_file = policy_file.with_extension("tmp");
-        fs::write(&temp_file, content).map_err(Error::Io)?;
-        fs::rename(temp_file, policy_file).map_err(Error::Io)?;
-
-        Ok(())
+        crate::persistence::replace_file(&policy_file, &content, false).map_err(Error::Io)
     }
 }
 
@@ -564,7 +574,7 @@ impl PolicyStore for JsonFilePolicyStore {
         let policy_id = policy.policy_id.clone();
 
         // Load existing versions or start fresh
-        let mut versions = self.load_from_file(&policy_id).unwrap_or_default();
+        let mut versions = self.read_versions(&policy_id)?.unwrap_or_default();
 
         // Append new version
         versions.push(policy);
@@ -593,19 +603,18 @@ impl PolicyStore for JsonFilePolicyStore {
             let path = entry.path();
 
             if path.extension().is_some_and(|ext| ext == "json") {
-                // Read policy_id from file
-                if let Ok(content) = fs::read_to_string(&path) {
-                    #[derive(Deserialize)]
-                    struct PartialPolicy {
-                        policy_id: String,
-                    }
-
-                    if let Ok(partial) = serde_json::from_str::<PartialPolicy>(&content) {
-                        if prefix.is_empty() || partial.policy_id.starts_with(prefix) {
-                            policy_ids.push(partial.policy_id);
-                        }
-                    }
+                #[derive(Deserialize)]
+                struct PartialPolicy {
+                    policy_id: String,
                 }
+
+                // The file may have been deleted since the directory was listed.
+                let stored: Option<PartialPolicy> = read_policy_file(&path)?;
+                policy_ids.extend(
+                    stored
+                        .map(|stored| stored.policy_id)
+                        .filter(|id| id.starts_with(prefix)),
+                );
             }
         }
 
@@ -718,6 +727,23 @@ mod tests {
             let store = JsonFilePolicyStore::new(temp_dir.path()).unwrap();
             let retrieved = store.get_policy(&policy_id).unwrap();
             assert_eq!(retrieved.policy_id, policy_id);
+        }
+    }
+
+    #[test]
+    fn a_damaged_policy_file_is_reported_and_left_alone() {
+        for damaged in [&b""[..], b"{\"policy_id\": \"p\", \"vers", b"{}", b"\xff"] {
+            let dir = TempDir::new().unwrap();
+            let store = JsonFilePolicyStore::new(dir.path()).unwrap();
+            let path = dir.path().join("p.json");
+            fs::write(&path, damaged).unwrap();
+
+            let policy = EffectivePolicy::new("p".to_string());
+            assert!(store.save_policy(policy).is_err());
+            assert!(store.get_policy("p").is_err());
+            assert!(store.get_policy_history("p").is_err());
+            assert!(store.list_policies("").is_err());
+            assert_eq!(fs::read(&path).unwrap(), damaged);
         }
     }
 

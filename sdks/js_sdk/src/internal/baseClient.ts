@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
+import { clientTarget } from './address.js';
 import { mapGrpcStatusToErrorCode, Sw4rmError } from './errorMapping.js';
 import { ErrorCodeMapper, GrpcErrorInfo } from './errorMapper.js';
 import { InterceptorChain, UnaryContext, timingInterceptor, loggingInterceptor } from './interceptors.js';
@@ -17,13 +18,16 @@ export interface RetryPolicy {
 }
 
 export interface ClientOptions {
-  address: string; // host:port
+  address: string; // host:port; an http:// prefix is removed and https:// is refused
   deadlineMs?: number; // per-call deadline
   retry?: RetryPolicy;
   userAgent?: string;
   interceptors?: (chain: InterceptorChain) => void;
   errorMapper?: (m: ErrorCodeMapper) => void;
 }
+
+// gRPC would wait up to two minutes before it tries a restarted server again.
+const channelOptions: grpc.ChannelOptions = { 'grpc.max_reconnect_backoff_ms': 8000 };
 
 export class BaseClient {
   protected readonly address: string;
@@ -36,7 +40,7 @@ export class BaseClient {
   protected readonly errorMapper = new ErrorCodeMapper();
 
   constructor(opts: ClientOptions) {
-    this.address = opts.address;
+    this.address = clientTarget(opts.address);
     this.deadlineMs = opts.deadlineMs ?? 30000;
     this.retry = opts.retry ?? { maxAttempts: 3, initialBackoffMs: 200, maxBackoffMs: 2000, multiplier: 2 };
     this.userAgent = opts.userAgent ?? 'sw4rm-js-sdk/0.1';
@@ -133,7 +137,7 @@ export class BaseClient {
       if (!ns) throw new Error(`Service not found: ${fqn}`);
     }
     const ServiceCtor = ns as unknown as grpc.ServiceClientConstructor;
-    return new ServiceCtor(this.address, this.channelCredentials()) as unknown as T;
+    return new ServiceCtor(this.address, this.channelCredentials(), channelOptions) as unknown as T;
   }
 
   protected async withRetryUnary<Res>(fn: () => Promise<Res>, methodName = 'unknown', mdForCtx?: grpc.Metadata): Promise<Res> {

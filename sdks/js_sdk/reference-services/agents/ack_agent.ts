@@ -76,14 +76,8 @@ async function main() {
     }
   });
 
-  (stream as any).on('error', (e: any) => {
-    console.error('[ack] stream error:', e);
-    process.exit(1);
-  });
-
-  (stream as any).on('end', () => {
-    console.log('[ack] stream ended');
-    process.exit(0);
+  stream.on('reconnecting', (_nextDelay, e) => {
+    console.warn(`[ack] stream ended (${e?.message ?? 'closed by the router'}); reconnecting`);
   });
 }
 
