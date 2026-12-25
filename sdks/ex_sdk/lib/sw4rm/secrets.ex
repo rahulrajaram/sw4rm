@@ -62,8 +62,10 @@ defmodule Sw4rm.Secrets.FileBackend do
 
   @impl true
   def init(file_path) do
-    cache = load_from_file(file_path)
-    {:ok, %{file_path: file_path, cache: cache}}
+    case load_from_file(file_path) do
+      {:ok, cache} -> {:ok, %{file_path: file_path, cache: cache}}
+      {:error, reason} -> {:stop, {:unusable_secrets_file, file_path, reason}}
+    end
   end
 
   @impl true
@@ -89,6 +91,8 @@ defmodule Sw4rm.Secrets.FileBackend do
 
   # -- Helpers --
 
+  # A damaged file is an error: treating it as empty would erase it on the next
+  # write.
   defp load_from_file(path) do
     case File.read(path) do
       {:ok, content} ->
@@ -98,25 +102,27 @@ defmodule Sw4rm.Secrets.FileBackend do
 
         case Jason.decode(content) do
           {:ok, data} when is_list(data) ->
-            Enum.into(data, %{}, fn entry ->
-              {Map.get(entry, "key", ""), Map.get(entry, "value", "")}
-            end)
+            {:ok,
+             Enum.into(data, %{}, fn entry ->
+               {Map.get(entry, "key", ""), Map.get(entry, "value", "")}
+             end)}
 
           _ ->
-            %{}
+            {:error, :corrupted}
         end
 
-      _ ->
-        %{}
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
   defp save_to_file(path, cache) do
     entries = Enum.map(cache, fn {k, v} -> %{"key" => k, "value" => v} end)
-    File.mkdir_p!(Path.dirname(path))
-    File.write!(path, Jason.encode!(entries, pretty: true))
     # Secrets are plaintext on disk: never leave them world-readable (R31).
-    File.chmod!(path, 0o600)
+    :ok = Sw4rm.DurableFile.write(path, Jason.encode!(entries, pretty: true), mode: 0o600)
   end
 end
 

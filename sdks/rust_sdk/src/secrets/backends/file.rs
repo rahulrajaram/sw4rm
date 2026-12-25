@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
+use crate::persistence::replace_file;
 use crate::secrets::backend::SecretsBackend;
 use crate::secrets::errors::{Result, SecretError};
 use crate::secrets::types::{Scope, SecretKey, SecretValue};
@@ -69,57 +70,36 @@ fn enforce_file_perms(_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-// The temp file holds bare secret plaintext.  On unix it is pinned to 0600
-// at creation so the umask cannot grant group/other read access before the
-// rename and the post-rename chmod (R33).  Single-statement chain so the
-// &mut borrow returned by mode() cannot dangle past the temporary.
-#[cfg(unix)]
-fn open_secret_tmp(path: &PathBuf) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+fn write_atomic(path: &Path, data: &Json) -> Result<()> {
+    let contents =
+        serde_json::to_string_pretty(data).map_err(|e| SecretError::Backend(e.to_string()))?;
+    replace_file(path, &contents, true).map_err(|e| match e.kind() {
+        ErrorKind::PermissionDenied => SecretError::Permission(e.to_string()),
+        _ => SecretError::Backend(e.to_string()),
+    })
 }
 
-#[cfg(not(unix))]
-fn open_secret_tmp(path: &PathBuf) -> std::io::Result<std::fs::File> {
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-}
-
-fn write_atomic(path: &PathBuf, data: &Json) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = open_secret_tmp(&tmp)
-            .map_err(|e| SecretError::Permission(e.to_string()))?;
-        let s =
-            serde_json::to_string_pretty(data).map_err(|e| SecretError::Backend(e.to_string()))?;
-        f.write_all(s.as_bytes())
-            .map_err(|e| SecretError::Backend(e.to_string()))?;
-        f.flush().map_err(|e| SecretError::Backend(e.to_string()))?;
+/// Read the secrets file. A missing file holds no secrets. A damaged one is an
+/// error, because treating it as empty would erase it on the next write.
+fn load(path: &Path) -> Result<Json> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Json::Object(Default::default()));
+        }
+        Err(e) => return Err(SecretError::Backend(e.to_string())),
+    };
+    match serde_json::from_str(&contents) {
+        Ok(data @ Json::Object(_)) => Ok(data),
+        _ => Err(SecretError::Backend(
+            "secrets file is corrupted; fix or delete it".to_string(),
+        )),
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| {
-            // Never leave a plaintext secret temp file behind (R33).
-            let _ = fs::remove_file(&tmp);
-            SecretError::Backend(e.to_string())
-        })?;
-    enforce_file_perms(path)?;
-    Ok(())
 }
 
 impl SecretsBackend for FileBackend {
     fn set(&self, scope: &Scope, key: &SecretKey, value: &SecretValue) -> Result<()> {
-        let mut data: Json = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| Json::Object(Default::default()));
+        let mut data = load(&self.path)?;
         let bucket = data
             .as_object_mut()
             .unwrap()
@@ -131,10 +111,7 @@ impl SecretsBackend for FileBackend {
     }
 
     fn get(&self, scope: &Scope, key: &SecretKey) -> Result<String> {
-        let data: Json = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| Json::Object(Default::default()));
+        let data = load(&self.path)?;
         let v = data
             .get(scope.label())
             .and_then(|b| b.get(&key.0))
@@ -147,10 +124,7 @@ impl SecretsBackend for FileBackend {
     }
 
     fn list(&self, scope: Option<&Scope>) -> Result<HashMap<(Option<String>, String), String>> {
-        let data: Json = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| Json::Object(Default::default()));
+        let data = load(&self.path)?;
         let mut out = HashMap::new();
         if let Some(scope) = scope {
             if let Some(bucket) = data.get(scope.label()).and_then(|b| b.as_object()) {

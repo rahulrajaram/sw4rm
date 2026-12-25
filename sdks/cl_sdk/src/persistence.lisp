@@ -101,8 +101,11 @@ portable fsync API."
   #-sbcl
   (declare (ignore directory)))
 
-(defun %atomic-json-write (path records)
-  "Write RECORDS through a synced sibling and atomic rename."
+(defun %atomic-json-write (path records &key prepare)
+  "Write RECORDS through a synced sibling and atomic rename.
+
+PREPARE, if given, is called with the sibling's path before anything is
+written to it."
   (let* ((tmp (merge-pathnames
                (make-pathname :name (format nil ".~A" (pathname-name path))
                               :type "tmp")
@@ -113,9 +116,12 @@ portable fsync API."
                                  :direction :output
                                  :if-exists :supersede
                                  :if-does-not-exist :create)
+            (when prepare (funcall prepare tmp))
             (json:encode-json records stream)
             (%sync-output-stream stream))
-          (rename-file tmp path)
+          ;; RENAME-FILE would give a target without a type the type "tmp".
+          (rename-file tmp (make-pathname :type (or (pathname-type path) :unspecific)
+                                          :defaults path))
           (%sync-directory (make-pathname :name nil :type nil :defaults path))
           t)
       (error (e)

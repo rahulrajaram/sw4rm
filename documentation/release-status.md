@@ -120,6 +120,30 @@ the default `hlc_timestamp`; they used to say `browser`. The JavaScript LLM
 clients close the response when a caller stops reading a stream early, and a
 failed request no longer keeps the process alive until its timeout.
 
+JavaScript's `sendMessageWithAck` now catches an ACK that arrives before the
+router's own reply, and no longer polls. Rust agents send every heartbeat over
+one connection and log a failure to connect.
+
+Secret, policy and worktree files now have the same protection against a crash
+or power loss as activity snapshots. The Rust, Elixir and Common Lisp secret
+stores report a damaged file as an error, as Python and JavaScript already did.
+They used to treat it as empty and erase it on the next write. If the path is a
+symbolic link, saving replaces the link, not the file it points to.
+
+The Python reference services and the A2A gateway now sync their SQLite log on
+every commit, so a message the router has accepted survives a power loss as well
+as a crash. This makes each commit slower. The JavaScript and Rust reference
+routers still keep messages in memory only.
+
+Python, JavaScript and Rust activity buffers no longer rewrite the whole file
+for every ACK. A save adds the changed records to `<file>.journal` and rewrites
+the snapshot only once that log has grown as large. Existing files load as they
+are. Before going back to an older SDK, call the persistence backend's full
+save (`save_records`, or `save` in JavaScript), because older versions ignore
+the log. Edits made directly to a record returned by the buffer are not saved;
+use `ack` and `update_state`. Custom backends keep working, and can add
+`save_changes` (`saveChanges` in JavaScript) to benefit.
+
 Rust agents that share a working directory must each set their own file with
 `AgentRuntime::with_activity_file`; the default is `sw4rm_activity.json` in the
 working directory.

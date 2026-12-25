@@ -263,11 +263,7 @@
       (handler-case
           (progn
             (ensure-directories-exist file-path)
-            (with-open-file (stream file-path
-                                   :direction :output
-                                   :if-exists :supersede
-                                   :if-does-not-exist :create)
-              (json:encode-json policies stream)))
+            (%atomic-json-write file-path policies))
         (error (e)
           (error 'policy-store-error
                  :store store

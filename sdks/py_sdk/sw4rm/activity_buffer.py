@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Any, List
@@ -20,8 +21,8 @@ FINISHED_ACK_STAGES = frozenset({C.FULFILLED, C.REJECTED, C.FAILED, C.TIMED_OUT}
 
 def _drop_oldest_finished(
     by_id: Dict[str, Any], order: deque[str], by_token: Dict[str, str]
-) -> bool:
-    """Drop the oldest finished record. Return False if there is none."""
+) -> Optional[str]:
+    """Drop the oldest finished record and return its ID, or None if there is none."""
     for index, message_id in enumerate(order):
         record = by_id.get(message_id)
         if record is None or record.ack_stage not in FINISHED_ACK_STAGES:
@@ -31,8 +32,8 @@ def _drop_oldest_finished(
         token = record.envelope.get("idempotency_token", "")
         if token and by_token.get(token) == message_id:
             del by_token[token]
-        return True
-    return False
+        return message_id
+    return None
 
 
 def is_terminal_state(state: int) -> bool:
@@ -125,7 +126,7 @@ class ActivityBuffer:
         while (
             self.evict_finished
             and len(self._by_id) >= self._max_items
-            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token) is not None
         ):
             pass
         if len(self._by_id) >= self._max_items:
@@ -252,6 +253,10 @@ class PersistentActivityBuffer:
     and provides reconciliation on startup to restore previous state.
     Includes Three-ID support for deduplication and workflow tracking.
 
+    A save stores only the records changed since the last one, if the backend
+    supports it. Change records through this class: an edit made directly to a
+    returned record is not noticed.
+
     A full buffer rejects new records unless ``evict_finished`` is set, which
     works as described for :class:`ActivityBuffer`.
     """
@@ -280,7 +285,11 @@ class PersistentActivityBuffer:
                 f"load_failure_mode must be 'raise' or 'empty', got {load_failure_mode!r}"
             )
         self.load_failure_mode = load_failure_mode
-        self._dirty = False  # Track if we need to save
+        # What the next save has to store. The dict is used as an ordered set.
+        self._changed: Dict[str, None] = {}
+        self._removed: Dict[str, None] = {}
+        self._save_all = False  # The stored state does not match ours.
+        self._save_lock = threading.Lock()
 
         # Load existing data on initialization
         self._load_from_persistence()
@@ -306,6 +315,7 @@ class PersistentActivityBuffer:
                 self._by_id = {}
                 self._by_idempotency_token = {}
                 self._order = deque()
+                self._save_all = True
                 return
             raise
 
@@ -324,9 +334,9 @@ class PersistentActivityBuffer:
         while (
             self.evict_finished
             and len(self._by_id) > self._max_items
-            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+            and self._drop_oldest_finished()
         ):
-            self._dirty = True
+            pass
         if len(self._by_id) > self._max_items and not self.evict_finished:
             self._check_capacity()
 
@@ -338,12 +348,34 @@ class PersistentActivityBuffer:
         Durability contract: save failures raise — silently swallowed save
         errors made the crash-recovery claim false.
         """
-        if not self._dirty:
-            return
+        with self._save_lock:
+            changed, self._changed = self._changed, {}
+            removed, self._removed = self._removed, {}
+            if not changed and not removed:
+                return
+            try:
+                save_changes = getattr(self._persistence, "save_changes", None)
+                if self._save_all or save_changes is None or not save_changes(
+                    [self._by_id[mid].to_dict() for mid in changed], list(removed)
+                ):
+                    records = {mid: rec.to_dict() for mid, rec in self._by_id.items()}
+                    self._persistence.save_records(records, list(self._order))
+                    self._save_all = False
+            except BaseException:
+                self._changed = {**changed, **self._changed}
+                self._removed = {**removed, **self._removed}
+                raise
 
-        records_data = {mid: rec.to_dict() for mid, rec in self._by_id.items()}
-        self._persistence.save_records(records_data, list(self._order))
-        self._dirty = False
+    def _drop_oldest_finished(self) -> bool:
+        """Drop the oldest finished record. Returns False if there is none."""
+        message_id = _drop_oldest_finished(
+            self._by_id, self._order, self._by_idempotency_token
+        )
+        if message_id is None:
+            return False
+        self._changed.pop(message_id, None)
+        self._removed[message_id] = None
+        return True
 
     def _check_capacity(self) -> None:
         """Reject new entries when buffer is full per spec §10.1.
@@ -354,7 +386,7 @@ class PersistentActivityBuffer:
         while (
             self.evict_finished
             and len(self._by_id) >= self._max_items
-            and _drop_oldest_finished(self._by_id, self._order, self._by_idempotency_token)
+            and self._drop_oldest_finished()
         ):
             pass
         if len(self._by_id) >= self._max_items:
@@ -380,9 +412,6 @@ class PersistentActivityBuffer:
         for token in expired_tokens:
             del self._by_idempotency_token[token]
 
-        if expired_tokens:
-            self._dirty = True
-
     def record_incoming(self, envelope: Dict[str, Any]) -> PersistentActivityRecord:
         """Record an incoming message envelope."""
         mid = str(envelope.get("message_id"))
@@ -399,7 +428,7 @@ class PersistentActivityBuffer:
             self._by_idempotency_token[token] = mid
 
         self._cleanup_expired_dedup_entries()
-        self._dirty = True
+        self._changed[mid] = None
 
         return rec
 
@@ -419,7 +448,7 @@ class PersistentActivityBuffer:
             self._by_idempotency_token[token] = mid
 
         self._cleanup_expired_dedup_entries()
-        self._dirty = True
+        self._changed[mid] = None
 
         return rec
 
@@ -434,8 +463,8 @@ class PersistentActivityBuffer:
                 error_code=int(ack.get("error_code", C.ERROR_CODE_UNSPECIFIED)),
                 note=str(ack.get("note", "")),
             )
-            self._dirty = True
-            
+            self._changed[target] = None
+
         return rec
 
     def get(self, message_id: str) -> Optional[PersistentActivityRecord]:
@@ -453,7 +482,7 @@ class PersistentActivityBuffer:
         return [self._by_id[i] for i in ids if i in self._by_id]
 
     def flush(self) -> None:
-        """Force save to persistent storage."""
+        """Save every change so far. Returns once the backend has stored it."""
         self._save_to_persistence()
 
     def reconcile(self) -> List[PersistentActivityRecord]:
@@ -477,7 +506,7 @@ class PersistentActivityBuffer:
         rec = self._by_id.get(message_id)
         if rec:
             rec.envelope["state"] = new_state
-            self._dirty = True
+            self._changed[message_id] = None
         return rec
 
     def get_by_idempotency_token(self, token: str) -> Optional[PersistentActivityRecord]:
@@ -503,8 +532,9 @@ class PersistentActivityBuffer:
         self._by_id.clear()
         self._by_idempotency_token.clear()
         self._order.clear()
+        self._changed.clear()
+        self._removed.clear()
         self._persistence.clear()
-        self._dirty = False
 
     def __enter__(self):
         """Context manager entry."""

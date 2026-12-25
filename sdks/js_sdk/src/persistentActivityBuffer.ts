@@ -2,18 +2,11 @@
 // Tracks inbound/outbound envelopes by message_id and records ACK progression.
 // Supports deduplication via idempotency_token, workflow linking via correlation_id.
 
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { ActivityJournal } from './internal/activityJournal.js';
+import { replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
   AckStage,
@@ -33,6 +26,13 @@ export interface EnvelopeRecord {
 export interface PersistenceBackend {
   load(): { records: Record<string, EnvelopeRecord>; order: string[] };
   save(records: Record<string, EnvelopeRecord>, order: string[]): void;
+  /**
+   * Store only what changed since the last save. `removed` applies first. A
+   * changed record keeps its place in the order unless it was also removed; a
+   * new one goes last. Without this method, or when it returns false, the
+   * buffer calls `save` with everything instead.
+   */
+  saveChanges?(changed: EnvelopeRecord[], removed: string[]): boolean;
   clear(): void;
 }
 
@@ -119,9 +119,14 @@ function parseRecord(messageId: string, record: unknown): EnvelopeRecord {
   };
 }
 
+function storedRecord(record: EnvelopeRecord): EnvelopeRecord {
+  return { ...record, envelope: encodeEnvelope(record.envelope) };
+}
+
 function parseSnapshot(data: unknown): {
   records: Record<string, EnvelopeRecord>;
   order: string[];
+  generation?: string;
 } {
   if (!isObject(data)) throw new Error('top-level value must be an object');
   const { records: rawRecords, order } = data;
@@ -137,22 +142,49 @@ function parseSnapshot(data: unknown): {
       !order.every((id) => Object.hasOwn(records, id))) {
     throw new Error('order and records must contain the same distinct message IDs');
   }
-  return { records, order };
+  return {
+    records,
+    order,
+    generation: typeof data.generation === 'string' ? data.generation : undefined,
+  };
 }
 
 /**
  * JSON file persistence backend.
+ *
+ * `filePath` holds a full snapshot. Later changes are added to
+ * `<filePath>.journal`, so saving an ACK writes one record rather than all of
+ * them. Once that log is as large as the snapshot, the next save writes a new
+ * snapshot. Move or copy the two files together.
  */
 export class JSONFilePersistence implements PersistenceBackend {
-  constructor(private filePath: string = 'sw4rm_activity.json') {}
+  private readonly journal: ActivityJournal;
+
+  constructor(private filePath: string = 'sw4rm_activity.json') {
+    this.journal = new ActivityJournal(`${filePath}.journal`);
+  }
 
   load(): { records: Record<string, EnvelopeRecord>; order: string[] } {
     if (!existsSync(this.filePath)) {
       return { records: {}, order: [] };
     }
     try {
-      return parseSnapshot(JSON.parse(readFileSync(this.filePath, 'utf-8')));
+      const text = readFileSync(this.filePath, 'utf-8');
+      const { records, order, generation } = parseSnapshot(JSON.parse(text));
+      const current = new Map(order.map((id) => [id, records[id]]));
+      for (const { remove, put } of this.journal.replay(generation, text.length)) {
+        for (const id of remove) current.delete(id);
+        for (const stored of put) {
+          const id = isObject(stored) ? String(stored.message_id) : '';
+          current.set(id, parseRecord(id, stored));
+        }
+      }
+      return {
+        records: Object.assign(Object.create(null), Object.fromEntries(current)),
+        order: [...current.keys()],
+      };
     } catch (error) {
+      this.journal.stop();
       throw new ActivityBufferLoadError(
         `Activity buffer persistence file is corrupted: ${this.filePath}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
@@ -167,37 +199,29 @@ export class JSONFilePersistence implements PersistenceBackend {
     }
     const serializableRecords: Record<string, EnvelopeRecord> = {};
     for (const [messageId, record] of Object.entries(records)) {
-      serializableRecords[messageId] = {
-        ...record,
-        envelope: encodeEnvelope(record.envelope),
-      };
+      serializableRecords[messageId] = storedRecord(record);
     }
     const tempPath = `${this.filePath}.tmp`;
-    try {
-      const fd = openSync(tempPath, 'w');
-      try {
-        writeFileSync(fd, JSON.stringify({ records: serializableRecords, order, version: '1.0' }, null, 2));
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(tempPath, this.filePath);
-      const dirFd = openSync(dir || '.', 'r');
-      try {
-        fsyncSync(dirFd);
-      } finally {
-        closeSync(dirFd);
-      }
-    } catch (error) {
-      if (existsSync(tempPath)) unlinkSync(tempPath);
-      throw error;
-    }
+    const generation = randomUUID();
+    const snapshot = { records: serializableRecords, order, version: '1.0', generation };
+    const text = JSON.stringify(snapshot, null, 2);
+    this.journal.stop();
+    replaceFileSync(tempPath, this.filePath, text);
+    this.journal.clear();
+    this.journal.start(generation, text.length);
+  }
+
+  /** Durably log the changes. Returns false if a full save is due. */
+  saveChanges(changed: EnvelopeRecord[], removed: string[]): boolean {
+    if (!existsSync(this.filePath)) return false;
+    return this.journal.append({ remove: removed, put: changed.map(storedRecord) });
   }
 
   clear(): void {
     if (existsSync(this.filePath)) {
       unlinkSync(this.filePath);
     }
+    this.journal.clear();
   }
 }
 
@@ -218,6 +242,10 @@ function isFinished(record: EnvelopeRecord): boolean {
  * Supports multiple persistence backends (JSON file, etc.) and provides
  * reconciliation on startup to restore previous state.
  *
+ * A save stores only the records changed since the last one, if the backend
+ * supports it. Change records through this class: an edit made directly to a
+ * returned record is not noticed.
+ *
  * When the buffer is full, new records are REJECTED with BufferFullError
  * per spec compliance (not silently pruned).
  *
@@ -233,7 +261,10 @@ export class PersistentActivityBuffer {
   private maxItems: number;
   private persistence: PersistenceBackend;
   private dedupWindowS: number;
-  private dirty = false;
+  // What the next save has to store.
+  private changed = new Set<string>();
+  private removed = new Set<string>();
+  private saveAll = false; // the stored state does not match ours
   private loadFailureMode: 'raise' | 'empty';
   private evictFinished: boolean;
 
@@ -281,17 +312,19 @@ export class PersistentActivityBuffer {
       this.byId = new Map();
       this.byIdempotencyToken = new Map();
       this.order = [];
+      this.saveAll = true;
     }
   }
 
   private saveToPersistence(): void {
-    if (!this.dirty) return;
-    const records: Record<string, EnvelopeRecord> = {};
-    for (const [k, v] of this.byId) {
-      records[k] = v;
+    if (this.changed.size === 0 && this.removed.size === 0) return;
+    const changed = [...this.changed].map((mid) => this.byId.get(mid)!);
+    if (this.saveAll || !this.persistence.saveChanges?.(changed, [...this.removed])) {
+      this.persistence.save(Object.fromEntries(this.byId), this.order);
+      this.saveAll = false;
     }
-    this.persistence.save(records, this.order);
-    this.dirty = false;
+    this.changed.clear();
+    this.removed.clear();
   }
 
   /** Drop the oldest finished records until at most `limit` records remain. */
@@ -307,7 +340,8 @@ export class PersistentActivityBuffer {
       if (typeof token === 'string' && this.byIdempotencyToken.get(token) === mid) {
         this.byIdempotencyToken.delete(token);
       }
-      this.dirty = true;
+      this.changed.delete(mid);
+      this.removed.add(mid);
       return false;
     });
   }
@@ -366,7 +400,7 @@ export class PersistentActivityBuffer {
     }
 
     this.cleanupExpiredDedupEntries();
-    this.dirty = true;
+    this.changed.add(mid);
     return rec;
   }
 
@@ -397,7 +431,7 @@ export class PersistentActivityBuffer {
     }
 
     this.cleanupExpiredDedupEntries();
-    this.dirty = true;
+    this.changed.add(mid);
     return rec;
   }
 
@@ -416,7 +450,7 @@ export class PersistentActivityBuffer {
       rec.ack_stage = ackMsg.ack_stage ?? AckStage.ACK_STAGE_UNSPECIFIED;
       rec.error_code = ackMsg.error_code ?? ErrorCode.ERROR_CODE_UNSPECIFIED;
       rec.ack_note = ackMsg.note ?? '';
-      this.dirty = true;
+      this.changed.add(target);
     }
     return rec;
   }
@@ -455,7 +489,7 @@ export class PersistentActivityBuffer {
     const rec = this.byId.get(messageId);
     if (rec) {
       (rec.envelope as any).state = newState;
-      this.dirty = true;
+      this.changed.add(messageId);
     }
     return rec;
   }
@@ -465,9 +499,8 @@ export class PersistentActivityBuffer {
     return this.unacked().filter((r) => r.direction === 'out');
   }
 
-  /** Force save to persistence. */
+  /** Save every change so far. Returns once the backend has stored it. */
   flush(): void {
-    this.dirty = true;
     this.saveToPersistence();
   }
 
@@ -477,7 +510,8 @@ export class PersistentActivityBuffer {
     this.byIdempotencyToken.clear();
     this.order = [];
     this.persistence.clear();
-    this.dirty = false;
+    this.changed.clear();
+    this.removed.clear();
   }
 
   /** Get the count of records. */

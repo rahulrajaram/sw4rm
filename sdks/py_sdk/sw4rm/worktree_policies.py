@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Dict, Optional, Any, Protocol, Callable
 from enum import Enum
 
+from sw4rm._files import replace_file
+
 
 class BindingAction(Enum):
     """Actions that can be taken on worktree bindings."""
@@ -146,16 +148,9 @@ class WorktreePersistence:
             "version": "1.0"
         }
         
-        # Atomic write
-        temp_path = self.file_path.with_suffix('.tmp')
-        try:
-            with open(temp_path, 'w') as f:
-                json.dump(data, f, indent=2)
-            temp_path.rename(self.file_path)
-        except Exception:
-            if temp_path.exists():
-                temp_path.unlink()
-            raise
+        replace_file(
+            self.file_path.with_suffix('.tmp'), self.file_path, json.dumps(data, indent=2)
+        )
 
     def load_binding(self) -> Optional[WorktreeBinding]:
         """Load binding from file."""

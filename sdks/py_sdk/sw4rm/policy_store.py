@@ -17,6 +17,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Protocol, Optional
 
+from sw4rm._files import replace_file
 from sw4rm.policy_types import EffectivePolicy
 
 
@@ -332,8 +333,11 @@ class JSONFilePolicyStore(PolicyStoreABC):
             "versions": versions
         }
 
-        with open(policy_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        replace_file(
+            policy_file.with_suffix(".tmp"),
+            policy_file,
+            json.dumps(data, indent=2, ensure_ascii=False),
+        )
 
         return policy.policy_id
 

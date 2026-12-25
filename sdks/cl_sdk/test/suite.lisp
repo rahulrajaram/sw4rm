@@ -2013,3 +2013,25 @@
                "load tightens an existing permissive file"))
       (when (probe-file path)
         (delete-file path)))))
+
+(test damaged-secret-file-is-refused-and-left-alone
+  "Loading a damaged file as empty would erase it on the next write."
+  (uiop:with-temporary-file (:pathname path :stream stream :type "json")
+    (write-string "[{\"key\":\"k\",\"val" stream)
+    (finish-output stream)
+    (signals secret-backend-error (make-file-backend path))
+    (is (string= "[{\"key\":\"k\",\"val" (uiop:read-file-string path)))))
+
+(test secret-file-without-an-extension-keeps-its-name
+  "Replacing the file must not rename it or leave a temporary copy."
+  (let* ((directory (uiop:ensure-directory-pathname
+                     (format nil "/tmp/sw4rm-secrets-~A-~A/"
+                             (get-universal-time) (random 1000000))))
+         (path (merge-pathnames "credentials" directory)))
+    (unwind-protect
+         (progn
+           (set-secret (make-file-backend path) "k" "v")
+           (set-secret (make-file-backend path) "k" "w")
+           (is (equal "w" (get-secret (make-file-backend path) "k")))
+           (is (= 1 (length (uiop:directory-files directory)))))
+      (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))

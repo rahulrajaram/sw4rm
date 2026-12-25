@@ -161,7 +161,7 @@ class SqliteTaskStore:
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self._path))
         con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA synchronous=NORMAL;")
+        con.execute("PRAGMA synchronous=FULL;")
         con.execute("PRAGMA busy_timeout=5000;")
         return con
 

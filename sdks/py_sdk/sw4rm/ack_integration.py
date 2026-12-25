@@ -88,7 +88,7 @@ class ACKLifecycleManager:
             if self.auto_ack and activity_record:
                 ack_stage = C.FULFILLED if accepted else C.REJECTED
                 error_code = C.ERROR_CODE_UNSPECIFIED if accepted else C.VALIDATION_ERROR
-                activity_record.ack(ack_stage, error_code, reason)
+                self._ack_record(activity_record, ack_stage, error_code, reason)
 
             if received_update is not None:
                 self._update_received(received_update, accepted, reason)
@@ -108,7 +108,7 @@ class ACKLifecycleManager:
             error_code = self.error_mapper.map_exception(e)
 
             if activity_record:
-                activity_record.ack(C.FAILED, error_code, str(e))
+                self._ack_record(activity_record, C.FAILED, error_code, str(e))
             if received_update is not None:
                 self._update_received(received_update, False, str(e))
             if activity_record or received_update is not None:
@@ -121,6 +121,17 @@ class ACKLifecycleManager:
                 reason=str(e),
                 activity_record=activity_record
             )
+
+    def _ack_record(
+        self, record: PersistentActivityRecord, stage: int, error_code: int, note: str
+    ) -> None:
+        """Acknowledge one of our own records through the buffer, which saves it."""
+        self.buffer.ack({
+            "ack_for_message_id": record.message_id,
+            "ack_stage": stage,
+            "error_code": error_code,
+            "note": note,
+        })
 
     def _update_received(self, update: Dict[str, Any], accepted: bool, reason: str) -> None:
         """Move a received message's own record to the stage we acknowledged.

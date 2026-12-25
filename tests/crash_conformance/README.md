@@ -11,7 +11,7 @@ reconnecting a stream and killing a process are different experiments.
 | S1 | Negotiation state (proposal + votes) survives a kill during vote collection | SIGKILL the room mid-votes; restart; assert votes replay |
 | S2a | No accepted message is lost across a router kill-restart | accept → SIGKILL → restart → assert delivery |
 | S2b | Delivery is at-least-once: unacked stream items are redelivered | receive-without-ack → reconnect → assert redelivery (the historical yield-time-deletion bug) |
-| S3 | Previously flushed activity records survive an interrupted snapshot write | synchronize a real writer at the write boundary → SIGKILL → reopen the persisted buffer in a fresh process |
+| S3 | Previously flushed activity records and ACKs survive an interrupted log append and an interrupted snapshot write | stop a real writer partway through each kind of write → SIGKILL → reopen the persisted buffer in a fresh process |
 | S4 | Corrupted persistence fails startup loudly, never silent-empty | corrupt the DB → assert startup refuses |
 | S5 | A consumer using the SDK's flushed idempotency record suppresses a redelivered side effect | apply effect and flush completion record → SIGKILL before delivery ACK → restart consumer → verify redelivery, one effect, and ACK |
 

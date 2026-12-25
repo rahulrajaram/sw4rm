@@ -183,14 +183,8 @@ impl WorktreePersistence for JsonWorktreePersistence {
             version: "1.0".to_string(),
         };
 
-        // Atomic write
-        let temp_path = self.file_path.with_extension("tmp");
         let json_data = serde_json::to_string_pretty(&data).map_err(Error::Serialization)?;
-
-        fs::write(&temp_path, json_data).map_err(Error::Io)?;
-        fs::rename(temp_path, &self.file_path).map_err(Error::Io)?;
-
-        Ok(())
+        crate::persistence::replace_file(&self.file_path, &json_data, false).map_err(Error::Io)
     }
 
     fn load_binding(&mut self) -> Result<Option<WorktreeBinding>> {
@@ -381,11 +375,7 @@ impl PersistentWorktreeState {
     ///
     /// Requires approval via `approve_switch()` or rejection via `reject_switch()`
     /// before taking effect.
-    pub fn request_switch(
-        &mut self,
-        target_repo_id: String,
-        target_worktree_id: String,
-    ) -> bool {
+    pub fn request_switch(&mut self, target_repo_id: String, target_worktree_id: String) -> bool {
         if self.state != "BOUND_HOME" {
             return false;
         }

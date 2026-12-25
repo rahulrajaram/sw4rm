@@ -20,14 +20,30 @@ buffer = PersistentActivityBuffer(
 )
 ```
 
-The backend writes a temporary file, flushes it, atomically replaces the current
-snapshot, and syncs the containing directory on supported local filesystems.
+The first save writes a full snapshot. Each later save adds only the changed
+records to a log next to it, `activity.json.journal`, and syncs the log before
+it returns. Saving one ACK therefore costs the same however full the buffer is.
+Once the log is as large as the snapshot (at least 64 KiB), the next save writes
+a new snapshot and starts a new log.
+
+A snapshot goes to a temporary file, which is flushed and then atomically
+replaces the current one. The containing directory is synced on supported local
+filesystems. If a crash cuts off the last line of the log, loading drops that
+one unfinished save and keeps every save that returned. Other damage is an
+error. Move, copy or delete the two files together.
+
+The Python, JavaScript and Rust SDKs all save this way. The Elixir and Common
+Lisp backends write a full snapshot on every save.
+
 It assumes one writer. A missing file means a fresh buffer; unreadable or
 malformed state raises `ActivityBufferLoadError`. Save errors propagate.
 
 ```mermaid
 flowchart LR
-    A[Save requested] --> B[Write temporary file]
+    A[Save requested] --> L{"Log smaller than snapshot?"}
+    L -- yes --> J[Append changed records and fsync log]
+    J --> S([changes durable])
+    L -- no --> B[Write temporary file]
     B --> C[Flush file]
     C --> D[Atomically replace current snapshot]
     D --> E[fsync containing directory]
@@ -73,12 +89,19 @@ buffer = PersistentActivityBuffer(
 )
 ```
 
-SQLite uses WAL and synchronous commits. A save replaces the snapshot in one
-transaction; this is intended for modest local write rates. The state directory
+SQLite uses WAL and synchronous commits. A save updates only the changed rows, in
+one transaction; this is intended for modest local write rates. The state directory
 must already exist. SQLite support is not a general production-readiness claim,
 a distributed store, or evidence of multi-writer buffer coordination.
 
 ## Buffer operations and deduplication
+
+Change records through the buffer's own methods. It saves the records it knows
+have changed, so an edit made directly to a returned record is not saved.
+
+A custom backend needs only `save_records`, `load_records` and `clear`. Add
+`save_changes(changed, removed)` to store changes without a full save. Return
+`False` from it when a full save is due.
 
 The buffer keeps incoming and outgoing records separate from the Router's
 pending-delivery rows. These operations are useful when implementing a restart

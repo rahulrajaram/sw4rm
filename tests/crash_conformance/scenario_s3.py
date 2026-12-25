@@ -30,6 +30,7 @@ from harness import CrashHarness, read_child_line
 
 _CONFIRMED_ID = "s3-confirmed"
 _INTERRUPTED_ID = "s3-interrupted"
+_CONFIRMED_STAGE = 3  # FULFILLED
 _FILE_NAME = "s3-activity.json"
 
 
@@ -53,10 +54,12 @@ def _read_until(proc: subprocess.Popen, expected: str, timeout: float) -> str:
     raise RuntimeError(f"expected {expected!r}; observed {observed[-3:]!r}")
 
 
-def _writer_script(path: Path) -> str:
+def _writer_script(path: Path, target: str) -> str:
+    """Child that stops halfway through writing ``target``: the log or the snapshot."""
     return textwrap.dedent(
         f"""
         import builtins
+        from sw4rm import _activity_journal
         from sw4rm.activity_buffer import PersistentActivityBuffer
         from sw4rm.persistence import JSONFilePersistence
 
@@ -71,6 +74,8 @@ def _writer_script(path: Path) -> str:
             "payload": b"confirmed-before-kill",
             "producer_id": "s3-test",
         }})
+        buffer.flush()
+        buffer.ack({{"ack_for_message_id": "{_CONFIRMED_ID}", "ack_stage": {_CONFIRMED_STAGE}}})
         buffer.flush()
         print("CONFIRMED", flush=True)
         if input().strip() != "GO":
@@ -94,6 +99,16 @@ def _writer_script(path: Path) -> str:
                 input()
             return handle
 
+        def half_append(file, text, *, create):
+            with original_open(file, "a") as handle:
+                handle.write(text[: len(text) // 2])
+            print("BOUNDARY:" + str(file), flush=True)
+            input()
+
+        if {target!r} == "log":
+            _activity_journal.append_file = half_append
+        else:
+            persistence.save_changes = lambda changed, removed: False
         builtins.open = synchronized_open
         buffer.flush()
         print("UNEXPECTED-COMPLETE", flush=True)
@@ -114,6 +129,8 @@ def _reader_script(path: Path) -> str:
             raise SystemExit("confirmed record or order did not survive restart")
         if record.envelope["payload"] != b"confirmed-before-kill":
             raise SystemExit("confirmed payload did not survive restart")
+        if record.ack_stage != {_CONFIRMED_STAGE}:
+            raise SystemExit("confirmed ACK did not survive restart")
         if buffer.get({_INTERRUPTED_ID!r}) is not None:
             raise SystemExit("interrupted record became durable")
         print("RESTORED", flush=True)
@@ -123,10 +140,21 @@ def _reader_script(path: Path) -> str:
 
 def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
     """S3: SIGKILL during a write preserves the last confirmed buffer state."""
-    workdir = h.workdir
-    path = workdir / _FILE_NAME
-    writer_path = workdir / "s3_writer.py"
-    writer_path.write_text(_writer_script(path))
+    for target in ("log", "snapshot"):
+        status, detail = _kill_during_write(h.workdir, target)
+        if status != "pass":
+            return status, f"{target} write: {detail}"
+    return "pass", (
+        "confirmed activity-buffer records, ACK and order survived SIGKILL during a log "
+        "append and during a snapshot write"
+    )
+
+
+def _kill_during_write(workdir: Path, target: str) -> tuple[str, str]:
+    path = workdir / f"{target}-{_FILE_NAME}"
+    writer_path = workdir / f"s3_writer_{target}.py"
+    writer_path.write_text(_writer_script(path, target))
+    log_path = Path(f"{path}.journal")
 
     child = subprocess.Popen(
         [sys.executable, str(writer_path)],
@@ -137,12 +165,13 @@ def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
         stderr=subprocess.STDOUT,
         bufsize=0,
     )
-    baseline: bytes | None = None
+    baseline = baseline_log = b""
     try:
-        if _read_until(child, "CONFIRMED", 10.0) != "CONFIRMED":
+        if _read_until(child, "CONFIRMED", 60.0) != "CONFIRMED":
             return "fail", "writer did not confirm the baseline persistence write"
         try:
             baseline = path.read_bytes()
+            baseline_log = log_path.read_bytes()
             confirmed = json.loads(baseline)
         except (OSError, json.JSONDecodeError) as error:
             return "fail", f"writer confirmed unreadable baseline persistence: {error}"
@@ -153,8 +182,9 @@ def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
 
         child.stdin.write(b"GO\n")
         child.stdin.flush()
-        boundary = _read_until(child, "BOUNDARY:", 10.0)
-        expected_boundaries = {"BOUNDARY:" + str(path), "BOUNDARY:" + str(path.with_suffix('.tmp'))}
+        boundary = _read_until(child, "BOUNDARY:", 60.0)
+        targets = [log_path] if target == "log" else [path, path.with_suffix(".tmp")]
+        expected_boundaries = {f"BOUNDARY:{name}" for name in targets}
         if boundary not in expected_boundaries:
             return "fail", f"writer reached an unexpected boundary: {boundary}"
 
@@ -173,10 +203,15 @@ def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
 
     try:
         after_kill = path.read_bytes()
+        log_after_kill = log_path.read_bytes()
     except OSError as error:
         return "fail", f"confirmed persistence file disappeared after SIGKILL: {error}"
     if after_kill != baseline:
         return "fail", "confirmed persistence bytes changed during interrupted write"
+    if not log_after_kill.startswith(baseline_log):
+        return "fail", "confirmed log bytes changed during interrupted write"
+    if target == "log" and log_after_kill == baseline_log:
+        return "fail", "the interrupted append left nothing behind, so nothing was tested"
 
     reader = subprocess.run(
         [sys.executable, "-c", _reader_script(path)],
@@ -184,7 +219,7 @@ def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
         env=_child_env(),
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=60,
         check=False,
     )
     if reader.returncode != 0:
@@ -192,4 +227,4 @@ def scenario_s3_buffer_write_survives_kill(h: CrashHarness) -> tuple[str, str]:
         return "fail", "fresh interpreter could not restore confirmed state: " + (
             detail[-1] if detail else f"exit {reader.returncode}"
         )
-    return "pass", "confirmed activity-buffer bytes and order survived SIGKILL at write boundary"
+    return "pass", "confirmed state survived"

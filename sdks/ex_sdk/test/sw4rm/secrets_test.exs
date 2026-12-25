@@ -75,6 +75,21 @@ defmodule Sw4rm.SecretsTest do
       assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
     end
 
+    test "a damaged secret file is refused and left alone", %{path: path} do
+      Process.flag(:trap_exit, true)
+      File.write!(path, ~s([{"key":"k","val))
+      assert {:error, {:unusable_secrets_file, ^path, :corrupted}} =
+               FileBackend.start_link(file_path: path)
+
+      assert File.read!(path) == ~s([{"key":"k","val)
+    end
+
+    test "replacing the file leaves no temporary copy", %{path: path} do
+      {:ok, fb} = FileBackend.start_link(file_path: path)
+      FileBackend.set_secret(fb, "k", "v")
+      refute File.exists?(Path.rootname(path) <> ".tmp")
+    end
+
     test "existing permissive secret files are tightened on load", %{path: path} do
       File.write!(path, ~s([{"key":"k","value":"v"}]))
       File.chmod!(path, 0o644)

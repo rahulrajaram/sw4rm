@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, Tuple
 
+from ..._files import replace_file
 from ..errors import SecretBackendError, SecretNotFound, SecretPermissionError
 from ..types import Scope, SecretKey, SecretValue
 
@@ -63,21 +64,10 @@ class FileBackend:
             raise SecretBackendError("secrets file is corrupted; fix or delete it") from e
 
     def _safe_write(self, data: Dict[str, Dict[str, str]]) -> None:
-        tmp_fd, tmp_path = tempfile.mkstemp(dir=str(self._path.parent), prefix=".secrets.")
-        try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, self._path)
-            # Ensure perms after replace
-            self._enforce_file_perms()
-        finally:
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except Exception:
-                pass
+        # mkstemp creates the file with mode 0600.
+        fd, temp_path = tempfile.mkstemp(dir=self._path.parent, prefix=".secrets.")
+        os.close(fd)
+        replace_file(Path(temp_path), self._path, json.dumps(data, indent=2))
 
     def set(self, scope: Scope, key: SecretKey, value: SecretValue) -> None:
         data = self._load()

@@ -644,6 +644,7 @@ export class InMemoryPolicyStore implements PolicyStore {
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { replaceFile } from '../internal/files.js';
 
 /**
  * JSON file-based implementation of PolicyStore.
@@ -790,8 +791,7 @@ export class JsonFilePolicyStore implements PolicyStore {
     const filePath = this.getFilePath(policyId);
     const tempPath = `${filePath}.tmp.${Date.now()}`;
     const data = JSON.stringify(versions, null, 2);
-    await fsp.writeFile(tempPath, data, 'utf-8');
-    await fsp.rename(tempPath, filePath);
+    await replaceFile(tempPath, filePath, data);
   }
 
   async getPolicy(policyId: string): Promise<EffectivePolicy | null> {

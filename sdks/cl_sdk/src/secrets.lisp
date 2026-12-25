@@ -128,7 +128,11 @@
                         (value (cdr (assoc :value entry))))
                     (setf (gethash key (backend-cache backend)) value)))))
           (error (e)
-            (warn "Failed to load secrets from ~A: ~A" file-path e)))))))
+            ;; Going on with no secrets would erase the file on the next write.
+            (error 'secret-backend-error
+                   :backend backend
+                   :operation :load
+                   :reason (format nil "~A" e))))))))
 
 (defun save-secrets-to-file (backend)
   "Save secrets from cache to JSON file.
@@ -146,17 +150,12 @@
                        entries))
                (backend-cache backend))
 
-      ;; Write to file, then lock the permissions down to 0600 (R31): the
-      ;; stream is closed by then, so the chmod applies to the final inode.
+      ;; The new file gets mode 0600 before it holds any secret (R31).
       (handler-case
           (progn
             (ensure-directories-exist file-path)
-            (with-open-file (stream file-path
-                                   :direction :output
-                                   :if-exists :supersede
-                                   :if-does-not-exist :create)
-              (json:encode-json entries stream))
-            (%tighten-secret-permissions file-path))
+            (%atomic-json-write file-path entries
+                                :prepare #'%tighten-secret-permissions))
         (error (e)
           (error 'secret-backend-error
                  :backend backend

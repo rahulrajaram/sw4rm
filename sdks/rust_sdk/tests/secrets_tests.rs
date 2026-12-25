@@ -81,9 +81,11 @@ fn rename_failure_does_not_leak_secret_tmp_file() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let key = SecretKey::new("provider.example.api_key");
-    let result =
-        fb.set(&Scope::global(), &key, &SecretValue::new("secret").unwrap());
-    assert!(result.is_err(), "renaming a file over a directory must fail");
+    let result = fb.set(&Scope::global(), &key, &SecretValue::new("secret").unwrap());
+    assert!(
+        result.is_err(),
+        "renaming a file over a directory must fail"
+    );
     assert_eq!(
         std::fs::metadata(&path.with_extension("tmp")).is_ok(),
         false,
@@ -97,4 +99,36 @@ fn backend_selection_prefers_file_in_ci() {
     let (_b, name) = select_backend(Some(BackendMode::Auto)).expect("select backend");
     assert_eq!(name, "file");
     std::env::remove_var("CI");
+}
+
+#[test]
+fn damaged_file_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    let damaged = r#"{"global": {"api_key": "se"#;
+    std::fs::write(&path, damaged).unwrap();
+
+    let backend = FileBackend::new(Some(path.clone())).unwrap();
+    let key = SecretKey::new("other");
+    let value = SecretValue::new("v").unwrap();
+    assert!(backend.set(&Scope::global(), &key, &value).is_err());
+    assert!(backend.get(&Scope::global(), &key).is_err());
+    assert!(backend.list(None).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_file_is_private_even_after_an_interrupted_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    // Left behind by a crash, with permissions that others can read.
+    std::fs::write(dir.path().join("secrets.tmp"), "old").unwrap();
+
+    FileBackend::new(Some(path.clone())).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

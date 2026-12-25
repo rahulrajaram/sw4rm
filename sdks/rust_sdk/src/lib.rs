@@ -72,6 +72,7 @@
 pub mod ack_integration;
 pub mod acks;
 pub mod activity_buffer;
+mod activity_journal;
 pub mod audit;
 pub mod clients;
 pub mod config;

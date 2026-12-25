@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import os
 import base64
 from abc import ABC, abstractmethod
@@ -8,6 +9,8 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Protocol
 
+from sw4rm._activity_journal import ActivityJournal, new_generation
+from sw4rm._files import replace_file
 from sw4rm.exceptions import SW4RMError
 
 
@@ -84,6 +87,22 @@ def _decode_envelope(envelope: Any) -> Any:
     return decoded
 
 
+def _encode_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Return ``record`` as it is stored in JSON."""
+    return {**record, "envelope": _encode_envelope(record["envelope"])}
+
+
+def _decode_record(record: Any) -> Dict[str, Any]:
+    """Validate one stored record and restore its byte fields."""
+    if not isinstance(record, dict):
+        raise ValueError("activity record must be an object")
+    if not {"message_id", "direction", "envelope"}.issubset(record):
+        raise ValueError(f"record {record.get('message_id')!r} is missing required fields")
+    if not isinstance(record["message_id"], str):
+        raise ValueError("record message_id must be a string")
+    return {**record, "envelope": _decode_envelope(record["envelope"])}
+
+
 def _validated_snapshot(data: Any) -> tuple[Dict[str, Dict[str, Any]], List[str]]:
     """Validate and decode an activity-buffer snapshot without dropping data."""
     if not isinstance(data, dict):
@@ -102,15 +121,11 @@ def _validated_snapshot(data: Any) -> tuple[Dict[str, Dict[str, Any]], List[str]
 
     decoded_records: Dict[str, Dict[str, Any]] = {}
     for message_id, record in records.items():
-        if not isinstance(message_id, str) or not isinstance(record, dict):
+        if not isinstance(message_id, str):
             raise ValueError("snapshot records must map string IDs to objects")
-        required = {"message_id", "direction", "envelope"}
-        if not required.issubset(record):
-            raise ValueError(f"record {message_id!r} is missing required fields")
-        if record["message_id"] != message_id:
+        decoded = _decode_record(record)
+        if decoded["message_id"] != message_id:
             raise ValueError(f"record key {message_id!r} does not match message_id")
-        decoded = record.copy()
-        decoded["envelope"] = _decode_envelope(decoded["envelope"])
         decoded_records[message_id] = decoded
 
     if set(order) != set(decoded_records):
@@ -119,7 +134,15 @@ def _validated_snapshot(data: Any) -> tuple[Dict[str, Dict[str, Any]], List[str]
 
 
 class PersistenceBackend(Protocol):
-    """Interface for activity buffer persistence backends."""
+    """Interface for activity buffer persistence backends.
+
+    A backend can also define
+    ``save_changes(changed: List[Dict[str, Any]], removed: List[str]) -> bool``
+    to store only what changed since the last save. ``removed`` applies first.
+    A changed record keeps its place in the order unless it was also removed; a
+    new one goes last. Returning False, or not defining the method, makes the
+    buffer call ``save_records`` with everything instead.
+    """
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
         """Save activity records and their ordering."""
@@ -135,43 +158,43 @@ class PersistenceBackend(Protocol):
 
 
 class JSONFilePersistence:
-    """JSON file-based persistence for activity buffer."""
+    """JSON file-based persistence for activity buffer.
+
+    ``file_path`` holds a full snapshot. Later changes are added to
+    ``<file_path>.journal``, so saving an ACK writes one record rather than all
+    of them. Once that log is as large as the snapshot, the next save writes a
+    new snapshot. Move or copy the two files together.
+    """
 
     def __init__(self, file_path: str = "sw4rm_activity.json"):
         self.file_path = Path(file_path)
+        self._journal = ActivityJournal(Path(f"{self.file_path}.journal"))
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
         """Save records to JSON file with fsync-durable atomic write."""
-        serializable_records = {
-            message_id: {**record, "envelope": _encode_envelope(record["envelope"])}
-            for message_id, record in records.items()
-        }
-        
+        generation = new_generation()
         data = {
-            "records": serializable_records,
+            "records": {mid: _encode_record(record) for mid, record in records.items()},
             "order": order,
-            "version": "1.0"
+            "version": "1.0",
+            "generation": generation,
         }
         _validated_snapshot(data)
-        
-        # Durable atomic write: write temp -> fsync file -> rename -> fsync dir.
-        temp_path = self.file_path.with_suffix('.tmp')
-        try:
-            with open(temp_path, 'w') as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            temp_path.rename(self.file_path)
-            # fsync the directory so the rename itself survives a crash.
-            dir_fd = os.open(str(self.file_path.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except Exception:
-            if temp_path.exists():
-                temp_path.unlink()
-            raise
+        text = json.dumps(data, indent=2)
+
+        self._journal.stop()
+        replace_file(self.file_path.with_suffix('.tmp'), self.file_path, text)
+        self._journal.clear()
+        self._journal.start(generation, len(text))
+
+    def save_changes(self, changed: List[Dict[str, Any]], removed: List[str]) -> bool:
+        """Durably log the changes. Returns False if a full save is due."""
+        put = [_encode_record(record) for record in changed]
+        for record in put:
+            _decode_record(record)
+        if not self.file_path.exists():
+            return False
+        return self._journal.append({"remove": removed, "put": put})
 
     def load_records(self) -> tuple[Dict[str, Dict[str, Any]], List[str]]:
         """Load records from JSON file.
@@ -184,23 +207,27 @@ class JSONFilePersistence:
             return {}, []
 
         try:
-            with open(self.file_path) as f:
-                data = json.load(f)
-            
-            return _validated_snapshot(data)
+            text = self.file_path.read_text(encoding="utf-8")
+            data = json.loads(text)
+            records, order = _validated_snapshot(data)
+            ordered = {message_id: records[message_id] for message_id in order}
+            for entry in self._journal.replay(data.get("generation"), len(text)):
+                for message_id in entry["remove"]:
+                    ordered.pop(message_id, None)
+                for stored in entry["put"]:
+                    record = _decode_record(stored)
+                    ordered[record["message_id"]] = record
+            return ordered, list(ordered)
         except (ValueError, TypeError, KeyError, OSError) as e:
+            self._journal.stop()
             raise ActivityBufferLoadError(
                 f"Activity buffer persistence file is corrupted: {self.file_path}: {e}"
             ) from e
 
     def clear(self) -> None:
-        """Remove the persistence file."""
-        if self.file_path.exists():
-            self.file_path.unlink()
-
-
-# SQLitePersistence below is fully implemented (WAL, synchronous=FULL) but not yet
-# wired as the default backend; JSONFilePersistence remains the default.
+        """Remove the snapshot, then the log that extends it."""
+        self.file_path.unlink(missing_ok=True)
+        self._journal.clear()
 
 
 @dataclass
@@ -228,12 +255,13 @@ class PersistentActivityRecord:
     def from_dict(cls, data: Dict[str, Any]) -> PersistentActivityRecord:
         """Create from dictionary."""
         return cls(**data)
+
+
 class SQLitePersistence:
     """SQLite-backed persistence for activity buffer.
 
     Stores one row per activity record, preserving insertion order via an
-    auto-increment sequence. This implementation snapshots the full dataset
-    on save (delete + bulk insert), which is acceptable for low write rates.
+    auto-increment sequence. Saving changes touches only the changed rows.
 
     Schema:
       activity_records(
@@ -250,11 +278,22 @@ class SQLitePersistence:
 
     def __init__(self, db_path: str = "sw4rm_activity.sqlite3") -> None:
         self.db_path = db_path
+        # Opening and closing the database costs more disk syncs than a commit,
+        # so saves share one connection.
+        self._writer = None
+        self._writer_lock = threading.Lock()
         self._ensure_db()
+
+    def close(self) -> None:
+        """Close the connection that saves use. The next save opens a new one."""
+        with self._writer_lock:
+            writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.close()
 
     def _connect(self):
         import sqlite3  # Local import to avoid hard dependency where unavailable
-        con = sqlite3.connect(self.db_path)
+        con = sqlite3.connect(self.db_path, check_same_thread=False)
         # Safer defaults for durability and responsiveness in low-throughput use
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=FULL;")
@@ -287,44 +326,60 @@ class SQLitePersistence:
             con.close()
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
-        """Persist the provided snapshot using a simple replace-all approach.
-
-        For low write rates this favors simplicity and correctness. Order is
-        preserved by inserting rows following the provided order list.
-        """
-        encoded_records = {
-            message_id: {**record, "envelope": _encode_envelope(record["envelope"])}
-            for message_id, record in records.items()
-        }
+        """Replace everything stored with ``records``, inserted in ``order``."""
+        encoded_records = {mid: _encode_record(record) for mid, record in records.items()}
         _validated_snapshot({"records": encoded_records, "order": order})
-        con = self._connect()
-        try:
-            cur = con.cursor()
-            cur.execute("BEGIN IMMEDIATE;")
-            cur.execute("DELETE FROM activity_records;")
+        self._write("DELETE FROM activity_records;", [()], [encoded_records[mid] for mid in order])
 
-            for mid in order:
-                rec = encoded_records[mid]
-                cur.execute(
+    def save_changes(self, changed: List[Dict[str, Any]], removed: List[str]) -> bool:
+        """Store only the changed and removed rows, in one transaction."""
+        encoded = [_encode_record(record) for record in changed]
+        for record in encoded:
+            _decode_record(record)
+        self._write(
+            "DELETE FROM activity_records WHERE message_id = ?;",
+            [(message_id,) for message_id in removed],
+            encoded,
+        )
+        return True
+
+    def _write(self, delete: str, delete_rows: List[tuple], encoded: List[Dict[str, Any]]) -> None:
+        """Run ``delete`` for each row, then insert or update ``encoded`` records."""
+        with self._writer_lock:
+            if self._writer is None:
+                self._writer = self._connect()
+            con = self._writer
+            with con:  # commits, or rolls back if anything below fails
+                cur = con.cursor()
+                cur.execute("BEGIN IMMEDIATE;")
+                cur.executemany(delete, delete_rows)
+                cur.executemany(
                     """
                     INSERT INTO activity_records (
                         message_id, ts_ms, direction, envelope_json,
                         ack_stage, error_code, ack_note
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(message_id) DO UPDATE SET
+                        ts_ms = excluded.ts_ms,
+                        direction = excluded.direction,
+                        envelope_json = excluded.envelope_json,
+                        ack_stage = excluded.ack_stage,
+                        error_code = excluded.error_code,
+                        ack_note = excluded.ack_note;
                     """,
-                    (
-                        str(rec.get("message_id", mid)),
-                        int(rec.get("ts_ms", 0)),
-                        str(rec.get("direction", "")),
-                        json.dumps(rec.get("envelope", {})),
-                        int(rec.get("ack_stage", 0)),
-                        int(rec.get("error_code", 0)),
-                        str(rec.get("ack_note", "")),
-                    ),
+                    [
+                        (
+                            str(rec["message_id"]),
+                            int(rec.get("ts_ms", 0)),
+                            str(rec["direction"]),
+                            json.dumps(rec["envelope"]),
+                            int(rec.get("ack_stage", 0)),
+                            int(rec.get("error_code", 0)),
+                            str(rec.get("ack_note", "")),
+                        )
+                        for rec in encoded
+                    ],
                 )
-            con.commit()
-        finally:
-            con.close()
 
     def load_records(self) -> tuple[Dict[str, Dict[str, Any]], List[str]]:
         """Load records ordered by insertion sequence."""

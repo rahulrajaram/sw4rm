@@ -184,8 +184,33 @@ struct PersistentActivityBufferInner {
     order: Vec<String>,
     max_items: usize,
     persistence: Box<dyn PersistenceBackend>,
-    dirty: bool,
+    /// What the next save has to store.
+    unsaved: Unsaved,
     evict_finished: bool,
+}
+
+/// Changes since the last save. `changed` lists IDs in the order to store them.
+#[derive(Default)]
+struct Unsaved {
+    changed: Vec<String>,
+    /// The same IDs as `changed`, to look one up without a scan.
+    pending: HashSet<String>,
+    removed: HashSet<String>,
+}
+
+impl Unsaved {
+    fn change(&mut self, id: &str) {
+        if self.pending.insert(id.to_string()) {
+            self.changed.push(id.to_string());
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if self.pending.remove(id) {
+            self.changed.retain(|changed| changed != id);
+        }
+        self.removed.insert(id.to_string());
+    }
 }
 
 /// Whether an ACK stage is final, so the record needs no further ACK activity.
@@ -205,7 +230,7 @@ impl PersistentActivityBuffer {
             order: Vec::new(),
             max_items,
             persistence,
-            dirty: false,
+            unsaved: Unsaved::default(),
             evict_finished: false,
         };
 
@@ -259,8 +284,8 @@ impl PersistentActivityBuffer {
         let record =
             PersistentActivityRecord::new(message_id.clone(), direction.to_string(), envelope);
         inner.by_id.insert(message_id.clone(), record.clone());
+        inner.unsaved.change(&message_id);
         inner.order.push(message_id);
-        inner.dirty = true;
 
         Ok(record)
     }
@@ -296,11 +321,7 @@ impl PersistentActivityBuffer {
 
             record.ack(stage, error_code, note);
             let result = record.clone();
-
-            // Release the mutable borrow before accessing inner.dirty
-            let _ = record;
-            inner.dirty = true;
-
+            inner.unsaved.change(&target);
             Ok(Some(result))
         } else {
             Ok(None)
@@ -381,7 +402,7 @@ impl PersistentActivityBuffer {
         inner.by_id.clear();
         inner.order.clear();
         inner.persistence.clear()?;
-        inner.dirty = false;
+        inner.unsaved = Unsaved::default();
         Ok(())
     }
 
@@ -417,6 +438,7 @@ impl PersistentActivityBufferInner {
     fn make_room_for(&mut self, message_id: &str) -> Result<()> {
         if self.by_id.contains_key(message_id) {
             self.order.retain(|id| id != message_id);
+            self.unsaved.remove(message_id);
             return Ok(());
         }
         while self.order.len() >= self.max_items {
@@ -442,19 +464,28 @@ impl PersistentActivityBufferInner {
         };
         let id = self.order.remove(index);
         self.by_id.remove(&id);
-        self.dirty = true;
+        self.unsaved.remove(&id);
         tracing::debug!("Dropped finished activity record {} to make room", id);
         true
     }
 
     fn save_to_persistence(&mut self) -> Result<()> {
-        if !self.dirty {
+        if self.unsaved.changed.is_empty() && self.unsaved.removed.is_empty() {
             return Ok(());
         }
 
-        self.persistence
-            .save_records(self.by_id.clone(), self.order.clone())?;
-        self.dirty = false;
+        let changed: Vec<_> = self
+            .unsaved
+            .changed
+            .iter()
+            .filter_map(|id| self.by_id.get(id))
+            .collect();
+        let removed: Vec<_> = self.unsaved.removed.iter().cloned().collect();
+        if !self.persistence.save_changes(&changed, &removed)? {
+            self.persistence
+                .save_records(self.by_id.clone(), self.order.clone())?;
+        }
+        self.unsaved = Unsaved::default();
         Ok(())
     }
 }

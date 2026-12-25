@@ -506,12 +506,7 @@ impl JsonFilePolicyStore {
 
         let content = serde_json::to_string_pretty(&stored).map_err(Error::Serialization)?;
 
-        // Atomic write: write to temp file, then rename
-        let temp_file = policy_file.with_extension("tmp");
-        fs::write(&temp_file, content).map_err(Error::Io)?;
-        fs::rename(temp_file, policy_file).map_err(Error::Io)?;
-
-        Ok(())
+        crate::persistence::replace_file(&policy_file, &content, false).map_err(Error::Io)
     }
 }
 
