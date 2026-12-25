@@ -232,7 +232,8 @@ def reference_services(work: Path, names: tuple[str, ...] = ("registry", "router
                 process.kill()
 
 
-def send_message() -> None:
+def send_message(agent: str) -> None:
+    import json
     import grpc
     from sw4rm import constants
     from sw4rm.clients.router import RouterClient
@@ -240,21 +241,24 @@ def send_message() -> None:
     with grpc.insecure_channel(f"127.0.0.1:{PORTS['router']}") as channel:
         RouterClient(channel).send_message(build_envelope(
             producer_id="installed-package-test", message_type=constants.DATA,
-            content_type="text/plain", payload=MESSAGE.encode()))
+            content_type="application/json",
+            payload=json.dumps({"to": agent, "text": MESSAGE}).encode()))
 
 
 def check_example(command: list[str], project: Path, work: Path, timeout: float) -> str:
     """Run the example against fresh services and return what it proved."""
     printed = work / "example.log"
-    with reference_services(work) as services, printed.open("w") as output:
+    with reference_services(work, ("registry", "router", "scheduler")) as services, printed.open("w") as output:
         process = subprocess.Popen(command, cwd=project, stdout=output, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL, start_new_session=True)
         try:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 ended = process.poll()
-                log = services.read_text()
-                reached = "Registered agent" in log or re.search(r"Message \S+ delivered", log)
+                # The scheduler is an agent too, and not what this looks for.
+                log = "\n".join(line for line in services.read_text().splitlines() if "scheduler" not in line)
+                streams = re.findall(r"Starting message stream for agent: (\S+)", log)
+                reached = streams or "Registered agent" in log or re.search(r"Message \S+ delivered", log)
                 if ended:
                     raise TestFailure(f"the example ended with status {ended}:\n{printed.read_text()}")
                 if ended == 0:
@@ -263,8 +267,8 @@ def check_example(command: list[str], project: Path, work: Path, timeout: float)
                     return "ended with status 0"
                 if MESSAGE in printed.read_text(errors="replace"):
                     return "received and printed a message"
-                if reached:
-                    send_message()
+                if streams:
+                    send_message(streams[-1])
                 time.sleep(1)
             raise TestFailure(f"the example did nothing within {timeout:.0f} s:\n{printed.read_text()}\n"
                               f"services:\n{services.read_text()[-3000:]}")

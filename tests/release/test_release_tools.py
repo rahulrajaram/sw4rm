@@ -15,7 +15,7 @@ import check_python_artifact  # noqa: E402
 import release  # noqa: E402
 import release_all  # noqa: E402
 import release_notes  # noqa: E402
-from installed_package_test import TestFailure as PackageFailure, first_example, rust_manifest  # noqa: E402
+from installed_package_test import SDKS, TestFailure as PackageFailure, first_example, rust_manifest  # noqa: E402
 from release_contract import CARRIERS, RELEASE_TAGS, bump, tag_errors  # noqa: E402
 
 WORKFLOWS = ROOT / ".github/workflows"
@@ -220,6 +220,12 @@ def test_the_package_test_takes_the_example_and_dependencies_from_the_readme():
     assert 'sw4rm-sdk = { path = "/crate" }' in manifest and 'tokio = "1"' in manifest
     with pytest.raises(PackageFailure):
         first_example("# No example", ("rust",))
+
+
+@pytest.mark.parametrize("sdk", SDKS)
+def test_each_readme_has_a_first_example(sdk):
+    readme = (ROOT / "sdks" / SDKS[sdk].directory / "README.md").read_text()
+    assert "agent" in first_example(readme, SDKS[sdk].languages)
 
 
 def test_the_secret_scan_does_not_claim_a_pass_without_a_scanner(checkout, monkeypatch, capsys):

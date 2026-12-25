@@ -40,6 +40,7 @@ representations, portable idempotency, local-only helpers and verification.
 This consumer handles its messages one by one, opens a new stream when the router
 restarts, and ends cleanly on Ctrl-C:
 
+<!-- first-example -->
 ```lisp
 (ql:quickload '(:sw4rm-sdk :cl-json))
 (use-package :sw4rm-sdk)

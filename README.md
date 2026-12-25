@@ -41,6 +41,8 @@ passing test counts are reported by CI rather than copied into this README.
 
 ## Installation
 
+Until 0.7.0 is published, these commands install 0.6.0.
+
 ```bash
 pip install sw4rm-sdk          # Python
 npm install @sw4rm/js-sdk      # JavaScript/TypeScript

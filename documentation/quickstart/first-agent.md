@@ -19,7 +19,11 @@ bash start_services.sh --local
 ```
 
 `master` is the development version. If you installed a released package, check
-out the tag of the same version first, `git checkout py-vX.Y.Z`. `sw4rm-doctor --version` prints yours.
+out the tag of the same version first. `sw4rm-doctor --version` prints yours:
+
+```bash
+git checkout py-vX.Y.Z
+```
 
 Know this before you send anything that matters:
 

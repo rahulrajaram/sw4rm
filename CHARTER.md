@@ -24,6 +24,9 @@ implementations that people can use to build their own production systems.
   unless the operator chose that policy beforehand.
 - **Say what is missing.** A gap between the specification and an implementation is
   documented. It is not hidden, and not settled by quietly changing either side.
+- **SW4RM's own primitives come first.** Where SW4RM has a primitive, SDKs and services
+  use it. A2A and other outside standards are tools at the edge: a gateway translates
+  them to SW4RM, and they do not shape the protocol.
 - **The languages agree.** The same call means the same thing in every SDK.
 
 ## Not goals

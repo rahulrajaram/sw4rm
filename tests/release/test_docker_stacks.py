@@ -332,7 +332,9 @@ def test_helm_scheduler_finds_the_other_services():
     if shutil.which('helm') is None:
         pytest.skip('helm is not installed')
     rendered = subprocess.run(
-        ['helm', 'template', 'demo', str(HELM_CHART)], capture_output=True, text=True, check=True,
+        ['helm', 'template', 'demo', str(HELM_CHART),
+         *(f'--set=services.{name}.repository=example.invalid/{name}' for name in ('registry', 'router', 'scheduler'))],
+        capture_output=True, text=True, check=True,
     ).stdout
     resources = [item for item in yaml.safe_load_all(rendered) if item]
     names = {item['metadata']['name'] for item in resources if item['kind'] == 'Service'}
