@@ -345,6 +345,7 @@ impl PersistentWorktreeState {
 
     /// Unbind from current worktree with policy validation (Any -> UNBOUND).
     pub fn unbind(&mut self) -> Result<bool> {
+        self.check_ttl_expiry();
         let binding = match &self.binding {
             Some(binding) => binding.clone(),
             None => return Ok(true), // Already unbound
@@ -672,5 +673,34 @@ mod tests {
         assert_eq!(place(&state), ("BOUND_HOME", Some("home")));
         assert_eq!(state.status()["worktree_id"], "home");
         assert!(state.check_ttl_expiry() && !state.check_ttl_expiry());
+    }
+
+    /// Lets go of the home worktree only.
+    struct OnlyHome;
+
+    impl WorktreePolicyHook for OnlyHome {
+        fn before_bind(&self, _: &str, _: &str, _: Option<&WorktreeBinding>) -> bool {
+            true
+        }
+        fn after_bind(&self, _: &WorktreeBinding) {}
+        fn before_unbind(&self, binding: &WorktreeBinding) -> bool {
+            binding.worktree_id == "home"
+        }
+        fn after_unbind(&self, _: &WorktreeBinding) {}
+        fn on_bind_error(&self, _: &str, _: &str, _: &Error) {}
+    }
+
+    #[test]
+    fn unbinding_after_a_switch_has_ended_lets_go_of_the_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonWorktreePersistence::new(dir.path().join("worktree.json"));
+        let policy = Box::new(OnlyHome);
+        let mut state = PersistentWorktreeState::new(Some(Box::new(file)), Some(policy)).unwrap();
+        state.bind("r".into(), "home".into(), None).unwrap();
+        assert!(state.request_switch("r".into(), "other".into()));
+        assert!(state.approve_switch(600_000));
+        assert!(!state.unbind().unwrap());
+        state.switch_ttl_ms = Some(0);
+        assert!(state.unbind().unwrap());
     }
 }
