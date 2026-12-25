@@ -16,7 +16,6 @@ import logging
 import os
 import signal
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import grpc
@@ -465,19 +464,17 @@ def main():
     )
 
     # Block until interrupted
-    stop = False
+    stop = threading.Event()
 
     def handle_signal(signum, frame):
-        nonlocal stop
         logger.info("Shutting down A2A gateway...")
         http_server.shutdown()
-        stop = True
+        stop.set()
 
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    while not stop:
-        time.sleep(1)
+    stop.wait()
 
 
 if __name__ == "__main__":

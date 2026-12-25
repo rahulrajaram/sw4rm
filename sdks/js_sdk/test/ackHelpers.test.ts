@@ -31,6 +31,47 @@ describe('sendMessageWithAck', () => {
     expect(ack.get('mid')?.stage).toBe(AckStage.RECEIVED);
   });
 
+  it('does not miss an ACK that arrives before the router replies', async () => {
+    const stream = makeStream() as any;
+    const router = {
+      async sendMessage() {
+        stream.emit('data', { msg: { ack_for_message_id: 'mid', ack_stage: AckStage.RECEIVED } });
+      },
+    } as any;
+    const ack = new ACKLifecycleManager();
+    const env: any = { message_id: 'mid', correlation_id: 'c' };
+    await sendMessageWithAck(router, stream, env, ack, extractor, { receivedTimeoutMs: 30 });
+    expect(ack.get('mid')?.stage).toBe(AckStage.RECEIVED);
+  });
+
+  it('waits without polling and notices a stage set elsewhere', async () => {
+    vi.useFakeTimers();
+    try {
+      const stream = makeStream() as any;
+      const ack = new ACKLifecycleManager();
+      const env: any = { message_id: 'mid', correlation_id: 'c' };
+      const sent = sendMessageWithAck(new StubRouter() as any, stream, env, ack, extractor);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(1); // Only the timeout.
+      ack.mark('mid', AckStage.FULFILLED);
+      await sent;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(stream.listenerCount('data') + stream.listenerCount('error')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops listening when the send fails', async () => {
+    const stream = makeStream() as any;
+    const router = { sendMessage: () => Promise.reject(new Error('refused')) } as any;
+    const env: any = { message_id: 'mid', correlation_id: 'c' };
+    await expect(
+      sendMessageWithAck(router, stream, env, new ACKLifecycleManager(), extractor),
+    ).rejects.toThrow('refused');
+    expect(stream.listenerCount('data') + stream.listenerCount('error')).toBe(0);
+  });
+
   it('times out if no ACK arrives', async () => {
     const router = new StubRouter() as any;
     const stream = makeStream();

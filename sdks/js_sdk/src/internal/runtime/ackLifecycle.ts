@@ -42,6 +42,7 @@ export class ACKLifecycleManager {
   // Ordered from least to most recently updated.
   private acks = new Map<string, AckState>();
   private readonly maxEntries: number;
+  private readonly listeners = new Map<string, Set<() => void>>();
 
   constructor(opts?: ACKLifecycleOptions) {
     this.maxEntries = opts?.maxEntries ?? 10000;
@@ -56,6 +57,17 @@ export class ACKLifecycleManager {
       this.dropOne();
     }
     this.acks.set(state.messageId, state);
+    for (const listener of [...(this.listeners.get(state.messageId) ?? [])]) listener();
+  }
+
+  /** Call `listener` whenever this message's state is set. Returns an unsubscribe function. */
+  onUpdate(messageId: string, listener: () => void): () => void {
+    const listeners = this.listeners.get(messageId) ?? new Set();
+    this.listeners.set(messageId, listeners.add(listener));
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.listeners.delete(messageId);
+    };
   }
 
   private dropOne(): void {

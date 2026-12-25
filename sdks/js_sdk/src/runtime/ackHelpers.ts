@@ -34,39 +34,40 @@ export async function sendMessageWithAck(
     }
   };
 
-  // Send message first, then set up listeners for ACK
-  await router.sendMessage(envelope);
-
-  return new Promise<void>((resolve, reject) => {
-    const timeout: NodeJS.Timeout = setTimeout(() => {
-      ackLifecycle.mark(envelope.message_id, AckStage.TIMED_OUT, 'received_timeout');
-      cleanup();
-      reject(new Error('ACK RECEIVED timeout exceeded'));
-    }, receivedTimeoutMs);
-
-    const cleanup = () => {
-      clearTimeout(timeout);
-      clearInterval(checkInterval);
-      inboundStream.removeListener('data', onData);
-      inboundStream.removeListener('error', onErr);
-    };
-
-    const onErr = (err: unknown) => {
-      cleanup();
-      reject(err);
-    };
-
-    inboundStream.on('data', onData);
-    inboundStream.on('error', onErr);
-
-    // Resolve when stage advances to at least RECEIVED; caller may await further stages separately
-    const checkInterval = setInterval(() => {
-      const state = ackLifecycle.get(envelope.message_id);
-      if (!state) return;
-      if (state.stage === AckStage.RECEIVED || state.stage === AckStage.READ || state.stage === AckStage.FULFILLED) {
-        cleanup();
-        resolve();
-      }
-    }, 25);
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const received = new Promise<void>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
   });
+  // The stream can fail while the message is still being sent.
+  received.catch(() => undefined);
+
+  // Resolve when stage advances to at least RECEIVED; caller may await further stages separately
+  const checkStage = () => {
+    const stage = ackLifecycle.get(envelope.message_id)?.stage;
+    if (stage === AckStage.RECEIVED || stage === AckStage.READ || stage === AckStage.FULFILLED) {
+      resolve();
+    }
+  };
+
+  // Listen before sending: the ACK can arrive before the router's own reply.
+  const unsubscribe = ackLifecycle.onUpdate(envelope.message_id, checkStage);
+  inboundStream.on('data', onData);
+  inboundStream.on('error', reject);
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await router.sendMessage(envelope);
+    checkStage();
+    timeout = setTimeout(() => {
+      reject(new Error('ACK RECEIVED timeout exceeded'));
+      ackLifecycle.mark(envelope.message_id, AckStage.TIMED_OUT, 'received_timeout');
+    }, receivedTimeoutMs);
+    await received;
+  } finally {
+    clearTimeout(timeout);
+    unsubscribe();
+    inboundStream.removeListener('data', onData);
+    inboundStream.removeListener('error', reject);
+  }
 }

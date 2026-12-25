@@ -149,7 +149,11 @@ impl AckLifecycleManager {
             self.update_received(update, accepted, &reason)?;
         }
         if record_outcome || received_update.is_some() {
-            self.buffer.flush()?;
+            // Saving waits for the disk, so keep it off the async threads.
+            let buffer = Arc::clone(&self.buffer);
+            tokio::task::spawn_blocking(move || buffer.flush())
+                .await
+                .map_err(|e| Error::Internal(format!("Saving activity failed: {e}")))??;
         }
 
         Ok(SendResult {

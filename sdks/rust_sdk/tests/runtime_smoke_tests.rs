@@ -4,8 +4,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Status};
 
-#[derive(Debug, Default)]
-struct MockRegistryService;
+/// Records which connection each heartbeat arrived on.
+#[derive(Debug, Clone, Default)]
+struct MockRegistryService {
+    heartbeats: std::sync::Arc<std::sync::Mutex<Vec<std::net::SocketAddr>>>,
+}
 
 #[tonic::async_trait]
 impl sw4rm::registry::registry_service_server::RegistryService for MockRegistryService {
@@ -20,8 +23,10 @@ impl sw4rm::registry::registry_service_server::RegistryService for MockRegistryS
     }
     async fn heartbeat(
         &self,
-        _request: Request<sw4rm::registry::HeartbeatRequest>,
+        request: Request<sw4rm::registry::HeartbeatRequest>,
     ) -> std::result::Result<Response<sw4rm::registry::HeartbeatResponse>, Status> {
+        let connection = request.remote_addr().unwrap();
+        self.heartbeats.lock().unwrap().push(connection);
         Ok(Response::new(sw4rm::registry::HeartbeatResponse {
             ok: true,
         }))
@@ -121,6 +126,7 @@ impl sw4rm::router::router_service_server::RouterService for MockRouterService {
 
 struct MockServer {
     addr: std::net::SocketAddr,
+    registry: MockRegistryService,
     router: MockRouterService,
 }
 
@@ -131,11 +137,13 @@ impl MockServer {
         let addr = listener.local_addr().unwrap();
         let router = MockRouterService::default();
         let router_clone = router.clone();
+        let registry = MockRegistryService::default();
+        let registry_clone = registry.clone();
         tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(
                     sw4rm::registry::registry_service_server::RegistryServiceServer::new(
-                        MockRegistryService,
+                        registry_clone,
                     ),
                 )
                 .add_service(
@@ -145,7 +153,11 @@ impl MockServer {
                 .await
                 .unwrap();
         });
-        Self { addr, router }
+        Self {
+            addr,
+            registry,
+            router,
+        }
     }
     fn endpoint(&self) -> String {
         format!("http://{}", self.addr)
@@ -401,4 +413,40 @@ async fn runtime_does_not_acknowledge_acks() {
     assert_eq!(msgs.load(SeqCst), 0, "ACKs must not reach on_message");
     assert_eq!(acks.load(SeqCst), 2);
     rt_handle.abort();
+}
+
+#[tokio::test]
+async fn heartbeats_share_one_connection() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let endpoints = Endpoints {
+        registry: server.endpoint(),
+        router: server.endpoint(),
+        scheduler: server.endpoint(),
+        ..Endpoints::default()
+    };
+    let mut config =
+        AgentConfig::new("live-agent".to_string(), "Live".to_string()).with_endpoints(endpoints);
+    config.heartbeat_interval_ms = 10;
+    let agent = SmokeAgent {
+        config: config.clone(),
+        preemption: PreemptionManager::new(),
+        msgs: Default::default(),
+        acks: Default::default(),
+    };
+    let mut runtime =
+        AgentRuntime::new(config).with_activity_file(state_dir.path().join("agent.json"));
+    let rt_handle = tokio::spawn(async move {
+        if let Err(error) = runtime.run(agent).await {
+            eprintln!("agent runtime exited early: {error}");
+        }
+    });
+
+    let heartbeats = server.registry.heartbeats.clone();
+    wait_until("five heartbeats", || heartbeats.lock().unwrap().len() >= 5).await;
+    rt_handle.abort();
+
+    let connections: std::collections::HashSet<_> =
+        heartbeats.lock().unwrap().iter().copied().collect();
+    assert_eq!(connections.len(), 1);
 }

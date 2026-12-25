@@ -257,21 +257,31 @@ impl AgentRuntime {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
 
+            // The connection is kept, and it reconnects by itself after a failure.
+            let mut connected = None;
+
             loop {
                 interval.tick().await;
 
-                if let Ok(mut client) = RegistryClient::new(&registry_endpoint).await {
-                    let health = BTreeMap::from([
-                        ("status".to_string(), "healthy".to_string()),
-                        ("timestamp".to_string(), crate::types::now_hlc_stub()),
-                    ]);
-
-                    if let Err(e) = client
-                        .heartbeat(&agent_id, AgentState::Running, Some(health))
-                        .await
-                    {
-                        tracing::warn!("Heartbeat failed: {}", e);
-                    }
+                let client = match &mut connected {
+                    Some(client) => client,
+                    None => match RegistryClient::new(&registry_endpoint).await {
+                        Ok(client) => connected.insert(client),
+                        Err(e) => {
+                            tracing::warn!("Heartbeat failed: {}", e);
+                            continue;
+                        }
+                    },
+                };
+                let health = BTreeMap::from([
+                    ("status".to_string(), "healthy".to_string()),
+                    ("timestamp".to_string(), crate::types::now_hlc_stub()),
+                ]);
+                if let Err(e) = client
+                    .heartbeat(&agent_id, AgentState::Running, Some(health))
+                    .await
+                {
+                    tracing::warn!("Heartbeat failed: {}", e);
                 }
             }
         })
