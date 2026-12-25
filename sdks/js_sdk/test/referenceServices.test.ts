@@ -190,12 +190,14 @@ function routerRules(router: (env?: Record<string, string>) => Promise<Service>)
     const { address } = await router();
     const sender = await subscribe(address, 'sender');
     const receiver = await subscribe(address, 'receiver');
+    const acks: Promise<unknown>[] = [];
     receiver.stream.on('data', ({ msg }: StreamItem) => {
-      void receiver.client.sendMessage(ackFor(msg.message_id, 'receiver', AckStage.REJECTED));
+      acks.push(receiver.client.sendMessage(ackFor(msg.message_id, 'receiver', AckStage.REJECTED)));
     });
     const state = await sendMessageWithAck(
       sender.client, sender.stream, message('sender'), new ACKLifecycleManager(), undefined, { receivedTimeoutMs: 30_000 });
     expect(state.stage).toBe(AckStage.REJECTED);
+    await Promise.all(acks); // The router stops when the test ends.
   });
 
   it('delivers again what was not acknowledged, and nothing that was', async () => {

@@ -112,10 +112,11 @@ describe.each(['echoAgent', 'advancedAgent'])('%s', (name) => {
     const probe = new RouterClient({ address: router });
     const agents = new RegistryClient({ address: registry });
     const answers: string[] = [];
+    const acks: Promise<unknown>[] = [];
     const stream = probe.streamIncoming('probe').on('error', () => undefined);
     stream.on('data', (item) => {
       if (item.msg.producer_id === id) answers.push(item.msg.correlation_id);
-      void probe.ackStreamItem('probe', item);
+      acks.push(probe.ackStreamItem('probe', item));
     });
     await once(stream, 'metadata');
     const send = (to: string, correlation_id: string) => probe.sendMessage(buildEnvelope({
@@ -142,5 +143,6 @@ describe.each(['echoAgent', 'advancedAgent'])('%s', (name) => {
     expect(answers).toEqual(['mine']); // Nor did it answer again later.
     again.cancel();
     stream.cancel();
+    await Promise.all(acks);
   }, 60_000);
 });
