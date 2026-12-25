@@ -168,9 +168,8 @@ export class BaseClient {
 
   protected async withRetryUnary<Res>(
     fn: () => Promise<Res>, methodName = 'unknown', mdForCtx?: grpc.Metadata, maxAttempts = this.retry.maxAttempts,
+    deadline = Date.now() + this.deadlineMs,
   ): Promise<Res> {
-    // Callers pass the same deadline to every attempt.
-    const deadline = Date.now() + this.deadlineMs;
     let attempt = 0;
     let backoff = this.retry.initialBackoffMs;
     for (;;) {

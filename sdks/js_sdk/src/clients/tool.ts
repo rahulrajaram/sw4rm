@@ -95,20 +95,22 @@ export class ToolClient extends BaseClient {
   /**
    * Run a tool and return its result.
    *
-   * `policy.timeout` limits each attempt, in place of the client's `deadlineMs`.
+   * `policy.timeout` limits each attempt, in place of the client's `deadlineMs`
+   * for all of them.
    * The tool runs once unless `policy.max_retries` allows more; then a lost
    * answer can make it run again. The provider applies the rest of the policy.
    */
   async call(call: ToolCall): Promise<ToolFrame> {
     this.ensureWorktreeIfNeeded(call);
     const meta = this.metadata();
-    const timeoutMs = durationToMs(call.policy?.timeout) || this.deadlineMs;
+    const timeoutMs = durationToMs(call.policy?.timeout);
+    const forAll = Date.now() + this.deadlineMs;
     return this.withRetryUnary(() => new Promise<ToolFrame>((resolve, reject) => {
-      this.client.Call(call, meta, { deadline: Date.now() + timeoutMs }, (err, res) => {
+      this.client.Call(call, meta, { deadline: timeoutMs ? Date.now() + timeoutMs : forAll }, (err, res) => {
         if (err) return reject(err);
         resolve(res);
       });
-    }), undefined, undefined, 1 + (call.policy?.max_retries ?? 0));
+    }), undefined, undefined, 1 + (call.policy?.max_retries ?? 0), timeoutMs ? Infinity : forAll);
   }
 
   /**

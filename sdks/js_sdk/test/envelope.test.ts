@@ -48,7 +48,7 @@ describe('envelope builder', () => {
 
   it('refuses unknown types and an empty producer ID', () => {
     expect(buildEnvelope({ ...input, message_type: 'DATA' as never }).message_type).toBe('DATA');
-    for (const message_type of ['DATTA', 'toString', 99]) {
+    for (const message_type of ['DATTA', 'toString', '2', 99]) {
       expect(() => buildEnvelope({ ...input, message_type } as never)).toThrow(ValidationError);
     }
     expect(() => buildEnvelope({ ...input, producer_id: '' })).toThrow(/producer_id/);

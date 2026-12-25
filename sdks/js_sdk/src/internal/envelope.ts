@@ -115,8 +115,9 @@ function nextSequence(producerId: string): number {
 
 /** Throw for a type the encoder does not know: it would send it as unspecified. */
 function requireMessageType(type: MessageType | string): void {
-  // The enum maps numbers to names and names to numbers.
-  if (!Object.hasOwn(MessageType, type)) {
+  // The enum maps numbers to names and names to numbers. '2' is neither.
+  const known = typeof MessageType[type as MessageType] === (typeof type === 'number' ? 'string' : 'number');
+  if (!known) {
     throw new ValidationError(`unknown message type ${JSON.stringify(type)}`, ErrorCode.UNSUPPORTED_MESSAGE_TYPE);
   }
 }

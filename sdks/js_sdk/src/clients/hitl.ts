@@ -33,7 +33,8 @@ export class HITLClient extends BaseClient {
    */
   async decide(inv: HitlInvocation): Promise<HitlDecision> {
     // The encoder would send an unknown name as HITL_REASON_UNSPECIFIED.
-    if (typeof inv.reason_type === 'string' && !Object.hasOwn(HitlReasonType, inv.reason_type)) {
+    if (typeof inv.reason_type === 'string'
+        && typeof HitlReasonType[inv.reason_type as keyof typeof HitlReasonType] !== 'number') {
       throw new ValidationError(`unknown reason_type ${JSON.stringify(inv.reason_type)}`);
     }
     const meta = this.metadata();

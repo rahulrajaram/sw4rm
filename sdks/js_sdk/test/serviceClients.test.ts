@@ -58,7 +58,8 @@ beforeAll(async () => {
             received.push({ rpc, request: call.request, metadata: call.metadata });
             const reply = replies.shift() ?? {};
             if ('slow' in reply) return;
-            if ('details' in reply) done(reply as grpc.ServiceError);
+            if ('after' in reply) setTimeout(() => done(reply as unknown as grpc.ServiceError), Number(reply.after));
+            else if ('details' in reply) done(reply as grpc.ServiceError);
             else done(null, reply);
           };
     }
@@ -249,6 +250,21 @@ describe('service clients over gRPC', () => {
     expect(received).toHaveLength(2);
   });
 
+  it('limits a tool call by its policy per attempt, or else by the client for all attempts', async () => {
+    // The first attempt fails after 200 ms, the second never ends.
+    const late = { code: grpc.status.UNAVAILABLE, details: 'restarting', after: 200 };
+    const client = new ToolClient({
+      address, deadlineMs: 300, retry: { maxAttempts: 1, initialBackoffMs: 1, maxBackoffMs: 1, multiplier: 1 } });
+    replies = [late, { slow: true }];
+    const started = Date.now();
+    await expect(client.call({ ...call, policy: { max_retries: 1 } })).rejects.toThrow(/deadline/i);
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(received).toHaveLength(2);
+    replies = [{ ...late, after: 400 }, frame];
+    await expect(client.call({ ...call, policy: { max_retries: 1, timeout: { seconds: 5 } } }))
+      .resolves.toMatchObject(frame);
+  });
+
   it('spends one deadline on all attempts', async () => {
     const started = Date.now();
     replies = Array(50).fill(busy);
@@ -283,9 +299,8 @@ describe('service clients over gRPC', () => {
 });
 
 describe('checks made before calling the server', () => {
-  it('refuses an unknown reason for asking a person', async () => {
-    await expect(new HITLClient(options()).decide({ ...approval, reason_type: 'SECURITY' }))
-      .rejects.toThrow(/reason_type/);
+  it.each(['SECURITY', '1'])('refuses the unknown reason %s for asking a person', async (reason_type) => {
+    await expect(new HITLClient(options()).decide({ ...approval, reason_type })).rejects.toThrow(/reason_type/);
     expect(received).toEqual([]);
   });
 
