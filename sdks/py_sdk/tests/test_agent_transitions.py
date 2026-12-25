@@ -56,6 +56,8 @@ def test_the_error_has_both_documented_forms():
     assert str(error) == "Invalid state transition: INITIALIZING -> SCHEDULED"
     # exceptions.md
     assert (error.current_state, error.requested_state) == ("INITIALIZING", "SCHEDULED")
+    assert not error.current_state != "INITIALIZING" and error.current_state != "RUNNING"
+    assert not error.current_state != AgentState.INITIALIZING
     assert f"{error.current_state}" == "INITIALIZING"
     assert error.allowed_transitions == ["RUNNABLE", "FAILED"]
 

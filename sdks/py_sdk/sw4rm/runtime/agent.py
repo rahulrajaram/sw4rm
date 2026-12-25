@@ -65,6 +65,9 @@ class _State(int):
     def __eq__(self, other: object) -> bool:
         return str(self) == other if isinstance(other, str) else int(self) == other
 
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
     __hash__ = int.__hash__
 
     def __str__(self) -> str:
