@@ -35,10 +35,11 @@ Ports: Router 50051, Registry 50052, Scheduler 50053.
 - `accepted=true` means that the router queued the message. The reason says for how many agents, and how many it skipped
   because their queue was full. With `accepted=false` it is queued for nobody.
 - An agent acknowledges each delivery with `ackDelivery` or `ackStreamItem`. Otherwise the router delivers it again
-  after 30 seconds or when the agent opens a new stream, and an agent that never acknowledges ends with a full queue.
+  after 30 seconds or when the agent opens a new stream. An agent with 1000 unacknowledged deliveries gets no more
+  until it acknowledges some, and then its queue fills up.
   Agents must therefore recognize repeated messages.
 - A message that expires (`ttl_ms`) before delivery is dropped. If no agent received it, its producer gets a FAILED ACK
-  noted `ttl_expired`.
+  noted `ttl_expired`, provided that it has opened a stream and its queue is not full.
 - Registrations, messages, handoffs, workflows and negotiation rooms are kept in memory only. A restart loses them. An
   agent must then register again: `heartbeat` returns false for an agent that the registry does not know.
 - The registry never removes an agent that stops sending heartbeats.
@@ -50,6 +51,7 @@ Handoffs, workflows and negotiation rooms are a separate server on port 50060. T
 start it:
 
 ```bash
+cd sdks/js_sdk/reference-services
 npx tsx src/coordination/server.ts
 ```
 

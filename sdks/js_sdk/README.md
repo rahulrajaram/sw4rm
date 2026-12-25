@@ -34,7 +34,8 @@ cd reference-services
 ```
 
 They do not check who a caller is. Read [what to know before you use
-them](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/js_sdk/reference-services/README.md) first. The other
+them](https://github.com/rahulrajaram/sw4rm/blob/npm-v0.7.0/sdks/js_sdk/reference-services/README.md) first. Handoffs,
+workflows and negotiation rooms have a separate server, which that page describes. The other
 services of the protocol have a client here but no reference server.
 
 ## Quick Start
@@ -108,6 +109,7 @@ import { RouterClient, buildEnvelope, MessageType } from '@sw4rm/js-sdk';
 ## Quick example: route + ACK
 
 The router gives each message to every agent that has opened a stream, except its producer.
+Only an ACK goes to a single agent: the producer of the message it is for.
 Say who a message is for in the `to` field of a JSON payload, and ignore messages for others.
 
 ```ts
@@ -123,10 +125,17 @@ const router = new RouterClient({ address: 'localhost:50051' });
 const incoming = router.streamIncoming('agent-b');
 const done = new Set<string>();
 
+function recipient(payload?: Uint8Array): unknown {
+  try {
+    return JSON.parse(Buffer.from(payload ?? []).toString())?.to;
+  } catch {
+    return undefined; // Not JSON, so it names nobody.
+  }
+}
+
 async function receive(item: StreamItem) {
   const { msg } = item;
-  const isMine = msg.message_type === 'DATA'
-    && JSON.parse(Buffer.from(msg.payload ?? []).toString()).to === 'agent-b';
+  const isMine = msg.message_type === 'DATA' && recipient(msg.payload) === 'agent-b';
   if (isMine && !done.has(msg.message_id)) {
     console.log(`agent-b works on ${msg.message_id}`);
     done.add(msg.message_id);
@@ -139,7 +148,7 @@ async function receive(item: StreamItem) {
     }));
     if (!answer.accepted) console.error('agent-a gets no ACK:', answer.reason);
   }
-  await router.ackStreamItem('agent-b', item); // Last, so that a failure above means a new delivery.
+  await router.ackStreamItem('agent-b', item); // Last: if a call above fails, the router delivers again.
 }
 incoming.on('data', (item: StreamItem) => {
   receive(item).catch((error) => console.error('will be delivered again:', error.message));

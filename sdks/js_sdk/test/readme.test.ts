@@ -66,6 +66,14 @@ describe('README', () => {
     expect(problems).toEqual([]);
   }, 60_000);
 
+  it('receives messages that are not JSON', () => {
+    // The function of the sample that reads the recipient, on its own.
+    const [source] = /function recipient[\s\S]*?\n}\n/.exec(readme)!;
+    const recipient = new Function(`${ts.transpile(source)}; return recipient;`)();
+    expect(recipient(Buffer.from('{"to":"b"}'))).toBe('b');
+    for (const payload of [undefined, Buffer.from('plain'), Buffer.from('null')]) expect(recipient(payload)).toBeUndefined();
+  });
+
   it.each([
     ['registers an agent', 'registerAgent(', /true/],
     ['exchanges a message and its ACK', 'sendMessageWithAck(', /agent-b works on \S+\n(?:.*\n)*?FULFILLED/],
@@ -126,12 +134,13 @@ describe.each(['echoAgent', 'advancedAgent'])('%s', (name) => {
     expect(answers).toEqual(['mine']);
     child.kill('SIGTERM');
     expect((await once(child, 'close'))[0]).toBe(0);
-    stream.cancel();
     // It acknowledged both, so a new stream in its name gets nothing but the next message.
     const again = probe.streamIncoming(id).on('error', () => undefined);
     const got = once(again, 'data');
     await send('nobody', 'next');
     expect((await got)[0].msg.correlation_id).toBe('next');
+    expect(answers).toEqual(['mine']); // Nor did it answer again later.
     again.cancel();
+    stream.cancel();
   }, 60_000);
 });
