@@ -41,20 +41,25 @@ write_pidfile() {
 }
 
 # Stop the process that a pidfile names, by force if it is still there after
-# 10 s, and remove the file. Fails if there was nothing to stop. Processes that
-# no pidfile names are never touched.
+# 10 s, and remove the file. Fails if there was nothing to stop, or if the process
+# is still there; the file then stays. Processes that no pidfile names are never
+# touched.
 stop_from_pidfile() {
   local pidfile="$1" pid started
   [[ -f "$pidfile" ]] || return 1
   { read -r pid; read -r started; } < "$pidfile" || true
-  rm -f "$pidfile"
-  is_recorded() { [[ -n "$started" && "$(process_start_time "$pid")" == "$started" ]]; }
-  [[ "$pid" =~ ^[0-9]+$ ]] && is_recorded || return 1
+  is_recorded() {  # A zombie has ended, even if nothing reaps it.
+    [[ -n "$started" && "$(process_start_time "$pid")" == "$started" ]] \
+      && [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" != Z* ]]
+  }
+  [[ "$pid" =~ ^[0-9]+$ ]] && is_recorded || { rm -f "$pidfile"; return 1; }
   kill "$pid" 2>/dev/null || true
   local _attempt
-  for _attempt in {1..50}; do
-    is_recorded || return 0
+  for _attempt in {1..60}; do
+    is_recorded || { rm -f "$pidfile"; return 0; }
+    [[ "$_attempt" -le 50 ]] || kill -9 "$pid" 2>/dev/null || true
     sleep 0.2
   done
-  kill -9 "$pid" 2>/dev/null || true
+  echo "Error: process $pid of $pidfile is still running" >&2
+  return 1
 }

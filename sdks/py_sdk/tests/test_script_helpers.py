@@ -57,6 +57,15 @@ def test_a_recorded_process_is_stopped(tmp_path: Path, start, code, by) -> None:
     assert not pidfile.exists()
 
 
+def test_a_process_that_cannot_be_stopped_is_reported_and_stays_recorded(tmp_path, start) -> None:
+    service, pidfile = start(SLEEP), tmp_path / "service.pid"
+    assert _lib('write_pidfile "$1" "$2"', service.pid, pidfile) == 0
+    refuse = "kill() { return 1; }; sleep() { :; }; "
+    assert _lib(refuse + 'stop_from_pidfile "$1"', pidfile) == 1
+    assert service.poll() is None
+    assert pidfile.exists()
+
+
 @pytest.mark.parametrize("started", ["", "Thu Jan  1 00:00:00 1970"])
 def test_a_reused_pid_is_left_alone(tmp_path: Path, start, started) -> None:
     other, pidfile = start(SLEEP), tmp_path / "service.pid"
