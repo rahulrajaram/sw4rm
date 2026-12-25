@@ -92,17 +92,18 @@ def test_the_stream_answers_before_there_is_any_message(start_router):
     },
 ], ids=["number", "name", "protobuf"])
 def test_an_ack_reaches_the_producer_and_nobody_else(start_router, fields):
-    service, stub = start_router()
-    a, b, _other = (_open(stub, agent) for agent in ("a", "b", "other"))
+    _, stub = start_router()
+    a, b, other = (_open(stub, agent) for agent in ("a", "b", "other"))
     _send(stub, _envelope("m-1"))
-    assert next(b).msg.message_id == "m-1"
-    waiting = _queued(service, "other")
 
     ack = _ack("m-1", **fields)
     assert _send(stub, ack).accepted
     received = next(a).msg
     assert (received.message_id, received.payload) == ("ack", ack.payload)
-    assert (_queued(service, "b"), _queued(service, "other")) == (0, waiting)
+    # An ACK in the queue of the others would arrive between the two messages.
+    _send(stub, _envelope("m-2"))
+    for stream in (b, other):
+        assert [next(stream).msg.message_id for _ in range(2)] == ["m-1", "m-2"]
 
 
 def test_an_ack_survives_a_router_restart(start_router):
