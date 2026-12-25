@@ -39,6 +39,14 @@ function decodeAck(bytes: Uint8Array): Record<number, unknown> {
   return fields;
 }
 
+function parseJson(bytes: Uint8Array): Record<string, unknown> | undefined {
+  try {
+    return JSON.parse(Buffer.from(bytes).toString('utf8')) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The ACK inside a received envelope, or undefined if it holds none.
  *
@@ -52,15 +60,19 @@ export function readAck(
   if (type !== MessageType.ACKNOWLEDGEMENT && type !== 'ACKNOWLEDGEMENT') return undefined;
   const bytes = envelope.payload ?? new Uint8Array(0);
   let id: unknown, stage: unknown, code: unknown, note: unknown;
-  try {
-    if (bytes[0] === 0x7b) { // {
-      ({ ack_for_message_id: id, ack_stage: stage, error_code: code, note } =
-        JSON.parse(Buffer.from(bytes).toString('utf8')));
-    } else {
+  const json = parseJson(bytes);
+  if (json) {
+    // Protobuf's own JSON encoders write lowerCamelCase names.
+    id = json.ack_for_message_id ?? json.ackForMessageId;
+    stage = json.ack_stage ?? json.ackStage;
+    code = json.error_code ?? json.errorCode;
+    note = json.note;
+  } else {
+    try {
       ({ 1: id, 2: stage, 3: code, 4: note } = decodeAck(bytes));
+    } catch {
+      return undefined;
     }
-  } catch {
-    return undefined;
   }
   if (typeof id !== 'string' || id === '') return undefined;
   return {

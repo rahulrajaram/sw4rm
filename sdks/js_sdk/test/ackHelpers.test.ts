@@ -177,6 +177,12 @@ describe('readAck', () => {
     expect(read(encoded)).toEqual({ ack_for_message_id: 'm1', ack_stage: 4, error_code: 99, note: 'n' });
   });
 
+  it('reads JSON after white space and with the names of protobuf encoders', () => {
+    expect(read(new TextEncoder().encode(`\n ${JSON.stringify(ack)}`))).toEqual(ack);
+    const { ack_for_message_id: ackForMessageId, ack_stage: ackStage, error_code: errorCode, note } = ack;
+    expect(read(json({ ackForMessageId, ackStage, errorCode, note }))).toEqual(ack);
+  });
+
   it('ignores other messages and damaged ones', () => {
     expect(read(json(ack), 'DATA')).toBeUndefined();
     for (const bad of [json({}), json(7), new Uint8Array(0), Uint8Array.of(1, 2, 3), Uint8Array.of(10, 200, 1)]) {
