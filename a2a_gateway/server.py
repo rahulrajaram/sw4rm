@@ -15,7 +15,6 @@ import logging
 import math
 import os
 import re
-import queue
 import signal
 import socket
 import threading
@@ -689,6 +688,21 @@ class _RemovedPort(argparse.Action):
         )
 
 
+def _catch_stop_signals() -> socket.socket:
+    """Return a socket that has something to read once SIGINT or SIGTERM came.
+
+    A Python handler that sets an Event or fills a queue is not enough: it only
+    runs once the main thread is awake, and a signal just before the wait does
+    not wake it. The system writes to this socket whenever the signal comes.
+    """
+    reader, writer = socket.socketpair()
+    writer.setblocking(False)
+    signal.set_wakeup_fd(writer.detach())
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda signum, frame: None)
+    return reader
+
+
 def main():
     parser = argparse.ArgumentParser(description="A2A Gateway for SW4RM")
     parser.add_argument("--http-port", type=int, default=8080)
@@ -724,15 +738,7 @@ def main():
     )
 
     # Before the first request, so that an early signal also ends cleanly.
-    # A handler may use this queue at any moment. An Event can block itself: the
-    # handler interrupts the wait for it, perhaps while that holds the lock.
-    stop: queue.SimpleQueue = queue.SimpleQueue()
-
-    def handle_signal(signum, frame):
-        stop.put(signum)
-
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
+    stop = _catch_stop_signals()
 
     try:
         adapter, http_server = serve(
@@ -748,7 +754,7 @@ def main():
     except ValueError as error:  # A setting is wrong; a traceback would not help.
         raise SystemExit(f"Error: {error}") from None
 
-    stop.get()
+    stop.recv(1)
     logger.info("Shutting down A2A gateway...")
     http_server.shutdown()
     http_server.server_close()

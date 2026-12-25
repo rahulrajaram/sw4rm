@@ -395,22 +395,20 @@ def test_sigterm_ends_the_process_cleanly(router):
 
 def test_a_signal_at_the_start_of_the_wait_ends_the_process():
     script = """
-import os, signal, sys, threading
+import random, signal, sys
 from types import SimpleNamespace
 from a2a_gateway import server
 nothing = SimpleNamespace(shutdown=lambda: None, server_close=lambda: None)
-server.serve = lambda **settings: (None, nothing)
-def trace(frame, event, value):
-    if frame.f_code is threading.Condition.wait.__code__:  # It holds a lock here.
-        sys.settrace(None)
-        signal.raise_signal(signal.SIGTERM)
-    return trace
-threading.Timer(1, os.kill, (os.getpid(), signal.SIGTERM)).start()
+signal.SIGTERM = signal.SIGALRM  # A timer can send this one.
+def serve(**settings):
+    signal.setitimer(signal.ITIMER_REAL, random.uniform(1e-6, 5e-5))
+    return None, nothing
+server.serve = serve
 sys.argv[1:] = []
-sys.settrace(trace)
-server.main()
+for _ in range(1000):
+    server.main()
 """
-    subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, timeout=20)
+    subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, timeout=60)
 
 
 def test_a_full_store_answers_try_again_and_expired_tasks_make_room(start, router):
