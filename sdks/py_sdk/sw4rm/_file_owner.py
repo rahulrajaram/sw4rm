@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import logging
 import os
-import socket
-import sys
 import threading
 import weakref
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Tuple
 
 try:
     import fcntl
@@ -22,12 +19,12 @@ logger = logging.getLogger(__name__)
 
 _Identity = Tuple[int, int]
 
-# The locks of this process: file or name -> [descriptor that has the lock, owners].
-_held: Dict[Union[_Identity, str], List[int]] = {}
+# The locks of this process: file -> [descriptor that has the lock, owners].
+_held: Dict[_Identity, List[int]] = {}
 _guard = threading.RLock()  # A finalizer can run while this thread holds it.
 
 
-def _drop(files: List[Union[_Identity, str]]) -> None:
+def _drop(files: List[_Identity]) -> None:
     with _guard:
         while files:
             entry = _held.get(files.pop())
@@ -56,30 +53,17 @@ def _identity(stat: os.stat_result) -> _Identity:
     return (stat.st_dev, stat.st_ino)
 
 
-def _shared_name(path: Path) -> str:
-    """The socket name that the JavaScript SDK takes for this file (fileLock.ts).
-
-    It must stay the same there and here. It belongs to the path, so it remains
-    when the file is replaced.
-    """
-    full = os.path.abspath(path)
-    folder = os.stat(os.path.dirname(full))
-    key = f"{folder.st_dev}:{folder.st_ino}:".encode() + os.fsencode(os.path.basename(full))
-    return "\0sw4rm-" + hashlib.sha256(key).hexdigest()
-
-
 class FileOwner:
     """Claims the file at ``path`` for this process until this object is gone.
 
     Several owners in one process share the claim. The operating system ends it
     when the process ends, however that happens. Where files cannot be locked,
-    as on Windows and some network file systems, claims always succeed. The other
-    SDKs do not see this file lock; on Linux they see the name taken with it.
+    as on Windows and some network file systems, claims always succeed.
     """
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._files: List[Union[_Identity, str]] = []  # at most one, and its name
+        self._files: List[_Identity] = []  # at most one
         self._release = weakref.finalize(self, _drop, self._files)
 
     def claim(self) -> None:
@@ -128,50 +112,21 @@ class FileOwner:
 
     def _own(self, found: _Identity) -> None:
         _held[found][1] += 1
-        try:
-            name = self._claim_name()
-        except BaseException:
-            _drop([found])
-            raise
         earlier = self._files[:]
-        self._files[:] = [found] if name is None else [found, name]
+        self._files[:] = [found]
         _drop(earlier)
-
-    def _claim_name(self) -> Optional[str]:
-        """Take the name that keeps out the other SDKs, where there is one."""
-        if sys.platform != "linux":
-            return None
-        name = _shared_name(self._path)
-        if name not in _held:
-            try:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-                    server.bind(name)
-                    server.listen()  # Nobody needs to accept: the name is the lock.
-                    _held[name] = [server.detach(), 0]
-            except OSError as exc:
-                if exc.errno == errno.EADDRINUSE:
-                    raise self._in_use() from None
-                self._warn(exc)
-                return None
-        _held[name][1] += 1
-        return name
 
     def _lock(self, fd: int) -> None:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise self._in_use() from None
+            raise BlockingIOError(
+                errno.EWOULDBLOCK,
+                "Another process is using this file. Give each process its own",
+                str(self._path),
+            ) from None
         except OSError as exc:
-            self._warn(exc)
+            logger.warning(
+                "Cannot lock %s (%s). Make sure that only one process uses it.", self._path, exc
+            )
 
-    def _in_use(self) -> BlockingIOError:
-        return BlockingIOError(
-            errno.EWOULDBLOCK,
-            "Another process is using this file. Give each process its own",
-            str(self._path),
-        )
-
-    def _warn(self, exc: OSError) -> None:
-        logger.warning(
-            "Cannot lock %s (%s). Make sure that only one process uses it.", self._path, exc
-        )

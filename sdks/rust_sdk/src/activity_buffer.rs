@@ -251,7 +251,7 @@ fn moves_forward(id: &str, recorded_ms: i64, current: i32, new: i32) -> bool {
 impl PersistentActivityBuffer {
     /// Open the buffer and load what was saved.
     ///
-    /// Without `persistence` it uses `sw4rm_activity.json` in the working
+    /// Without `persistence` it uses `sw4rm_activity_rust.json` in the working
     /// directory. A file is for one buffer at a time: opening it again before the
     /// first buffer is dropped is an error.
     ///

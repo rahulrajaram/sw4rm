@@ -1,11 +1,9 @@
 """State files: one process at a time, private, never silently emptied."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
-import socket
 import sqlite3
 import stat
 import subprocess
@@ -139,96 +137,6 @@ def test_two_processes_that_both_start_without_a_file(tmp_path, other_process):
     with pytest.raises(FileExistsError):  # Saving would erase their record.
         ours.flush()
     assert _ids(_buffer(JSONFilePersistence, path)) == ["theirs"]
-
-
-linux = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has abstract socket names")
-JS_BUILD = Path(SDK).parent / "js_sdk" / "dist" / "esm" / "index.js"
-
-
-def _name_of_other_sdks(path: Path) -> str:
-    folder = os.stat(path.parent)
-    key = f"{folder.st_dev}:{folder.st_ino}:{path.name}"
-    return "\0sw4rm-" + hashlib.sha256(key.encode()).hexdigest()
-
-
-def _hold(path: Path) -> socket.socket:
-    """Take the name as another SDK does. The kernel refuses a second holder in any process."""
-    holder = socket.socket(socket.AF_UNIX)
-    try:
-        holder.bind(_name_of_other_sdks(path))
-        holder.listen()
-    except OSError:
-        holder.close()
-        raise
-    return holder
-
-
-@linux
-@pytest.mark.parametrize("exists", [True, False])
-def test_a_file_that_another_sdk_uses_is_refused(tmp_path, exists):
-    path = tmp_path / "activity.json"
-    if exists:
-        _record(_buffer(JSONFilePersistence, path), "theirs")
-    with _hold(path):
-        with pytest.raises(BlockingIOError, match="Another process"):
-            _record(_buffer(JSONFilePersistence, path), "ours")
-        assert path.exists() == exists
-    _record(_buffer(JSONFilePersistence, path), "ours")
-    assert _ids(_buffer(JSONFilePersistence, path)) == ["theirs", "ours"][not exists:]
-
-
-@linux
-def test_other_sdks_are_kept_out_until_the_last_owner_is_gone(tmp_path):
-    path = tmp_path / "activity.json"
-    first = _buffer(JSONFilePersistence, path)
-    _record(first, "a")
-    link = tmp_path / "link"
-    link.symlink_to(tmp_path)
-    second = _buffer(JSONFilePersistence, link / "activity.json")
-    first._save_all = True  # the next save replaces the file
-    _record(first, "b")
-    child = os.fork()
-    if child == 0:
-        os._exit(0)
-    os.waitpid(child, 0)
-    for owner in ("first", "second"):
-        with pytest.raises(OSError, match="in use"):
-            _hold(path)
-        if owner == "first":
-            del first
-    del second
-    _hold(path).close()
-
-
-@linux
-def test_the_javascript_sdk_uses_the_same_name(tmp_path):
-    node = shutil.which("node")
-    if node is None or not JS_BUILD.exists():
-        pytest.skip("needs node and a built JavaScript SDK (npm run build in sdks/js_sdk)")
-    script = """
-        const { PersistentActivityBuffer } = await import(process.argv[1]);
-        const buffer = new PersistentActivityBuffer();
-        buffer.recordIncoming({ message_id: 'js' });
-        buffer.flush();
-        console.log('ready');
-        process.stdin.resume();
-    """
-    js = [node, "--input-type=module", "-e", script, JS_BUILD.as_uri()]
-    path = tmp_path / "sw4rm_activity.json"  # the default of both SDKs
-    with subprocess.Popen(
-        js, cwd=tmp_path, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    ) as process:
-        assert "ready\n" in iter(process.stdout.readline, "")
-        names = Path("/proc/net/unix").read_text(encoding="utf-8", errors="replace")
-        assert _name_of_other_sdks(path).replace("\0", "@") in names
-        with pytest.raises(BlockingIOError):
-            _buffer(JSONFilePersistence, path)
-        process.stdin.close()
-    ours = _buffer(JSONFilePersistence, path)
-    _record(ours, "py")
-    refused = subprocess.run(js, cwd=tmp_path, capture_output=True, text=True, input="", timeout=60)
-    assert refused.returncode != 0
-    assert _ids(ours) == ["js", "py"]
 
 
 @posix

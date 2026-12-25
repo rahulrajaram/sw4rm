@@ -89,41 +89,6 @@ fn replace_file_via(
     result
 }
 
-/// The abstract socket that a process holds while it uses `file`.
-///
-/// Every SDK takes this name on Linux, because Node has no file locks, so it must
-/// be the one in `fileLock.ts`: `..` is removed from the text of the path, and
-/// links are followed for the directory only.
-#[cfg(target_os = "linux")]
-fn shared_lock_name(file: &Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::os::{linux::fs::MetadataExt, unix::ffi::OsStrExt};
-    let mut full = PathBuf::new();
-    for part in std::path::absolute(file)?.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                full.pop();
-            }
-            part => full.push(part),
-        }
-    }
-    let (Some(directory), Some(name)) = (full.parent(), full.file_name()) else {
-        return Err(ErrorKind::InvalidInput.into());
-    };
-    let directory = fs::metadata(directory)?;
-    let mut hash = Sha256::new();
-    hash.update(format!("{}:{}:", directory.st_dev(), directory.st_ino()));
-    hash.update(name.as_bytes());
-    Ok(format!("sw4rm-{}", hex::encode(hash.finalize())))
-}
-
-#[cfg(target_os = "linux")]
-fn take_shared_lock(file: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
-    use std::os::{linux::net::SocketAddrExt, unix::net};
-    let name = shared_lock_name(file)?;
-    net::UnixListener::bind_addr(&net::SocketAddr::from_abstract_name(name)?)
-}
-
 /// Make a rename to `path` survive a power loss.
 #[cfg(unix)]
 pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
@@ -184,17 +149,13 @@ pub trait PersistenceBackend: Send + Sync {
 /// snapshot. Move or copy the two files together.
 ///
 /// A buffer locks `<file>.lock` while it is open, so that a second buffer, in
-/// this process or another, gets an error instead of overwriting records. On
-/// Linux this also keeps out the other SDKs.
+/// this process or another, gets an error instead of overwriting records.
 #[derive(Debug)]
 pub struct JsonFilePersistence {
     file_path: std::path::PathBuf,
     journal: ActivityJournal,
     /// Unlocked when it is closed.
     lock: Option<fs::File>,
-    /// Keeps out the other SDKs, which lock in other ways.
-    #[cfg(target_os = "linux")]
-    shared_lock: Option<std::os::unix::net::UnixListener>,
 }
 
 impl JsonFilePersistence {
@@ -203,15 +164,22 @@ impl JsonFilePersistence {
             file_path: file_path.as_ref().to_path_buf(),
             journal: ActivityJournal::beside(file_path.as_ref()),
             lock: None,
-            #[cfg(target_os = "linux")]
-            shared_lock: None,
         }
     }
 }
 
 impl Default for JsonFilePersistence {
+    /// `sw4rm_activity_rust.json` in the working directory. The other SDKs use other
+    /// names, because each agent keeps its own data.
     fn default() -> Self {
-        Self::new("sw4rm_activity.json")
+        let (file, before) = ("sw4rm_activity_rust.json", "sw4rm_activity.json");
+        if Path::new(before).exists() && !Path::new(file).exists() {
+            tracing::warn!(
+                "the default activity file is now {file}; {before} is not read. If a Rust agent \
+                 wrote it with SDK 0.6.0, rename it to {file} to keep its records"
+            );
+        }
+        Self::new(file)
     }
 }
 
@@ -350,13 +318,6 @@ impl PersistenceBackend for JsonFilePersistence {
         if self.lock.is_some() {
             return Ok(());
         }
-        let in_use = || {
-            Error::Persistence(format!(
-                "{} is already open in this or another process; give each agent its own \
-                 activity file, for example with AgentRuntime::with_activity_file",
-                self.file_path.display()
-            ))
-        };
         let path = beside(&self.file_path, ".lock");
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).write(true);
@@ -365,7 +326,13 @@ impl PersistenceBackend for JsonFilePersistence {
         let file = options.open(&path).map_err(at_path(&path))?;
         match file.try_lock() {
             Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => return Err(in_use()),
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Error::Persistence(format!(
+                    "{} is already open in this or another process; give each agent its own \
+                     activity file, for example with AgentRuntime::with_activity_file",
+                    self.file_path.display()
+                )))
+            }
             Err(fs::TryLockError::Error(error)) if error.kind() == ErrorKind::Unsupported => {
                 tracing::warn!(
                     "{} cannot be locked on this file system; make sure that only one process \
@@ -374,16 +341,6 @@ impl PersistenceBackend for JsonFilePersistence {
                 );
             }
             Err(fs::TryLockError::Error(error)) => return Err(at_path(&path)(error)),
-        }
-        #[cfg(target_os = "linux")]
-        match take_shared_lock(&self.file_path) {
-            Ok(listener) => self.shared_lock = Some(listener),
-            Err(error) if error.kind() == ErrorKind::AddrInUse => return Err(in_use()),
-            Err(error) => tracing::warn!(
-                "{} is not protected from agents of the other SDKs: {}",
-                self.file_path.display(),
-                error
-            ),
         }
         self.lock = Some(file);
         Ok(())

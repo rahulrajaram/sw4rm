@@ -46,20 +46,6 @@ function ack(buffer: PersistentActivityBuffer, id: string, stage = FULFILLED): v
 const ids = (buffer: PersistentActivityBuffer) => buffer.recent(10_000).map((r) => r.message_id);
 const stages = (buffer: PersistentActivityBuffer) => buffer.recent(10_000).map((r) => r.ack_stage);
 
-/** Run Python on a copy of the files, because this process has locked the originals. */
-function runPython(code: string): void {
-  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-journal-py-'));
-  try {
-    fs.cpSync(dir, copy, { recursive: true });
-    execFileSync(python, ['-c', code, path.join(copy, 'activity.json')], {
-      env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, '../../py_sdk') }, stdio: 'pipe',
-    });
-    fs.cpSync(copy, dir, { recursive: true });
-  } finally {
-    fs.rmSync(copy, { recursive: true, force: true });
-  }
-}
-
 describe('activity log', () => {
   it('writes only the acknowledged record', () => {
     const buffer = filled(1000);
@@ -180,10 +166,12 @@ describe('activity log', () => {
     expect(fs.readFileSync(file, 'utf-8')).toBe(snapshot);
     expect(fs.readFileSync(journal, 'utf-8')).toBe(log);
     if (hasPython) {
-      expect(() => runPython([
+      expect(() => execFileSync(python, ['-c', [
         'import sys', 'from sw4rm.persistence import JSONFilePersistence',
         'JSONFilePersistence(sys.argv[1]).load_records()',
-      ].join('\n'))).toThrow(/holds changes to another snapshot/);
+      ].join('\n'), file], {
+        env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, '../../py_sdk') }, stdio: 'pipe',
+      })).toThrow(/holds changes to another snapshot/);
     }
   });
 
@@ -237,31 +225,22 @@ describe('activity log', () => {
       `b.ack({"ack_for_message_id": "m1", "ack_stage": ${REJECTED}})`,
       'b.flush()',
     ].join('\n');
-    runPython(script);
+    const sdk = path.resolve(import.meta.dirname, '../../py_sdk');
+    const run = (code: string, target: string) =>
+      execFileSync(python, ['-c', code, target], { env: { ...process.env, PYTHONPATH: sdk } });
+    run(script, file);
     expect(stages(open())).toEqual([FULFILLED, REJECTED]);
 
     // Python writes the snapshot too.
     fs.rmSync(file);
     fs.rmSync(`${file}.journal`);
-    runPython([
+    run([
       ...script.split('\n').slice(0, 4),
       ...['m0', 'm1'].map((id) => `b.record_incoming({"message_id": "${id}"})`),
       'b.flush()',
       `b.ack({"ack_for_message_id": "m1", "ack_stage": ${REJECTED}})`,
       'b.flush()',
-    ].join('\n'));
+    ].join('\n'), file);
     expect(stages(open())).toEqual([0, REJECTED]);
-  });
-
-  (hasPython && process.platform === 'linux' ? it : it.skip)('is refused to Python while this process uses it', () => {
-    const buffer = filled(1);
-    expect(() => execFileSync(python, ['-c', [
-      'import sys', 'from sw4rm.persistence import JSONFilePersistence',
-      'JSONFilePersistence(sys.argv[1]).load_records()',
-    ].join('\n'), file], {
-      env: { ...process.env, PYTHONPATH: path.resolve(import.meta.dirname, '../../py_sdk') }, stdio: 'pipe',
-    })).toThrow(/Another process is using this file/);
-    ack(buffer, 'm0');
-    expect(stages(open())).toEqual([FULFILLED]);
   });
 });

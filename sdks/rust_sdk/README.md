@@ -60,6 +60,7 @@ Addresses are `host:port` or `http://host:port`. The SDK connects without TLS an
 
 ### Basic agent
 
+<!-- first-example -->
 ```rust,no_run
 use async_trait::async_trait;
 use sw4rm_sdk::*;
@@ -128,10 +129,9 @@ does that.
 
 ### The activity file
 
-The runtime records messages in `sw4rm_activity.json` in the working directory, with a
+The runtime records messages in `sw4rm_activity_rust.json` in the working directory, with a
 journal and a `.lock` file beside it. One process at a time can use the file, so start each
-agent in its own directory. Agents of the other SDKs use the same file name; they are kept
-out on Linux only, and not from another container. The files can contain message data and are readable only by
+agent in its own directory. The files can contain message data and are readable only by
 their owner. A damaged file is an error and stays in place.
 
 ## Architecture

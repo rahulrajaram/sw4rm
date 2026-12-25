@@ -129,7 +129,7 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 /// Runtime for executing SW4RM agents
 ///
 /// The runtime tracks messages in an activity file, by default
-/// `sw4rm_activity.json` in the working directory. The file supports a single
+/// `sw4rm_activity_rust.json` in the working directory. The file supports a single
 /// writer: give each agent its own with [`AgentRuntime::with_activity_file`].
 pub struct AgentRuntime {
     config: AgentConfig,

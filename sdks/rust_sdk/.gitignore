@@ -8,7 +8,7 @@ src/generated/
 
 # Demo/test files
 demo_activity.json
-sw4rm_activity.json
+sw4rm_activity_rust.json
 sw4rm_worktree.json
 
 # IDE

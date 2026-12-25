@@ -199,6 +199,19 @@ function parseSnapshot(data: unknown): {
   };
 }
 
+/** Not the name that the other SDKs use, because each agent keeps its own data. */
+function defaultActivityFile(): string {
+  const file = 'sw4rm_activity_js.json';
+  const before = 'sw4rm_activity.json';
+  if (existsSync(before) && !existsSync(file)) {
+    console.warn(
+      `[ActivityBuffer] The default activity file is now ${file}. ${before} is not read. ` +
+        `If a JavaScript agent wrote it with SDK 0.6.0, rename it to ${file} to keep its records.`,
+    );
+  }
+  return file;
+}
+
 /**
  * JSON file persistence backend.
  *
@@ -216,7 +229,7 @@ export class JSONFilePersistence implements PersistenceBackend {
 
   private locked = false;
 
-  constructor(private filePath: string = 'sw4rm_activity.json') {
+  constructor(private filePath: string = defaultActivityFile()) {
     this.journal = new ActivityJournal(`${filePath}.journal`, filePath);
   }
 

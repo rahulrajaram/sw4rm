@@ -217,8 +217,7 @@ Activity, policy, secret and worktree files are for one user and one process:
 
 - New files are private to the user (mode 0600). Secrets are stored as plain text.
 - A second process that opens an activity file gets `BlockingIOError`. Give each
-  process its own file. On Windows nothing checks this, and between a Python process
-  and one that uses another SDK it is checked on Linux only.
+  process its own file. On Windows nothing checks this.
 - A damaged file raises an error and is not overwritten. If you choose
   `load_failure_mode="empty"`, it is kept next to the new one as `.damaged-*`.
 - Move, copy or delete `activity.json` and `activity.json.journal` together.

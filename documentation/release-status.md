@@ -89,7 +89,7 @@ Messages accepted since the backup are lost.
 ## Python
 
 The published 0.6.0 package has no generated protobuf code, so it cannot call a
-service. If you ran 0.6.0 from a checkout with `make protos`, these changes apply:
+service. If you ran 0.6.0 from a checkout and generated that code, these changes apply:
 
 | 0.6.0 | 0.7.0 | What to do |
 |---|---|---|
@@ -114,6 +114,7 @@ its CommonJS build throws in the constructor. For code that ran from a checkout:
 
 | 0.6.0 | 0.7.0 | What to do |
 |---|---|---|
+| The default activity file was `sw4rm_activity.json` | `sw4rm_activity_js.json`. The old file is not read, and a warning says so | Rename the file to keep its records |
 | Three attempts for each call | One | Set `ClientOptions.retry`. A tool call follows `policy.max_retries` |
 | `@grpc/grpc-js` 1.10 or later | 1.14.1 or later | Update it if you pin it |
 | Any address string | `host:port`. `https://` is an error, because the SDK has no TLS | Correct the address |
@@ -173,6 +174,7 @@ its CommonJS build throws in the constructor. For code that ran from a checkout:
 | A refused task, preemption, shutdown, tool registration or worktree binding returned `Ok` | An error | Handle it |
 | `AgentRuntime::run` reported no error when the message stream ended | `Err`, also when a handler panics | Restart the agent, for example with a supervisor |
 | `_auto_ack` of `AckLifecycleManager::new` recorded a message as fulfilled when the router accepted it | No effect. The receiver's ACK decides | Pass ACKs to `process_incoming_ack` and call `reconcile_acks` regularly |
+| The default activity file was `sw4rm_activity.json` | `sw4rm_activity_rust.json`. The old file is not read, and a warning says so | Rename the file to keep its records |
 | A damaged state file could load as empty | An error, also for a file in a newer format | Repair or move the file |
 | An LLM or tool stream that broke off looked complete | The last item is an error | Handle it |
 
@@ -310,10 +312,10 @@ explicit degraded-start option; it forfeits recovery evidence and must be chosen
 by the application. That option covers damaged files only: permission
 and lock errors are always raised, with their own type. Save failures propagate. Python, JavaScript and Rust
 read each other's activity files; other state files are for one SDK. Only one process at
-a time may write a file. A second one gets an error, with these limits: between different
-SDKs the check works only on Linux and within one container; JavaScript has no check on
-macOS, and Python has none on Windows. An unreadable file or line is an error, but no SDK notices a
-changed byte that still leaves valid JSON.
+a time may write a file, so give each agent its own. A second process of the same SDK
+gets an error, except in JavaScript on macOS and in Python on Windows. Agents that use
+different SDKs can run side by side: their default files have different names.
+An unreadable file or line is an error, but no SDK notices a changed byte that still leaves valid JSON.
 Python reads the previous payload marker and writes an explicit list of encoded
 byte fields for payloads and audit proofs. Older readers do not understand that
 new marker; do not assume snapshots written by 0.7.0 can be read after downgrading.
@@ -365,8 +367,8 @@ only `ack`. Custom backends keep working, and can add
 `save_changes` (`saveChanges` in JavaScript) to benefit.
 
 Rust agents that share a working directory must each set their own file with
-`AgentRuntime::with_activity_file`; the default is `sw4rm_activity.json` in the
-working directory.
+`AgentRuntime::with_activity_file`; the default is `sw4rm_activity_rust.json` in
+the working directory.
 
 Filesystem durability depends on the selected backend and platform. The local
 file implementations flush a temporary snapshot, atomically replace the target,

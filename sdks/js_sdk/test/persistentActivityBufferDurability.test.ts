@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
@@ -15,7 +16,8 @@ const tempDirs: string[] = [];
 function tempFile(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw4rm-js-buffer-'));
   tempDirs.push(dir);
-  return path.join(dir, 'activity.json');
+  // A new directory can get the inode of a deleted one, whose file name this process still holds.
+  return path.join(dir, `${path.basename(dir)}.json`);
 }
 
 afterEach(() => {
@@ -341,6 +343,24 @@ describe('PersistentActivityBuffer durability', () => {
       .toThrow(/synchronous load/);
   });
 });
+
+it.each([false, true])('has a default file of its own (old default file present: %s)', (old) => {
+  const dir = path.dirname(tempFile());
+  const before = path.join(dir, 'sw4rm_activity.json');
+  if (old) fs.writeFileSync(before, 'records of another agent');
+  const source = path.resolve(import.meta.dirname, '../src/persistentActivityBuffer.ts');
+  // A process of its own, because the file is in the working directory.
+  const child = spawnSync(process.execPath, ['--import', createRequire(import.meta.url).resolve('tsx'), '--input-type=module', '-e', `
+    const { PersistentActivityBuffer } = await import(${JSON.stringify(source)});
+    const buffer = new PersistentActivityBuffer();
+    buffer.recordIncoming({ message_id: 'a' });
+    buffer.flush();
+  `], { cwd: dir, encoding: 'utf-8' });
+  expect(child.status, child.stderr).toBe(0);
+  expect(fs.existsSync(path.join(dir, 'sw4rm_activity_js.json'))).toBe(true);
+  expect(child.stderr.includes('rename it to sw4rm_activity_js.json')).toBe(old);
+  if (old) expect(fs.readFileSync(before, 'utf-8')).toBe('records of another agent');
+}, 60_000);
 
 describe('one writer per activity file', () => {
   const open = (file: string) => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
