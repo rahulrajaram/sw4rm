@@ -350,12 +350,12 @@ function isFinished(record: EnvelopeRecord): boolean {
  * supports it. Change records through this class: an edit made directly to a
  * returned record is not noticed.
  *
- * A full buffer drops its oldest finished records (fulfilled, rejected, failed
- * or timed out) to make room. Unfinished records are never dropped: when only
- * those are left, a new record is refused with BufferFullError. With
- * `evictFinished: false` a full buffer refuses every new record. Dropping a
- * record also forgets its idempotency token, so size the buffer to cover the
- * deduplication window.
+ * A full buffer refuses every new record with BufferFullError. With
+ * `evictFinished: true` it first drops its oldest finished records (fulfilled,
+ * rejected, failed or timed out) to make room. Unfinished records are never
+ * dropped: when only those are left, a new record is refused all the same.
+ * Dropping a record also forgets its idempotency token, so size the buffer to
+ * cover the deduplication window.
  */
 export class PersistentActivityBuffer {
   private byId: Map<string, EnvelopeRecord> = new Map();
@@ -378,7 +378,7 @@ export class PersistentActivityBuffer {
     loadFailureMode?: 'raise' | 'empty';
     evictFinished?: boolean;
   }) {
-    this.evictFinished = opts?.evictFinished ?? true;
+    this.evictFinished = opts?.evictFinished ?? false;
     this.maxItems = opts?.maxItems ?? 10000;
     this.persistence = opts?.persistence ?? new JSONFilePersistence();
     this.dedupWindowS = opts?.dedupWindowS ?? 3600;

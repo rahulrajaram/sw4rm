@@ -182,7 +182,7 @@ describe('PersistentActivityBuffer durability', () => {
 
   it('drops the oldest finished record when full and never an unfinished one', () => {
     const persistence = new JSONFilePersistence(tempFile());
-    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 2 });
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
     buffer.recordIncoming({ message_id: 'a' });
     buffer.recordIncoming({ message_id: 'b', idempotency_token: 'token-b' });
     buffer.ack({ ack_for_message_id: 'b', ack_stage: FULFILLED });
@@ -211,9 +211,9 @@ describe('PersistentActivityBuffer durability', () => {
     expect(buffer.getByIdempotencyToken('t1')).toBeUndefined();
   });
 
-  it('keeps rejecting when full if eviction is off', () => {
+  it.each([{}, { evictFinished: false }])('refuses new records when full unless eviction is on: %j', (options) => {
     const persistence = new JSONFilePersistence(tempFile());
-    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 1, evictFinished: false });
+    const buffer = new PersistentActivityBuffer({ persistence, maxItems: 1, ...options });
     buffer.recordIncoming({ message_id: 'a' });
     buffer.ack({ ack_for_message_id: 'a', ack_stage: FULFILLED });
     expect(() => buffer.recordIncoming({ message_id: 'b' })).toThrow('full');
@@ -225,7 +225,7 @@ describe('PersistentActivityBuffer durability', () => {
     for (const id of ['a', 'b', 'c', 'd']) buffer.recordIncoming({ message_id: id });
     buffer.ack({ ack_for_message_id: 'c', ack_stage: FULFILLED });
     buffer.flush();
-    const smaller = new PersistentActivityBuffer({ persistence, maxItems: 2 });
+    const smaller = new PersistentActivityBuffer({ persistence, maxItems: 2, evictFinished: true });
     expect(ids(smaller)).toEqual(['a', 'b', 'c', 'd']);
     expect(() => smaller.recordIncoming({ message_id: 'e' })).toThrow('full');
     expect(ids(smaller)).toEqual(['a', 'b', 'd']);
