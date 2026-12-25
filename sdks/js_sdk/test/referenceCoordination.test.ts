@@ -27,6 +27,13 @@ afterAll(() => {
   child?.kill('SIGKILL');
 });
 
+it('listens on an IPv6 address without brackets', async () => {
+  const { listenAddress } = await import('../reference-services/src/service.js');
+  vi.stubEnv('REFERENCE_BIND_HOST', '::1');
+  expect(listenAddress(1)).toBe('[::1]:1');
+  vi.unstubAllEnvs();
+});
+
 const HANDOFF = 'sw4rm.handoff.HandoffService';
 const WORKFLOW = 'sw4rm.workflow.WorkflowService';
 const ROOM = 'sw4rm.negotiation_room.NegotiationRoomService';
@@ -57,6 +64,19 @@ describe('handoffs', () => {
       success: true, message: "Handoff 'h3' marked as COMPLETED" });
     await expect(call(HANDOFF, 'CompleteHandoff', { request_id: 'h3', status: 'PENDING' }))
       .resolves.toMatchObject({ success: false });
+  });
+
+  it('completes only an accepted handoff and expires only a pending one', async () => {
+    const finish = async (request_id: string, status: string) =>
+      (await call(HANDOFF, 'CompleteHandoff', { request_id, status })).success;
+    await request('h5');
+    expect(await finish('h5', 'COMPLETED')).toBe(false);
+    await accept('h5', 'b');
+    expect(await finish('h5', 'EXPIRED')).toBe(false);
+    expect(await finish('h5', 'COMPLETED')).toBe(true);
+    expect(await finish('h5', 'COMPLETED')).toBe(false);
+    await request('h6');
+    expect(await finish('h6', 'EXPIRED')).toBe(true);
   });
 
   it('expires when nobody accepts in time', async () => {

@@ -43,7 +43,7 @@ import { Command } from 'commander';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { addHealthService, numberFromEnv } from '../service.ts';
+import { addHealthService, listenAddress, numberFromEnv } from '../service.ts';
 import { HandoffServiceImpl } from './handoff-service.js';
 import { WorkflowServiceImpl } from './workflow-service.js';
 import { NegotiationRoomServiceImpl } from './negotiation-room-service.js';
@@ -151,7 +151,7 @@ export class CoordinationServer {
    */
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const address = `${process.env.REFERENCE_BIND_HOST || '127.0.0.1'}:${this.port}`;
+      const address = listenAddress(this.port);
 
       this.server.bindAsync(
         address,

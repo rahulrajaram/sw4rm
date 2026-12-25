@@ -339,6 +339,18 @@ export class HandoffServiceImpl {
       return;
     }
 
+    this.expire(requestId);
+    const current = this.status.get(requestId)!;
+    const needed = newStatus === HandoffStatus.COMPLETED ? HandoffStatus.ACCEPTED : HandoffStatus.PENDING;
+    if (current !== needed) {
+      callback(null, {
+        success: false,
+        message: `Handoff '${requestId}' is ${HandoffStatus[current]}; only an ACCEPTED `
+          + 'handoff can be COMPLETED and only a PENDING one can be EXPIRED',
+      });
+      return;
+    }
+
     // Update status
     this.status.set(requestId, newStatus);
 

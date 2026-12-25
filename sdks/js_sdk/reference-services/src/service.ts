@@ -67,6 +67,12 @@ export function addHealthService(server: grpc.Server, serviceNames: string[]): v
   });
 }
 
+/** The address to listen on: `REFERENCE_BIND_HOST`, or this machine only. */
+export function listenAddress(port: number): string {
+  const host = process.env.REFERENCE_BIND_HOST || '127.0.0.1';
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
 export interface ServiceStart {
   server: grpc.Server;
   /** For messages, e.g. `Router`. */
@@ -88,8 +94,7 @@ export interface ServiceStart {
  */
 export function runService({ server, name, port, portSetting, stop }: ServiceStart): void {
   const graceSeconds = numberFromEnv('REFERENCE_SHUTDOWN_GRACE_SECONDS', 5, 0);
-  const host = process.env.REFERENCE_BIND_HOST || '127.0.0.1';
-  const address = host.includes(':') && !host.startsWith('[') ? `[${host}]:${port}` : `${host}:${port}`;
+  const address = listenAddress(port);
   server.bindAsync(address, grpc.ServerCredentials.createInsecure(), (error, boundPort) => {
     if (error) {
       console.error(`${name} cannot listen on ${address}: ${error.message}\n`
