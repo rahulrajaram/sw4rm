@@ -2,7 +2,7 @@
 
 This guide runs the reference services locally, in containers, on one server and in Kubernetes. It lists only settings that the services or the Python SDK read.
 
-**The reference services are for development and trusted networks.** They run as single processes, use no TLS, and do not check who an agent is. The Python ones keep their state in SQLite files and have an optional JWT check. The JavaScript and Rust ones keep it in memory and have no such check. See [implementation coverage](../protocol/implementation.md) and the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
+**The reference services are for development and trusted networks.** They run as single processes, use no TLS, and do not check who an agent is. The Python ones have an optional JWT check and keep their state in SQLite files, except for handoffs and workflows, which are lost on restart. The JavaScript and Rust ones keep it in memory and have no such check. See [implementation coverage](../protocol/implementation.md) and the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
 
 Important defaults used by the Python SDK (see `sdks/py_sdk/sw4rm/constants.py`):
 

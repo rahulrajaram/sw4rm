@@ -287,13 +287,14 @@ def test_a_task_sent_after_an_outage_waits_for_the_stream(monkeypatch):
 
     class Stream:
         def initial_metadata(self):
-            calls.append(not down.is_set())
+            self.up = not down.is_set()  # One attempt has one outcome.
+            calls.append(self.up)
 
         def done(self):
-            return down.is_set()
+            return not self.up
 
         def __iter__(self):
-            stopped.wait(0 if down.is_set() else 30)
+            stopped.wait(30 if self.up else 0)
             return iter(())
 
         def cancel(self):
@@ -304,7 +305,8 @@ def test_a_task_sent_after_an_outage_waits_for_the_stream(monkeypatch):
     monkeypatch.setattr(inbox, "_client", mock.Mock(stream_incoming=lambda producer: Stream()))
     inbox.start()
     try:
-        _wait(lambda: len(calls) == 5, "five failures")  # The next attempt is 1.6 s away.
+        _wait(lambda: len(calls) == 5, "five failures")
+        time.sleep(0.3)  # The fifth attempt is over now, and the next one is 1.3 s away.
         down.clear()
         inbox.wait_subscribed("me")
         assert calls[-1]

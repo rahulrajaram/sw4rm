@@ -21,7 +21,7 @@ Install only the toolchains you need. The repo checkout is the source of truth f
 
 | SDK | Minimum | Install |
 |---|---|---|
-| Python | 3.9+ for the package. 3.11 or later for the services and the A2A gateway. The package is tested with 3.9, 3.12 and 3.14, the rest with 3.12 and 3.14 | Editable install from the repo root |
+| Python | 3.9+ for the package. 3.11 or later for the services and the A2A gateway. The package is tested with 3.9, 3.12 and 3.14, the services with 3.12 and 3.14, the gateway with 3.12 | Editable install from the repo root |
 | Rust | 1.89 | Cargo install or local cargo run |
 | JavaScript/TypeScript | Node.js 20+ | npm install in `sdks/js_sdk` |
 | Common Lisp | Tested with SBCL 2.2.9 | Load the ASDF system from `sdks/cl_sdk` |
