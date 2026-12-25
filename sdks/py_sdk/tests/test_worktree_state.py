@@ -78,6 +78,19 @@ def test_binding_again_ends_a_switch(path):
     assert state._switch_timer is None
 
 
+def test_a_failed_bind_ends_a_switch(path, monkeypatch):
+    """The other worktree must not stay in use past the time that was approved."""
+    state = _state(path)
+    state.bind("repo", "home")
+    state.request_switch("repo", "other")
+    state.approve_switch(ttl_ms=60_000)
+    monkeypatch.setattr(state._policy, "before_bind", lambda *args: 1 / 0)
+    assert state.bind("repo", "third") is False
+    assert (state.state, state.current().worktree_id) == ("BIND_FAILED", "home")
+    assert "switch_ttl_ms" not in state.status()
+    assert state._switch_timer is None
+
+
 def test_a_restart_ends_a_switch(path):
     state = _state(path)
     state.bind("repo", "home", {"branch": "main"})

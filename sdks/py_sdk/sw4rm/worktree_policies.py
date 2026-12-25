@@ -277,6 +277,7 @@ class PersistentWorktreeState:
 
         except Exception as e:
             logger.warning("[Worktree] Failed to bind to %s/%s: %s", repo_id, worktree_id, e)
+            self.revert_to_home()  # The time limit of a switch no longer applies below.
             self._set_state("BIND_FAILED")
             self._policy.on_bind_error(repo_id, worktree_id, e)
             return False
