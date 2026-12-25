@@ -203,7 +203,7 @@ class AsyncSchedulerClient:
             scope=scope,
         )
         try:
-            response = await self._stub.SubmitTask(req)
+            await self._stub.SubmitTask(req)
             self.logger.info(f"Scheduled task {task_id} for {agent_id}")
             return task_id
         except grpc.aio.AioRpcError as e:
@@ -478,7 +478,6 @@ class CoordinatorAgent(SW4RMAgent):
                 )
 
     async def _handle_critic_review(self, payload: dict, correlation_id: str):
-        assessment = payload.get("assessment", "")
         self.logger.info(f"Critic review complete, submitting proposal...")
 
         # Submit to negotiation room

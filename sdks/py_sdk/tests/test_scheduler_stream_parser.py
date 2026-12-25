@@ -8,6 +8,7 @@ These tests pin the fixed behavior with a fake `claude` process.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -148,3 +149,33 @@ def test_auth_error_hint_is_logged(monkeypatch) -> None:
     assert result_obj is None
     assert "Invalid API key" in full_text
     assert any("Invalid API key" in hint for hint in hints)
+
+
+def test_child_is_reaped_when_the_result_arrives(monkeypatch, tmp_path) -> None:
+    """The answer comes before the CLI exits; the child must not stay behind."""
+    cli = tmp_path / "claude"
+    cli.write_text(
+        f"#!{sys.executable}\n"
+        "import json, time\n"
+        "print(json.dumps({'type': 'result', 'result': '{\"ok\": 1}'}), flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    cli.chmod(0o755)
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(svc.shutil, "which", lambda name: str(cli))
+    monkeypatch.setattr(svc.subprocess, "Popen", popen)
+    monkeypatch.setattr(svc, "_CLAUDE_EXIT_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(svc, "_read_session_id", lambda: None)
+    try:
+        assert svc.run_claude_stream_json("ping") == ({"ok": 1}, '{"ok": 1}')
+        assert started[0].returncode is not None
+        assert started[0].stdout.closed
+    finally:
+        started[0].kill()
+        started[0].wait()

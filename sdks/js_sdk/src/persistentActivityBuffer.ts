@@ -99,6 +99,47 @@ function decodeEnvelope(envelope: Record<string, unknown>): Record<string, unkno
   return decoded;
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseRecord(messageId: string, record: unknown): EnvelopeRecord {
+  if (!isObject(record)) {
+    throw new Error(`record ${messageId} must be an object`);
+  }
+  if (record.message_id !== messageId || !['in', 'out'].includes(record.direction as string)) {
+    throw new Error(`record ${messageId} has invalid identity or direction`);
+  }
+  if (!isObject(record.envelope)) {
+    throw new Error(`record ${messageId} has no envelope object`);
+  }
+  return {
+    ...(record as unknown as EnvelopeRecord),
+    envelope: decodeEnvelope(record.envelope),
+  };
+}
+
+function parseSnapshot(data: unknown): {
+  records: Record<string, EnvelopeRecord>;
+  order: string[];
+} {
+  if (!isObject(data)) throw new Error('top-level value must be an object');
+  const { records: rawRecords, order } = data;
+  if (!isObject(rawRecords)) throw new Error('records must be an object');
+  if (!Array.isArray(order) || !order.every((id) => typeof id === 'string')) {
+    throw new Error('order must be an array of message IDs');
+  }
+  const records: Record<string, EnvelopeRecord> = Object.create(null);
+  for (const [messageId, rawRecord] of Object.entries(rawRecords)) {
+    records[messageId] = parseRecord(messageId, rawRecord);
+  }
+  if (new Set(order).size !== order.length || order.length !== Object.keys(records).length ||
+      !order.every((id) => Object.hasOwn(records, id))) {
+    throw new Error('order and records must contain the same distinct message IDs');
+  }
+  return { records, order };
+}
+
 /**
  * JSON file persistence backend.
  */
@@ -110,44 +151,8 @@ export class JSONFilePersistence implements PersistenceBackend {
       return { records: {}, order: [] };
     }
     try {
-      const raw = readFileSync(this.filePath, 'utf-8');
-      const data: unknown = JSON.parse(raw);
-      if (!data || typeof data !== 'object' || Array.isArray(data)) {
-        throw new Error('top-level value must be an object');
-      }
-      const value = data as { records?: unknown; order?: unknown };
-      const rawRecords = value.records;
-      const rawOrder = value.order;
-      if (typeof rawRecords !== 'object' || rawRecords === null || Array.isArray(rawRecords)) {
-        throw new Error('records must be an object');
-      }
-      if (!Array.isArray(rawOrder) || !rawOrder.every((id) => typeof id === 'string')) {
-        throw new Error('order must be an array of message IDs');
-      }
-      const records: Record<string, EnvelopeRecord> = Object.create(null);
-      for (const [messageId, rawRecord] of Object.entries(rawRecords)) {
-        if (!rawRecord || typeof rawRecord !== 'object' || Array.isArray(rawRecord)) {
-          throw new Error(`record ${messageId} must be an object`);
-        }
-        const record = rawRecord as Record<string, unknown>;
-        if (record.message_id !== messageId || !['in', 'out'].includes(record.direction as string)) {
-          throw new Error(`record ${messageId} has invalid identity or direction`);
-        }
-        if (!record.envelope || typeof record.envelope !== 'object' || Array.isArray(record.envelope)) {
-          throw new Error(`record ${messageId} has no envelope object`);
-        }
-        records[messageId] = {
-          ...(record as unknown as EnvelopeRecord),
-          envelope: decodeEnvelope(record.envelope as Record<string, unknown>),
-        };
-      }
-      if (new Set(rawOrder).size !== rawOrder.length || rawOrder.length !== Object.keys(records).length ||
-          !rawOrder.every((id) => Object.hasOwn(records, id))) {
-        throw new Error('order and records must contain the same distinct message IDs');
-      }
-      return { records, order: rawOrder };
+      return parseSnapshot(JSON.parse(readFileSync(this.filePath, 'utf-8')));
     } catch (error) {
-      if (error instanceof ActivityBufferLoadError) throw error;
       throw new ActivityBufferLoadError(
         `Activity buffer persistence file is corrupted: ${this.filePath}: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },

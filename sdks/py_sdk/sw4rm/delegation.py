@@ -121,6 +121,77 @@ def _consume_wall_time(budget: handoff_pb2.BudgetEnvelope, *, elapsed_ms: int) -
     )
 
 
+def _can_wait(budget: handoff_pb2.BudgetEnvelope, *, wait_ms: int, now_ms: int) -> bool:
+    remaining_ms = min(
+        int(budget.wall_time_remaining_ms), int(budget.deadline_epoch_ms) - now_ms
+    )
+    return 0 < wait_ms <= remaining_ms
+
+
+def _build_request(
+    *,
+    from_agent: str,
+    to_agent: str,
+    reason: str,
+    budget: handoff_pb2.BudgetEnvelope,
+    policy: handoff_pb2.SwarmDelegationPolicy,
+    request_id: Optional[str],
+    context_snapshot: bytes,
+    capabilities_required: Optional[Sequence[str]],
+    priority: int,
+    timeout_seconds: Optional[float],
+) -> handoff_pb2.HandoffRequest:
+    # The constructor copies the budget, so the caller's object is never changed.
+    request = handoff_pb2.HandoffRequest(
+        request_id=request_id or str(uuid.uuid4()),
+        from_agent=from_agent,
+        to_agent=to_agent,
+        reason=reason,
+        context_snapshot=context_snapshot,
+        capabilities_required=list(capabilities_required or []),
+        priority=priority,
+        budget=budget,
+        delegation_policy=policy,
+    )
+    if timeout_seconds is not None:
+        timeout_ms = int(timeout_seconds * 1000)
+        request.timeout.seconds = timeout_ms // 1000
+        request.timeout.nanos = (timeout_ms % 1000) * 1_000_000
+    return request
+
+
+def _follow_redirect(
+    request: handoff_pb2.HandoffRequest,
+    response: handoff_pb2.HandoffResponse,
+    policy: handoff_pb2.SwarmDelegationPolicy,
+    visited_agents: set[str],
+) -> Optional[handoff_pb2.HandoffResponse]:
+    """Point the request at the redirect target.
+
+    Returns the response to give the caller when the redirect cannot be
+    followed, or None when the request should be sent again.
+    """
+    if not policy.allow_spillover_routing:
+        return response
+    target_agent = response.redirect_to_agent_id.strip()
+    if not target_agent:
+        return _invalid_redirect_response(
+            request.request_id,
+            "Redirect response missing non-empty redirect_to_agent_id",
+        )
+    if target_agent in visited_agents:
+        return _invalid_redirect_response(
+            request.request_id,
+            f"Redirect loop detected for agent '{target_agent}'",
+        )
+    # The first visited agent is the original target, not a redirect.
+    if len(visited_agents) - 1 >= _effective_max_redirects(policy):
+        return response
+    request.to_agent = target_agent
+    visited_agents.add(target_agent)
+    return None
+
+
 def delegate_to_swarm(
     send_handoff_fn: Callable[[handoff_pb2.HandoffRequest], handoff_pb2.HandoffResponse],
     *,
@@ -158,27 +229,19 @@ def delegate_to_swarm(
     rand = rand_uniform_fn or _uniform
     policy = _normalize_policy(delegation_policy)
 
-    request_budget = handoff_pb2.BudgetEnvelope()
-    request_budget.CopyFrom(budget)
-
-    request = handoff_pb2.HandoffRequest(
-        request_id=request_id or str(uuid.uuid4()),
+    request = _build_request(
         from_agent=from_agent,
         to_agent=to_agent,
         reason=reason,
+        budget=budget,
+        policy=policy,
+        request_id=request_id,
         context_snapshot=context_snapshot,
-        capabilities_required=list(capabilities_required or []),
+        capabilities_required=capabilities_required,
         priority=priority,
-        budget=request_budget,
-        delegation_policy=policy,
+        timeout_seconds=timeout_seconds,
     )
-    if timeout_seconds is not None:
-        timeout_ms = int(timeout_seconds * 1000)
-        request.timeout.seconds = timeout_ms // 1000
-        request.timeout.nanos = (timeout_ms % 1000) * 1_000_000
 
-    redirect_hops = 0
-    effective_max_redirects = _effective_max_redirects(policy)
     visited_agents = {request.to_agent}
     retry_index = 0
     while True:
@@ -197,31 +260,13 @@ def delegate_to_swarm(
         if _budget_exhausted(request.budget, now_ms=end_ms):
             return _deadline_exhausted_response(request.request_id)
 
-        if response.rejection_code != common_pb2.OVERLOADED:
-            if response.rejection_code != common_pb2.REDIRECT:
-                return response
-
-            if not policy.allow_spillover_routing:
-                return response
-
-            target_agent = response.redirect_to_agent_id.strip()
-            if not target_agent:
-                return _invalid_redirect_response(
-                    request.request_id,
-                    "Redirect response missing non-empty redirect_to_agent_id",
-                )
-            if target_agent in visited_agents:
-                return _invalid_redirect_response(
-                    request.request_id,
-                    f"Redirect loop detected for agent '{target_agent}'",
-                )
-            if redirect_hops >= effective_max_redirects:
-                return response
-
-            request.to_agent = target_agent
-            visited_agents.add(target_agent)
-            redirect_hops += 1
+        if response.rejection_code == common_pb2.REDIRECT:
+            final_response = _follow_redirect(request, response, policy, visited_agents)
+            if final_response is not None:
+                return final_response
             continue
+        if response.rejection_code != common_pb2.OVERLOADED:
+            return response
 
         if retry_index >= int(policy.max_retries_on_overloaded):
             return response
@@ -234,12 +279,7 @@ def delegate_to_swarm(
         )
         retry_index += 1
 
-        remaining_deadline_ms = request.budget.deadline_epoch_ms - end_ms
-        if (
-            wait_ms <= 0
-            or wait_ms > int(request.budget.wall_time_remaining_ms)
-            or wait_ms > remaining_deadline_ms
-        ):
+        if not _can_wait(request.budget, wait_ms=wait_ms, now_ms=end_ms):
             return response
 
         before_sleep_ms = now()

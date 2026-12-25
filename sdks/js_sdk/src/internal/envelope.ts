@@ -1,5 +1,6 @@
 // Envelope builder aligned with documentation/protocol/spec.md §11
 import crypto from 'node:crypto';
+import os from 'node:os';
 
 export type Timestamp = { seconds: number; nanos: number };
 
@@ -79,16 +80,7 @@ export function nowTimestamp(date = new Date()): Timestamp {
  */
 export function nowHlcStub(date = new Date()): string {
   const wallUs = date.getTime() * 1000; // milliseconds -> microseconds
-  let node = 'unknown';
-  try {
-    // Node.js environment
-    // eslint-disable-next-line @typescript-eslint/no-var-requires -- lazy env probe; keeps bundlers from pulling node:os into browser builds
-    const os = require('node:os');
-    node = os.hostname() || 'unknown';
-  } catch {
-    node = 'browser';
-  }
-  return `HLC:${wallUs}:0:${node}`;
+  return `HLC:${wallUs}:0:${os.hostname() || 'unknown'}`;
 }
 
 function uuidv4(): string {
@@ -109,15 +101,18 @@ function uuidv4(): string {
   );
 }
 
-export function buildEnvelope(input: EnvelopeInput): EnvelopeBuilt {
-  for (const [name, value] of [['sequence_number', input.sequence_number], ['ttl_ms', input.ttl_ms]] as const) {
-    if (value === undefined) continue;
-    if ((typeof value === 'number' && !Number.isSafeInteger(value))
-        || (typeof value === 'string' && !/^\d+$/.test(value))
-        || BigInt(value) < 0n || BigInt(value) > 18446744073709551615n) {
-      throw new RangeError(`${name} requires a uint64 decimal string or safe integer`);
-    }
+function requireUint64(name: string, value: number | string | undefined): void {
+  if (value === undefined) return;
+  if ((typeof value === 'number' && !Number.isSafeInteger(value))
+      || (typeof value === 'string' && !/^\d+$/.test(value))
+      || BigInt(value) < 0n || BigInt(value) > 18446744073709551615n) {
+    throw new RangeError(`${name} requires a uint64 decimal string or safe integer`);
   }
+}
+
+export function buildEnvelope(input: EnvelopeInput): EnvelopeBuilt {
+  requireUint64('sequence_number', input.sequence_number);
+  requireUint64('ttl_ms', input.ttl_ms);
   const hasPayload = input.payload !== undefined;
   // Always set content_type to align with Python/Rust behavior
   const content_type = input.content_type ?? 'application/json';

@@ -37,6 +37,33 @@ function validateInteger(field: WireField, value: unknown, path: string): void {
   if (number < min || number > max) throw new RangeError(`${path} is outside ${field.kind}`);
 }
 
+/** For each simple kind: whether a value is acceptable, and what to ask for. */
+const SCALAR_CHECKS: Readonly<Record<string, readonly [(value: unknown) => boolean, string]>> = {
+  bytes: [value => value instanceof Uint8Array, 'bytes'],
+  string: [value => typeof value === 'string', 'a string'],
+  bool: [value => typeof value === 'boolean', 'a boolean'],
+  float: [value => typeof value === 'number', 'a number'],
+  double: [value => typeof value === 'number', 'a number'],
+};
+
+function validateValue(field: WireField, value: unknown, path: string, depth: number): void {
+  switch (field.kind) {
+    case 'message':
+      return validateMessage(field.target!, value as ProtocolMessage, path, depth + 1);
+    case 'int32':
+    case 'uint32':
+    case 'int64':
+    case 'uint64':
+      return validateInteger(field, value, path);
+    case 'enum':
+      if (typeof value === 'number') return validateInteger({ ...field, kind: 'int32' }, value, path);
+      if (typeof value === 'string' && field.enum_values.includes(value)) return;
+      throw new TypeError(`${path} requires an enum name or int32 value`);
+  }
+  const check = SCALAR_CHECKS[field.kind];
+  if (check && !check[0](value)) throw new TypeError(`${path} requires ${check[1]}`);
+}
+
 function validateMessage(name: string, message: ProtocolMessage, prefix = name, depth = 0): void {
   if (depth > 32 || message === null || typeof message !== 'object' || Array.isArray(message)) {
     throw new TypeError(`${prefix} requires a bounded message object`);
@@ -52,24 +79,6 @@ function validateMessage(name: string, message: ProtocolMessage, prefix = name, 
     if (!field) throw new TypeError(`Unknown ${name} field: ${key}`);
     if (value === undefined || value === null) continue;
     const path = `${prefix}.${key}`;
-    const scalar = (field: WireField, item: unknown, at: string): void => {
-      if (field.kind === 'message') validateMessage(field.target!, item as ProtocolMessage, at, depth + 1);
-      else if (['int32', 'uint32', 'int64', 'uint64'].includes(field.kind)) validateInteger(field, item, at);
-      else if (field.kind === 'enum') {
-        if (typeof item === 'number') validateInteger({ ...field, kind: 'int32' }, item, at);
-        else if (typeof item !== 'string' || !field.enum_values.includes(item)) {
-          throw new TypeError(`${at} requires an enum name or int32 value`);
-        }
-      } else if (field.kind === 'bytes' && !(item instanceof Uint8Array)) {
-        throw new TypeError(`${at} requires bytes`);
-      } else if (field.kind === 'string' && typeof item !== 'string') {
-        throw new TypeError(`${at} requires a string`);
-      } else if (field.kind === 'bool' && typeof item !== 'boolean') {
-        throw new TypeError(`${at} requires a boolean`);
-      } else if (['float', 'double'].includes(field.kind) && typeof item !== 'number') {
-        throw new TypeError(`${at} requires a number`);
-      }
-    };
     if (field.map_entry) {
       if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`${path} requires a map object`);
       const valueField = messageFields[field.target!].find(field => field.name === 'value')!;
@@ -78,12 +87,12 @@ function validateMessage(name: string, message: ProtocolMessage, prefix = name, 
         // caller constructed them via JSON.parse / Object.fromEntries /
         // Object.defineProperty (an object literal would set the prototype
         // instead).  protobufjs >= 7.6.6 preserves them on the wire (D1).
-        scalar(valueField, item, `${path}.${mapKey}`);
+        validateValue(valueField, item, `${path}.${mapKey}`, depth);
       }
     } else if (field.repeated) {
       if (!Array.isArray(value)) throw new TypeError(`${path} requires an array`);
-      value.forEach((item, index) => scalar(field, item, `${path}[${index}]`));
-    } else scalar(field, value, path);
+      value.forEach((item, index) => validateValue(field, item, `${path}[${index}]`, depth));
+    } else validateValue(field, value, path, depth);
   }
 }
 

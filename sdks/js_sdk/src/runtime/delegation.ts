@@ -128,6 +128,69 @@ function budgetExhausted(budget: BudgetEnvelope, nowMs: number): boolean {
   );
 }
 
+function canWait(budget: BudgetEnvelope, waitMs: number, nowMs: number): boolean {
+  return (
+    waitMs > 0 &&
+    waitMs <= (budget.wallTimeRemainingMs ?? Infinity) &&
+    waitMs <= budget.deadlineEpochMs - nowMs
+  );
+}
+
+function buildRequest(
+  options: DelegateToSwarmOptions,
+  policy: SwarmDelegationPolicy
+): HandoffRequest {
+  return {
+    requestId: options.requestId ?? randomUUID(),
+    fromAgent: options.fromAgent,
+    toAgent: options.toAgent,
+    reason: options.reason,
+    contextSnapshot: options.contextSnapshot ?? new Uint8Array(),
+    capabilitiesRequired: [...(options.capabilitiesRequired ?? [])],
+    priority: options.priority ?? 0,
+    timeoutMs: options.timeoutMs,
+    budget: { ...options.budget },
+    delegationPolicy: policy,
+  };
+}
+
+/**
+ * Point the request at the redirect target.
+ *
+ * Returns the response to give the caller when the redirect cannot be
+ * followed, or undefined when the request should be sent again.
+ */
+function followRedirect(
+  request: HandoffRequest,
+  response: HandoffResponse,
+  policy: SwarmDelegationPolicy,
+  visitedAgents: Set<string>
+): HandoffResponse | undefined {
+  if (!policy.allowSpilloverRouting) {
+    return response;
+  }
+  const targetAgent = response.redirectToAgentId?.trim();
+  if (!targetAgent) {
+    return invalidRedirectResponse(
+      request.requestId,
+      'Redirect response missing non-empty redirectToAgentId'
+    );
+  }
+  if (visitedAgents.has(targetAgent)) {
+    return invalidRedirectResponse(
+      request.requestId,
+      `Redirect loop detected for agent '${targetAgent}'`
+    );
+  }
+  // The first visited agent is the original target, not a redirect.
+  if (visitedAgents.size - 1 >= effectiveMaxRedirects(policy)) {
+    return response;
+  }
+  request.toAgent = targetAgent;
+  visitedAgents.add(targetAgent);
+  return undefined;
+}
+
 export async function delegateToSwarm(
   options: DelegateToSwarmOptions
 ): Promise<HandoffResponse> {
@@ -145,31 +208,13 @@ export async function delegateToSwarm(
   const randUniform = options.randUniformFn ?? defaultRandUniform;
   const policy = normalizePolicy(options.delegationPolicy);
 
-  const requestBudget: BudgetEnvelope = { ...options.budget };
-  const request: HandoffRequest = {
-    requestId: options.requestId ?? randomUUID(),
-    fromAgent: options.fromAgent,
-    toAgent: options.toAgent,
-    reason: options.reason,
-    contextSnapshot: options.contextSnapshot ?? new Uint8Array(),
-    capabilitiesRequired: [...(options.capabilitiesRequired ?? [])],
-    priority: options.priority ?? 0,
-    timeoutMs: options.timeoutMs,
-    budget: requestBudget,
-    delegationPolicy: policy,
-  };
-
+  const request = buildRequest(options, policy);
   const maxRetriesOnOverloaded =
     policy.maxRetriesOnOverloaded ?? DEFAULT_MAX_RETRIES_ON_OVERLOADED;
   let retryIndex = 0;
-  let redirectHops = 0;
-  const redirectBound = effectiveMaxRedirects(policy);
   const visitedAgents = new Set<string>([request.toAgent]);
 
-  // Loop while at least one more retry or redirect hop is possible; all
-  // terminal outcomes (accepted, budget exhausted, non-retryable rejection,
-  // caps reached) return from inside the loop body.
-  while (retryIndex <= maxRetriesOnOverloaded && redirectHops <= redirectBound) {
+  for (;;) {
     const startMs = nowMs();
     if (budgetExhausted(request.budget!, startMs)) {
       return deadlineExhaustedResponse(request.requestId);
@@ -188,35 +233,13 @@ export async function delegateToSwarm(
       return deadlineExhaustedResponse(request.requestId);
     }
 
-    if (response.rejectionCode !== ErrorCode.OVERLOADED) {
-      if (response.rejectionCode !== ErrorCode.REDIRECT) {
-        return response;
-      }
-      if (!policy.allowSpilloverRouting) {
-        return response;
-      }
-
-      const targetAgent = response.redirectToAgentId?.trim();
-      if (!targetAgent) {
-        return invalidRedirectResponse(
-          request.requestId,
-          'Redirect response missing non-empty redirectToAgentId'
-        );
-      }
-      if (visitedAgents.has(targetAgent)) {
-        return invalidRedirectResponse(
-          request.requestId,
-          `Redirect loop detected for agent '${targetAgent}'`
-        );
-      }
-      if (redirectHops >= redirectBound) {
-        return response;
-      }
-
-      request.toAgent = targetAgent;
-      visitedAgents.add(targetAgent);
-      redirectHops += 1;
+    if (response.rejectionCode === ErrorCode.REDIRECT) {
+      const finalResponse = followRedirect(request, response, policy, visitedAgents);
+      if (finalResponse) return finalResponse;
       continue;
+    }
+    if (response.rejectionCode !== ErrorCode.OVERLOADED) {
+      return response;
     }
 
     if (retryIndex >= maxRetriesOnOverloaded) {
@@ -226,13 +249,7 @@ export async function delegateToSwarm(
     const waitMs = nextRetryWaitMs(response, retryIndex, policy, randUniform);
     retryIndex += 1;
 
-    const remainingDeadlineMs = request.budget!.deadlineEpochMs - endMs;
-    const remainingWallTimeMs = request.budget?.wallTimeRemainingMs;
-    if (
-      waitMs <= 0 ||
-      (remainingWallTimeMs !== undefined && waitMs > remainingWallTimeMs) ||
-      waitMs > remainingDeadlineMs
-    ) {
+    if (!canWait(request.budget!, waitMs, endMs)) {
       return response;
     }
 
@@ -241,8 +258,4 @@ export async function delegateToSwarm(
     const afterSleepMs = nowMs();
     deductWallTime(request, Math.max(afterSleepMs - beforeSleepMs, 0));
   }
-
-  // Defensive: the loop condition can only be exhausted if caps changed between
-  // checks; every normal path returns above. Treat escape as deadline exhaustion.
-  return deadlineExhaustedResponse(request.requestId);
 }

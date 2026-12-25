@@ -286,104 +286,117 @@ impl AgentRuntime {
     where
         A: Agent + Send + 'static,
     {
-        if let Some(router_client) = &mut self.router_client {
-            // Initialize ACK manager for automatic ACK lifecycle handling
-            let persistence = match &self.activity_file {
-                Some(path) => JsonFilePersistence::new(path),
-                None => JsonFilePersistence::default(),
-            };
-            let buffer =
-                PersistentActivityBuffer::new(self.activity_capacity, Some(Box::new(persistence)))?;
-            let ack_manager = AckLifecycleManager::new(
-                router_client.clone(),
-                buffer,
-                self.config.agent_id.clone(),
-                true,
-                10,
-            );
+        let Some(router_client) = &mut self.router_client else {
+            return Err(Error::Internal("Router client not initialized".to_string()));
+        };
 
-            let mut stream = router_client
-                .stream_incoming_with_seq(&self.config.agent_id)
-                .await?;
-            let mut delivery_ack_client = router_client.clone();
-            let delivery_agent_id = self.config.agent_id.clone();
+        // Initialize ACK manager for automatic ACK lifecycle handling
+        let persistence = match &self.activity_file {
+            Some(path) => JsonFilePersistence::new(path),
+            None => JsonFilePersistence::default(),
+        };
+        let buffer =
+            PersistentActivityBuffer::new(self.activity_capacity, Some(Box::new(persistence)))?;
+        let ack_manager = AckLifecycleManager::new(
+            router_client.clone(),
+            buffer,
+            self.config.agent_id.clone(),
+            true,
+            10,
+        );
 
-            let handle = tokio::spawn(async move {
-                while let Some(envelope_result) = stream.next().await {
-                    match envelope_result {
-                        Ok(incoming) => {
-                            let envelope = incoming.envelope;
-                            let delivery_seq = incoming.seq;
-                            let message_id = envelope.message_id.clone();
-                            let msg_type = envelope.message_type;
-                            // Answering an ACK with an ACK would make two agents
-                            // acknowledge each other forever.
-                            let is_ack =
-                                msg_type == crate::constants::message_type::ACKNOWLEDGEMENT;
-                            if is_ack {
-                                if let Err(e) = ack_manager.process_incoming_ack(&envelope) {
-                                    tracing::warn!("Unusable ACK {}: {}", message_id, e);
-                                }
-                            } else {
-                                let received = ack_manager.auto_ack_received(&envelope).await;
-                                log_ack_problem("RECEIVED", &message_id, received);
-                            }
+        let mut stream = router_client
+            .stream_incoming_with_seq(&self.config.agent_id)
+            .await?;
+        let mut delivery_ack_client = router_client.clone();
+        let delivery_agent_id = self.config.agent_id.clone();
 
-                            if let Err(e) = Self::dispatch_message(&mut agent, envelope).await {
-                                tracing::error!("Error processing message: {}", e);
-                                if !is_ack {
-                                    let failed =
-                                        ack_manager.auto_ack_failed(message_id.clone(), &e).await;
-                                    log_ack_problem("FAILED", &message_id, failed);
-                                }
-                            } else {
-                                let note = if msg_type == crate::constants::message_type::CONTROL {
-                                    "Processed CONTROL"
-                                } else {
-                                    "Processed successfully"
-                                };
-                                if !is_ack {
-                                    let fulfilled = ack_manager
-                                        .auto_ack_fulfilled(
-                                            message_id.clone(),
-                                            Some(note.to_string()),
-                                        )
-                                        .await;
-                                    log_ack_problem("FULFILLED", &message_id, fulfilled);
-                                }
-                                if let Err(error) = delivery_ack_client
-                                    .ack_delivered(&delivery_agent_id, delivery_seq)
-                                    .await
-                                {
-                                    tracing::error!(
-                                        "Failed to acknowledge router delivery seq {}: {}",
-                                        delivery_seq,
-                                        error
-                                    );
-                                }
-                            }
-
-                            // Check for preemption
-                            if agent.preemption_manager().is_preemption_requested() {
-                                tracing::info!("Preemption requested, shutting down");
-                                let _ = shutdown_tx.send(()).await;
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Stream error: {}", e);
-                            break;
-                        }
+        Ok(tokio::spawn(async move {
+            while let Some(received) = stream.next().await {
+                let incoming = match received {
+                    Ok(incoming) => incoming,
+                    Err(e) => {
+                        tracing::error!("Stream error: {}", e);
+                        break;
+                    }
+                };
+                let seq = incoming.seq;
+                if Self::handle_message(&mut agent, &ack_manager, incoming.envelope).await {
+                    if let Err(error) = delivery_ack_client
+                        .ack_delivered(&delivery_agent_id, seq)
+                        .await
+                    {
+                        tracing::error!(
+                            "Failed to acknowledge router delivery seq {}: {}",
+                            seq,
+                            error
+                        );
                     }
                 }
 
-                // Shutdown hook
-                let _ = agent.on_shutdown().await;
-            });
+                if agent.preemption_manager().is_preemption_requested() {
+                    tracing::info!("Preemption requested, shutting down");
+                    let _ = shutdown_tx.send(()).await;
+                    break;
+                }
+            }
 
-            Ok(handle)
-        } else {
-            Err(Error::Internal("Router client not initialized".to_string()))
+            // Shutdown hook
+            let _ = agent.on_shutdown().await;
+        }))
+    }
+
+    /// Hand one message to the agent and report its progress to the sender.
+    ///
+    /// Returns whether the agent accepted it, so the router can release it.
+    async fn handle_message<A>(
+        agent: &mut A,
+        ack_manager: &AckLifecycleManager,
+        envelope: EnvelopeData,
+    ) -> bool
+    where
+        A: Agent,
+    {
+        use crate::constants::message_type;
+
+        let message_id = envelope.message_id.clone();
+        let msg_type = envelope.message_type;
+        // Answering an ACK with an ACK would make two agents acknowledge each
+        // other forever.
+        if msg_type == message_type::ACKNOWLEDGEMENT {
+            if let Err(e) = ack_manager.process_incoming_ack(&envelope) {
+                tracing::warn!("Unusable ACK {}: {}", message_id, e);
+            }
+            return match Self::dispatch_message(agent, envelope).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!("Error processing message: {}", e);
+                    false
+                }
+            };
+        }
+
+        let received = ack_manager.auto_ack_received(&envelope).await;
+        log_ack_problem("RECEIVED", &message_id, received);
+        match Self::dispatch_message(agent, envelope).await {
+            Ok(()) => {
+                let note = if msg_type == message_type::CONTROL {
+                    "Processed CONTROL"
+                } else {
+                    "Processed successfully"
+                };
+                let fulfilled = ack_manager
+                    .auto_ack_fulfilled(message_id.clone(), Some(note.to_string()))
+                    .await;
+                log_ack_problem("FULFILLED", &message_id, fulfilled);
+                true
+            }
+            Err(e) => {
+                tracing::error!("Error processing message: {}", e);
+                let failed = ack_manager.auto_ack_failed(message_id.clone(), &e).await;
+                log_ack_problem("FAILED", &message_id, failed);
+                false
+            }
         }
     }
 

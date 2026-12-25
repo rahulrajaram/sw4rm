@@ -115,6 +115,11 @@ JavaScript's in-memory `ACKLifecycleManager` now keeps at most 10,000 messages.
 It drops finished entries first, then the least recently updated ones. Set
 `maxEntries` to change the limit.
 
+JavaScript envelopes built as an ES module now carry the machine's host name in
+the default `hlc_timestamp`; they used to say `browser`. The JavaScript LLM
+clients close the response when a caller stops reading a stream early, and a
+failed request no longer keeps the process alive until its timeout.
+
 Rust agents that share a working directory must each set their own file with
 `AgentRuntime::with_activity_file`; the default is `sw4rm_activity.json` in the
 working directory.

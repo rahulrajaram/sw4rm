@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -20,6 +20,9 @@ try {
   const cjs = require(path.join(isolated, manifest.exports['.'].require));
   for (const [format, sdk] of [['ESM', esm], ['CommonJS', cjs]]) {
     assert.equal(sdk.version, manifest.version);
+    // Test runners supply `require` to ES modules; only plain Node shows a lapse.
+    const { hlc_timestamp } = sdk.buildEnvelope({ producer_id: 'a', message_type: 2 });
+    assert.equal(hlc_timestamp.split(':0:')[1], hostname());
     const router = new sdk.RouterClient({ address: '127.0.0.1:1' });
     assert.equal(typeof router.ackDelivery, 'function');
     // Construction loads every packaged schema. Inspect the actual RPC binding.

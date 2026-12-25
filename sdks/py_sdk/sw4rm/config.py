@@ -15,7 +15,7 @@ This module supports configuration loading from multiple sources:
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 import json
 import logging
 import os
@@ -299,77 +299,33 @@ def _load_from_env() -> dict[str, Any]:
         Dictionary of configuration values from environment
     """
     env_config: dict[str, Any] = {}
-
-    # Service addresses
-    if "SW4RM_ROUTER_ADDR" in os.environ:
-        env_config["router_addr"] = os.environ["SW4RM_ROUTER_ADDR"]
-
-    if "SW4RM_REGISTRY_ADDR" in os.environ:
-        env_config["registry_addr"] = os.environ["SW4RM_REGISTRY_ADDR"]
-
-    # Numeric values
-    if "SW4RM_DEFAULT_TIMEOUT_MS" in os.environ:
+    for env_name, (key, parse) in _env_settings().items():
+        if env_name not in os.environ:
+            continue
         try:
-            env_config["default_timeout_ms"] = int(
-                os.environ["SW4RM_DEFAULT_TIMEOUT_MS"]
-            )
+            env_config[key] = parse(os.environ[env_name])
         except ValueError:
-            logging.warning(
-                "Invalid SW4RM_DEFAULT_TIMEOUT_MS value, using default"
-            )
-
-    if "SW4RM_MAX_RETRIES" in os.environ:
-        try:
-            env_config["max_retries"] = int(os.environ["SW4RM_MAX_RETRIES"])
-        except ValueError:
-            logging.warning("Invalid SW4RM_MAX_RETRIES value, using default")
-
-    # Boolean values
-    if "SW4RM_ENABLE_METRICS" in os.environ:
-        env_config["enable_metrics"] = _parse_bool(
-            os.environ["SW4RM_ENABLE_METRICS"]
-        )
-
-    if "SW4RM_ENABLE_TRACING" in os.environ:
-        env_config["enable_tracing"] = _parse_bool(
-            os.environ["SW4RM_ENABLE_TRACING"]
-        )
-
-    if "SW4RM_METRICS_BACKEND" in os.environ:
-        env_config["metrics_backend"] = _normalize_metrics_backend(
-            os.environ["SW4RM_METRICS_BACKEND"]
-        )
-
-    if "SW4RM_METRICS_HOST" in os.environ:
-        env_config["metrics_host"] = os.environ["SW4RM_METRICS_HOST"]
-
-    if "SW4RM_METRICS_PORT" in os.environ:
-        try:
-            env_config["metrics_port"] = int(os.environ["SW4RM_METRICS_PORT"])
-        except ValueError:
-            logging.warning("Invalid SW4RM_METRICS_PORT value, using default")
-
-    if "SW4RM_METRICS_NAMESPACE" in os.environ:
-        env_config["metrics_namespace"] = os.environ["SW4RM_METRICS_NAMESPACE"]
-
-    if "SW4RM_METRICS_TAGS" in os.environ:
-        env_config["metrics_tags"] = _parse_tags(
-            os.environ["SW4RM_METRICS_TAGS"]
-        )
-
-    if "SW4RM_METRICS_SAMPLE_RATE" in os.environ:
-        try:
-            env_config["metrics_sample_rate"] = float(
-                os.environ["SW4RM_METRICS_SAMPLE_RATE"]
-            )
-        except ValueError:
-            logging.warning("Invalid SW4RM_METRICS_SAMPLE_RATE value, using default")
-
-    # Log level
-    if "SW4RM_LOG_LEVEL" in os.environ:
-        env_config["log_level"] = os.environ["SW4RM_LOG_LEVEL"].upper()
-
+            logging.warning(f"Invalid {env_name} value, using default")
     return env_config
+
+
+def _env_settings() -> dict[str, tuple[str, Callable[[str], Any]]]:
+    """Each environment variable, the config key it sets, and how to read it."""
+    return {
+        "SW4RM_ROUTER_ADDR": ("router_addr", str),
+        "SW4RM_REGISTRY_ADDR": ("registry_addr", str),
+        "SW4RM_DEFAULT_TIMEOUT_MS": ("default_timeout_ms", int),
+        "SW4RM_MAX_RETRIES": ("max_retries", int),
+        "SW4RM_ENABLE_METRICS": ("enable_metrics", _parse_bool),
+        "SW4RM_ENABLE_TRACING": ("enable_tracing", _parse_bool),
+        "SW4RM_METRICS_BACKEND": ("metrics_backend", _normalize_metrics_backend),
+        "SW4RM_METRICS_HOST": ("metrics_host", str),
+        "SW4RM_METRICS_PORT": ("metrics_port", int),
+        "SW4RM_METRICS_NAMESPACE": ("metrics_namespace", str),
+        "SW4RM_METRICS_TAGS": ("metrics_tags", _parse_tags),
+        "SW4RM_METRICS_SAMPLE_RATE": ("metrics_sample_rate", float),
+        "SW4RM_LOG_LEVEL": ("log_level", str.upper),
+    }
 
 
 def _parse_bool(value: str) -> bool:

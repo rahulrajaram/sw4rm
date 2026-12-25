@@ -330,7 +330,6 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                     message=f"Handoff request '{request_id}' not found"
                 )
 
-            old_status = self._status.get(request_id)
             self._status[request_id] = new_status
 
             # Clean up pending queue if still there

@@ -299,6 +299,68 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             )
         return router_pb2.DeliveryAckResponse(recorded=recorded)
 
+    def _replay_in_flight(self, agent_id: str) -> None:
+        """Queue rows a previous stream delivered but its consumer never acked.
+
+        Call with the lock held.
+        """
+        for seq, blob in self._state_store.reset_in_flight(agent_id):
+            envelope = common_pb2.Envelope()
+            try:
+                envelope.ParseFromString(blob)
+            except Exception:
+                self._state_store.dequeue_message(seq)
+                continue
+            # In-flight rows are by definition not sitting in the queue; drop
+            # any stale index entry from a broken stream and re-enqueue
+            # unconditionally. mark_in_flight in the stream loop is the
+            # delivery-side dedup authority.
+            self._queue_index_map[agent_id].pop(seq, None)
+            try:
+                self.agent_queues[agent_id].put_nowait((seq, envelope))
+                self._queue_index_map[agent_id][seq] = None
+            except queue.Full:
+                logging.warning(
+                    f"Replay queue full for {agent_id}; seq={seq} stays pending"
+                )
+
+    def _drained(self, agent_id: str) -> bool:
+        """Whether shutdown has begun and this agent has nothing left to receive."""
+        if not self._shutdown_manager.is_draining:
+            return False
+        with self.lock:
+            return self.agent_queues[agent_id].empty()
+
+    def _stream_queue(self, agent_id: str, context):
+        """Yield queued messages until the consumer leaves or shutdown drains."""
+        while context.is_active() and not self._drained(agent_id):
+            try:
+                seq, envelope = self.agent_queues[agent_id].get(timeout=1.0)
+            except queue.Empty:
+                continue
+            # If this stream's consumer died while we were blocked in get(),
+            # hand the item back to the queue instead of marking it in-flight
+            # (which would park it until the ack lease expires).
+            if not context.is_active():
+                try:
+                    self.agent_queues[agent_id].put_nowait((seq, envelope))
+                except queue.Full:
+                    # Leave pending in the store; sweep/stream-start replays
+                    # it. No data loss.
+                    pass
+                return
+            # Consumer-ACK contract: mark in-flight instead of deleting. The
+            # row is released by AckDelivery, or redelivered after the ack
+            # lease expires.
+            if self._state_store.mark_in_flight(seq):
+                yield router_pb2.StreamItem(msg=envelope, seq=seq)
+                self._queue_index_map[agent_id].pop(seq, None)
+                logging.debug(f"Streamed message seq={seq} to {agent_id} (in-flight, awaiting ack)")
+            else:
+                logging.debug(
+                    f"Skipped streaming seq={seq} to {agent_id}; row no longer pending"
+                )
+
     def StreamIncoming(self, request, context):
         """Stream incoming messages for a specific agent."""
         agent_id = request.agent_id
@@ -311,73 +373,15 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         with self._shutdown_manager.track_request("StreamIncoming"):
             with self.lock:
                 self._ensure_agent_queue(agent_id)
-                # A (re)connecting consumer may have in-flight rows from a
-                # previous stream it never acked. Reset them to pending and
-                # replay, so the reconnecting consumer is redelivered.
-                for seq, blob in self._state_store.reset_in_flight(agent_id):
-                    envelope = common_pb2.Envelope()
-                    try:
-                        envelope.ParseFromString(blob)
-                    except Exception:
-                        self._state_store.dequeue_message(seq)
-                        continue
-                    # In-flight rows are by definition not sitting in the
-                    # queue; drop any stale index entry from a broken stream
-                    # and re-enqueue unconditionally. mark_in_flight in the
-                    # stream loop is the delivery-side dedup authority.
-                    self._queue_index_map[agent_id].pop(seq, None)
-                    try:
-                        self.agent_queues[agent_id].put_nowait((seq, envelope))
-                        self._queue_index_map[agent_id][seq] = None
-                    except queue.Full:
-                        logging.warning(
-                            f"Replay queue full for {agent_id}; seq={seq} stays pending"
-                        )
-                if agent_id not in self.active_streams:
-                    self.active_streams[agent_id] = []
-                self.active_streams[agent_id].append(context)
-
+                self._replay_in_flight(agent_id)
+                self.active_streams.setdefault(agent_id, []).append(context)
             try:
-                while context.is_active():
-                    if self._shutdown_manager.is_draining:
-                        with self.lock:
-                            queue_empty = self.agent_queues[agent_id].empty()
-                        if queue_empty:
-                            break
-                    try:
-                        seq, envelope = self.agent_queues[agent_id].get(timeout=1.0)
-                        # If this stream's consumer died while we were blocked
-                        # in get(), hand the item back to the queue instead of
-                        # marking it in-flight (which would park it until the
-                        # ack lease expires).
-                        if not context.is_active():
-                            try:
-                                self.agent_queues[agent_id].put_nowait((seq, envelope))
-                            except queue.Full:
-                                # Leave pending in the store; sweep/stream-start
-                                # replays it. No data loss.
-                                pass
-                            break
-                        # Consumer-ACK contract: mark in-flight instead of
-                        # deleting. The row is released by AckDelivery, or
-                        # redelivered after the ack lease expires.
-                        if self._state_store.mark_in_flight(seq):
-                            stream_item = router_pb2.StreamItem(msg=envelope, seq=seq)
-                            yield stream_item
-                            self._queue_index_map[agent_id].pop(seq, None)
-                            logging.debug(f"Streamed message seq={seq} to {agent_id} (in-flight, awaiting ack)")
-                        else:
-                            logging.debug(
-                                f"Skipped streaming seq={seq} to {agent_id}; row no longer pending"
-                            )
-                    except queue.Empty:
-                        continue
-                    except Exception as e:
-                        logging.error(f"Error streaming to {agent_id}: {e}")
-                        break
+                yield from self._stream_queue(agent_id, context)
+            except Exception as e:
+                logging.error(f"Error streaming to {agent_id}: {e}")
             finally:
                 with self.lock:
-                    if agent_id in self.active_streams and context in self.active_streams[agent_id]:
+                    if context in self.active_streams.get(agent_id, []):
                         self.active_streams[agent_id].remove(context)
                 logging.info(f"Stream ended for agent: {agent_id}")
 
