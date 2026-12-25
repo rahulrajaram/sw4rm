@@ -337,6 +337,13 @@ describe('PersistentActivityBuffer durability', () => {
     expect(open(file).getByIdempotencyToken('t')?.message_id).toBe('done');
   });
 
+  it('finds a token although a message without an ID is recorded', () => {
+    const buffer = new PersistentActivityBuffer({ persistence: new JSONFilePersistence(tempFile()) });
+    buffer.recordIncoming({});
+    buffer.recordIncoming({ message_id: 'm1', idempotency_token: 't' });
+    expect(buffer.getByIdempotencyToken('t')?.message_id).toBe('m1');
+  });
+
   it('says what a persistence backend needs', () => {
     const persistence = new RuntimeFiles(path.dirname(tempFile()));
     expect(() => new PersistentActivityBuffer({ persistence: persistence as never }))
@@ -364,6 +371,18 @@ it.each([false, true])('has a default file of its own (old default file present:
 
 describe('one writer per activity file', () => {
   const open = (file: string) => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
+
+  it('does not overwrite a newer buffer when both opened the file before its directory existed', () => {
+    const file = path.join(path.dirname(tempFile()), 'later', 'activity.json');
+    const open = () => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
+    const older = open();
+    const newer = open();
+    newer.recordIncoming({ message_id: 'new' });
+    newer.flush();
+    older.recordIncoming({ message_id: 'old' });
+    expect(() => older.flush()).toThrow('in use');
+    expect(open().get('new')).toBeDefined();
+  });
 
   it('lets a newer buffer in the process take over', () => {
     const file = tempFile();

@@ -227,7 +227,7 @@ function defaultActivityFile(): string {
 export class JSONFilePersistence implements PersistenceBackend {
   private readonly journal: ActivityJournal;
 
-  private locked = false;
+  private loaded = false;
 
   constructor(private filePath: string = defaultActivityFile()) {
     this.journal = new ActivityJournal(`${filePath}.journal`, filePath);
@@ -235,18 +235,19 @@ export class JSONFilePersistence implements PersistenceBackend {
 
   /** Become the only writer, or, with `renew`, check that this still is. */
   private own(renew: boolean): void {
-    if (!lockFile(this.filePath, this, renew && this.locked)) {
+    if (!lockFile(this.filePath, this, renew && this.loaded)) {
       throw new Error(
         `Activity file ${this.filePath} is in use by another buffer or process. Use another file.`,
       );
     }
-    this.locked = true;
+    this.loaded = true;
   }
 
   load(): { records: Record<string, EnvelopeRecord>; order: string[] } {
     if (existsSync(dirname(this.filePath))) {
       this.own(false);
     }
+    this.loaded = true; // Without a directory there is nothing to lock yet.
     this.journal.stop();
     // Reading happens outside the `try`: a file that cannot be read is not
     // corrupt, and starting without its records would be wrong.
@@ -444,7 +445,8 @@ export class PersistentActivityBuffer {
   private claimToken(rec: EnvelopeRecord): void {
     const token = rec.envelope.idempotency_token;
     if (typeof token !== 'string' || token === '') return;
-    const holder = this.byId.get(this.byIdempotencyToken.get(token) ?? '');
+    const holderId = this.byIdempotencyToken.get(token);
+    const holder = holderId === undefined ? undefined : this.byId.get(holderId);
     const done = rec.ack_stage === AckStage.FULFILLED;
     const replaces = !holder || holder === rec || (
       holder.ack_stage !== AckStage.FULFILLED && (done || isFinished(holder))
