@@ -67,3 +67,10 @@ def test_the_preemption_message_of_the_readme_reaches_the_safe_point():
     payload = b'{"type": "PREEMPT_REQUEST", "reason": "urgent"}'
     agent.on_control({"content_type": "application/json", "payload": payload})
     assert agent.safe_point()
+
+
+@pytest.mark.parametrize("payload", [b"[]", b"3", b"null", b'"PREEMPT_REQUEST"', b"{", b"\xff"])
+def test_a_control_payload_that_is_no_object_is_ignored(payload):
+    agent = Agent("a", "A")
+    agent.on_control({"content_type": "application/json", "payload": payload})
+    assert not agent.safe_point()

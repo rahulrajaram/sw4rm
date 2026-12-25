@@ -323,7 +323,9 @@ class Agent:
     def on_control(self, envelope: dict) -> None:
         """Handle a control message.
 
-        Control messages include preemption requests and shutdown controls.
+        Control messages include preemption requests and shutdown controls. The
+        default ignores those that name another agent in ``to``, because the
+        reference router delivers every message to every agent.
 
         Args:
             envelope: The control message envelope dictionary.
@@ -336,6 +338,10 @@ class Agent:
                 body = json.loads(msg.get("payload", b""))
             except Exception:
                 body = {}
+            if not isinstance(body, dict):
+                return
+            if isinstance(body.get("to"), str) and body["to"] != self.agent_id:
+                return
             if body.get("type") == "PREEMPT_REQUEST":
                 self._preemption.requested = True
                 self._preemption.reason = body.get("reason")

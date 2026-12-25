@@ -19,6 +19,7 @@ import router_service  # noqa: E402
 import state_store  # noqa: E402
 from registry_service import RegistryServiceImpl  # noqa: E402
 from sw4rm.protos import common_pb2, registry_pb2, router_pb2, router_pb2_grpc  # noqa: E402
+from sw4rm.runtime.agent import Agent  # noqa: E402
 
 DEADLINE = 20
 
@@ -276,3 +277,21 @@ def test_the_log_is_bounded_but_keeps_messages_that_are_still_queued(tmp_path, m
 def test_the_database_is_private_to_its_user(tmp_path):
     store = _store(tmp_path)
     assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
+
+
+@pytest.mark.parametrize("to, preempted", [
+    ({}, ["a", "b"]), ({"to": "a"}, ["a"]), ({"to": "nobody"}, []), ({"to": None}, ["a", "b"]),
+])
+def test_everybody_gets_a_control_message_and_only_the_named_agent_obeys(
+    start_router, to, preempted
+):
+    _, stub = start_router()
+    agents = [Agent(name, name) for name in ("a", "b")]
+    streams = [_open(stub, agent.agent_id) for agent in agents]
+    payload = json.dumps({"type": "PREEMPT_REQUEST", "reason": "urgent", **to}).encode()
+    _send(stub, _envelope("c-1", "scheduler", common_pb2.CONTROL, payload=payload))
+    for agent, stream in zip(agents, streams):
+        message = next(stream).msg
+        assert message.payload == payload
+        agent.on_control({"content_type": message.content_type, "payload": message.payload})
+    assert [agent.agent_id for agent in agents if agent.safe_point()] == preempted

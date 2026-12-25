@@ -243,8 +243,10 @@ Manages task scheduling and agent execution lifecycle. The reference scheduler o
 records these requests: it tells no agent about a task, a preemption or a shutdown,
 and no call reports that a task finished. `ok` and `enqueued` mean recorded, not done.
 To preempt a running agent, send it a CONTROL message with the content type
-`application/json` and the payload `{"type": "PREEMPT_REQUEST", "reason": "..."}`,
-and pass that to `Agent.on_control`. Then `safe_point()` returns True.
+`application/json` and the payload
+`{"type": "PREEMPT_REQUEST", "to": "worker-1", "reason": "..."}`, and pass that to
+`Agent.on_control`. Then `safe_point()` returns True. Without `to`, every agent that
+gets the message obeys it.
 
 ```python
 from sw4rm.clients.scheduler import SchedulerClient
