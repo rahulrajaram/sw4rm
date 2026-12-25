@@ -895,9 +895,14 @@ mod tests {
         manager.auto_ack_fulfilled(id.clone(), None).await.unwrap();
         assert!(manager.get_pending_acks().unwrap().is_empty());
 
-        // Read the file, not memory: the update must already be saved.
-        drop(manager);
-        let saved = Box::new(JsonFilePersistence::new(&path));
+        // Copy the files before the manager is dropped, because that saves too.
+        let copy = dir.path().join("copy.json");
+        std::fs::copy(&path, &copy).unwrap();
+        let journal = dir.path().join("activity.json.journal");
+        if journal.exists() {
+            std::fs::copy(journal, dir.path().join("copy.json.journal")).unwrap();
+        }
+        let saved = Box::new(JsonFilePersistence::new(&copy));
         let reloaded = PersistentActivityBuffer::new(100, Some(saved)).unwrap();
         reloaded.get(&id).unwrap().unwrap()
     }
