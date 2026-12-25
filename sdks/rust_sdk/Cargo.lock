@@ -2736,6 +2736,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "hmac",
  "keyring",
  "mockall",
  "once_cell",

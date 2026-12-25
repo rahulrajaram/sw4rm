@@ -114,7 +114,8 @@ pub use types::*;
 // Phase 3: Re-export new modules
 pub use audit::{
     AuditPolicy, AuditProof, AuditRecord, Auditor, InMemoryAuditor, NoOpAuditor,
-    compute_envelope_hash, create_simple_proof, verify_audit_proof,
+    compute_envelope_hash, create_keyed_proof, create_simple_proof, verify_audit_proof,
+    verify_keyed_proof,
 };
 pub use policy_store::{
     EffectivePolicy, EscalationPolicy, ExecutionPolicy, InMemoryPolicyStore,

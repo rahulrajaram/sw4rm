@@ -142,21 +142,6 @@ class TestVerificationFunctions:
         assert proof.proof_id  # Should have a UUID
         assert proof.created_at  # Should have a timestamp
 
-    def test_create_simple_proof_deterministic_for_same_input(self):
-        """Test that proof creation is deterministic for same timestamp."""
-        env = build_envelope(
-            producer_id="agent-1",
-            message_type=C.DATA,
-            payload=b"test",
-        )
-        # Note: proofs will differ due to timestamp and UUID generation
-        # This tests that the proof is created successfully
-        proof1 = create_simple_proof(env, "agent-1")
-        proof2 = create_simple_proof(env, "agent-1")
-
-        assert proof1.proof_type == proof2.proof_type
-        # proof_data will differ due to timestamp in proof_input
-
     def test_verify_audit_proof_simple_hash(self):
         """Test verifying a simple hash proof."""
         env = build_envelope(
@@ -167,49 +152,6 @@ class TestVerificationFunctions:
         proof = create_simple_proof(env, "agent-1")
 
         assert verify_audit_proof(env, proof) is True
-
-    def test_verify_audit_proof_noop(self):
-        """Test verifying a no-op proof."""
-        env = build_envelope(
-            producer_id="agent-1",
-            message_type=C.DATA,
-        )
-        proof = AuditProof(
-            proof_id="test-id",
-            proof_type="noop",
-            proof_data=b"",
-            created_at="1234567890",
-        )
-        assert verify_audit_proof(env, proof) is True
-
-    def test_verify_audit_proof_invalid_simple_hash(self):
-        """Test verifying an invalid simple hash proof."""
-        env = build_envelope(
-            producer_id="agent-1",
-            message_type=C.DATA,
-        )
-        # Create proof with wrong size
-        proof = AuditProof(
-            proof_id="test-id",
-            proof_type="simple_hash",
-            proof_data=b"invalid",  # Wrong size
-            created_at="1234567890",
-        )
-        assert verify_audit_proof(env, proof) is False
-
-    def test_verify_audit_proof_unknown_type(self):
-        """Test verifying a proof with unknown type."""
-        env = build_envelope(
-            producer_id="agent-1",
-            message_type=C.DATA,
-        )
-        proof = AuditProof(
-            proof_id="test-id",
-            proof_type="unknown_type",
-            proof_data=b"some data",
-            created_at="1234567890",
-        )
-        assert verify_audit_proof(env, proof) is False
 
 
 class TestNoOpAuditor:
@@ -227,17 +169,6 @@ class TestNoOpAuditor:
         assert proof.proof_type == "noop"
         assert proof.proof_data == b""
         assert proof.verified is True
-
-    def test_verify_proof_always_true(self):
-        """Test NoOpAuditor always verifies proofs."""
-        auditor = NoOpAuditor()
-        proof = AuditProof(
-            proof_id="test",
-            proof_type="anything",
-            proof_data=b"anything",
-            created_at="123",
-        )
-        assert auditor.verify_proof(proof) is True
 
     def test_record_creates_record(self):
         """Test NoOpAuditor creates audit record."""
@@ -295,29 +226,7 @@ class TestInMemoryAuditor:
             message_type=C.DATA,
         )
         proof = auditor.create_proof(env, "send")
-        assert auditor.verify_proof(proof) is True
-
-    def test_verify_proof_noop(self):
-        """Test InMemoryAuditor verifies noop proofs."""
-        auditor = InMemoryAuditor()
-        proof = AuditProof(
-            proof_id="test",
-            proof_type="noop",
-            proof_data=b"",
-            created_at="123",
-        )
-        assert auditor.verify_proof(proof) is True
-
-    def test_verify_proof_invalid(self):
-        """Test InMemoryAuditor rejects invalid proofs."""
-        auditor = InMemoryAuditor()
-        proof = AuditProof(
-            proof_id="test",
-            proof_type="unknown",
-            proof_data=b"data",
-            created_at="123",
-        )
-        assert auditor.verify_proof(proof) is False
+        assert auditor.verify_proof(env, proof) is True
 
     def test_record_stores_record(self):
         """Test InMemoryAuditor stores audit records."""
@@ -446,7 +355,7 @@ class TestAuditWorkflow:
 
         # Create proof
         proof = auditor.create_proof(env, "send")
-        assert auditor.verify_proof(proof) is True
+        assert auditor.verify_proof(env, proof) is True
 
         # Record action with proof
         record = auditor.record(env, "send", proof)
@@ -519,4 +428,4 @@ class TestAuditWorkflow:
         # Each has a proof
         for record in records:
             assert record.proof is not None
-            assert auditor.verify_proof(record.proof) is True
+            assert auditor.verify_proof(env, record.proof) is True

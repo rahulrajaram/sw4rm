@@ -2035,3 +2035,224 @@
            (is (equal "w" (get-secret (make-file-backend path) "k")))
            (is (= 1 (length (uiop:directory-files directory)))))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
+
+
+;;; =======================================================================
+;;;  8. Audit proofs
+;;; =======================================================================
+
+(def-suite audit-suite :description "Audit proofs" :in sw4rm-suite)
+(in-suite audit-suite)
+
+(defparameter *audit-test-key* (babel:string-to-octets "0123456789abcdef0123456789abcdef"))
+
+(defparameter *audit-changes*
+  '((:message-id "other") (:idempotency-token "other") (:producer-id "other")
+    (:correlation-id "other") (:parent-correlation-id "other")
+    (:sequence-number 99) (:retry-count 99) (:message-type 1)
+    (:content-type "other") (:content-length 99) (:repo-id "other")
+    (:worktree-id "other") (:hlc-timestamp "other") (:ttl-ms 99)
+    (:timestamp nil) (:timestamp (:seconds 6 :nanos 6))
+    (:timestamp (:seconds 5 :nanos 7)) (:payload #(9 9)))
+  "A different value for every envelope field that a proof covers.")
+
+(defun %audit-envelope ()
+  (make-envelope :producer-id "agent-1" :message-type 2
+                 :payload (coerce #(0 255 65) '(vector (unsigned-byte 8)))
+                 :parent-correlation-id "parent" :repo-id "repo" :worktree-id "tree"
+                 :timestamp '(:seconds 5 :nanos 6)))
+
+(defun %with-field (envelope field value)
+  "A copy of ENVELOPE in which FIELD is VALUE."
+  (let ((copy (copy-list envelope)))
+    (setf (getf copy field) value)
+    copy))
+
+(defun %with-slot (proof slot value)
+  "A copy of PROOF in which SLOT is VALUE."
+  (let ((copy (copy-structure proof)))
+    (setf (slot-value copy (find-symbol (symbol-name slot) :sw4rm-sdk)) value)
+    copy))
+
+(defun %both-kinds (envelope)
+  "Each kind of proof for ENVELOPE, paired with the function that checks it."
+  (list (cons (create-simple-proof envelope :actor-id "agent-2" :action :receive)
+              #'verify-audit-proof)
+        (cons (create-keyed-proof envelope *audit-test-key*
+                                  :actor-id "agent-2" :action :receive)
+              (lambda (proof envelope)
+                (verify-keyed-proof proof envelope *audit-test-key*)))))
+
+(defun %audit-vector-envelope (fields)
+  (loop for (field . kind) in '((:message-id) (:idempotency-token) (:producer-id)
+                                (:correlation-id) (:parent-correlation-id)
+                                (:content-type) (:repo-id) (:worktree-id) (:hlc-timestamp)
+                                (:sequence-number . :integer) (:retry-count . :integer)
+                                (:message-type . :integer) (:content-length . :integer)
+                                (:ttl-ms . :integer) (:timestamp . :timestamp)
+                                (:payload . :payload))
+        for name = (if (eq kind :payload)
+                       "payload_hex"
+                       (substitute #\_ #\- (string-downcase (symbol-name field))))
+        for value = (%json-object-get fields name)
+        when value
+          append (list field
+                       (ecase kind
+                         ((nil) value)
+                         (:integer (parse-integer value))
+                         (:payload (ironclad:hex-string-to-byte-array value))
+                         (:timestamp
+                          (list :seconds (parse-integer (%json-object-get value "seconds"))
+                                :nanos (parse-integer (%json-object-get value "nanos"))))))))
+
+(test timestamp-presence-survives-every-decoder
+  "A missing timestamp and a zero one are different messages."
+  (let* ((missing (loop for (key value) on (%audit-envelope) by #'cddr
+                        unless (eq key :timestamp) append (list key value)))
+         (zero (%with-field missing :timestamp '(:seconds 0 :nanos 0))))
+    (loop for (envelope other) in (list (list missing zero) (list zero missing))
+          for wire = (encode-envelope envelope)
+          do (dolist (received (list (decode-envelope wire)
+                                     (decode-protocol-message "sw4rm.common.Envelope" wire)))
+               (is (equalp wire (encode-envelope received)))
+               (loop for (proof . verify) in (%both-kinds envelope)
+                     do (is (funcall verify proof received)))
+               (loop for (proof . verify) in (%both-kinds other)
+                     do (is (not (funcall verify proof received))))))))
+
+(test audit-shared-vectors
+  (let ((vectors
+          (with-open-file (stream (merge-pathnames
+                                   #P"../../tests/conformance_vectors/audit_proof_vectors.json"
+                                   (asdf:system-source-directory :sw4rm-sdk))
+                                  :external-format :utf-8)
+            ;; By default CL-JSON would turn "sha256" into "sha-256".
+            (let ((json:*json-identifier-name-to-lisp* #'identity))
+              (%json-array->list (%json-object-get (json:decode-json stream) "vectors"))))))
+    (is (plusp (length vectors)))
+    (dolist (vector vectors)
+      (flet ((value (name) (%json-object-get vector name)))
+        (let ((envelope (%audit-vector-envelope (value "envelope")))
+              (id (value "id")))
+          (flet ((proof (type data)
+                   (make-audit-proof :proof-type type :proof-data data
+                                     :proof-id (value "proof_id")
+                                     :actor-id (value "actor_id")
+                                     :action (value "action")
+                                     :created-at (value "created_at"))))
+            (is (string= (value "envelope_sha256") (compute-envelope-hash envelope))
+                "Envelope hash differs for ~A" id)
+            (is (verify-audit-proof (proof :sha256-hash (value "simple_hash")) envelope)
+                "Simple proof differs for ~A" id)
+            (is (verify-keyed-proof (proof :hmac-sha256 (value "hmac_sha256")) envelope
+                                    (ironclad:hex-string-to-byte-array (value "key_hex")))
+                "Keyed proof differs for ~A" id)))))))
+
+(test audit-changes-name-every-wire-field
+  (is (null (set-exclusive-or
+             (cons :state (mapcar #'first *audit-changes*))
+             (mapcar #'first (sw4rm-sdk::protocol-message-fields "sw4rm.common.Envelope"))))))
+
+(test audit-proof-covers-the-envelope
+  (let ((envelope (%audit-envelope)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (funcall verify proof envelope))
+             (loop for (field value) in *audit-changes*
+                   do (is (not (funcall verify proof (%with-field envelope field value)))
+                          "~A missed a change to ~A" (audit-proof-proof-type proof) field))
+             (loop for (field value) in '((:state 5) (:audit-proof #(1)) (:audit-policy-id "other")
+                                          (:effective-policy-id "other"))
+                   do (is (funcall verify proof (%with-field envelope field value))
+                          "~A must not cover ~A" (audit-proof-proof-type proof) field)))))
+
+(test audit-proof-covers-its-own-details
+  (let ((envelope (%audit-envelope)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (loop for (slot value)
+                     in `((:proof-id "other") (:actor-id "other") (:action "send")
+                          (:created-at ,(1+ (audit-proof-created-at proof)))
+                          (:proof-data ,(make-string 64 :initial-element #\0)))
+                   do (is (not (funcall verify (%with-slot proof slot value) envelope))
+                          "~A missed a change to ~A" (audit-proof-proof-type proof) slot)))))
+
+(test audit-bad-proof-data-is-rejected
+  (let* ((envelope (%audit-envelope))
+         (octets (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (not (funcall verify proof (%audit-envelope))))
+             (dolist (data (list octets (ironclad:byte-array-to-hex-string octets)
+                                 (subseq (audit-proof-proof-data proof) 0 62) "" nil))
+               (is (not (funcall verify (%with-slot proof :proof-data data) envelope))
+                   "~A accepted ~S" (audit-proof-proof-type proof) data)))))
+
+(test audit-wrong-proof-type-is-rejected
+  (let* ((envelope (%audit-envelope))
+         (kinds (%both-kinds envelope))
+         (simple (car (first kinds)))
+         (keyed (car (second kinds)))
+         (plain-auditor (make-instance 'in-memory-auditor))
+         (keyed-auditor (make-instance 'in-memory-auditor :key *audit-test-key*))
+         (no-op (make-instance 'no-op-auditor)))
+    (dolist (bad (list (create-proof no-op envelope nil)
+                       (%with-slot simple :proof-type :other)
+                       (%with-slot keyed :proof-type :other)
+                       (%with-slot simple :proof-type nil)))
+      (is (not (verify-audit-proof bad envelope)))
+      (is (not (verify-keyed-proof bad envelope *audit-test-key*)))
+      (is (not (verify-proof plain-auditor bad envelope)))
+      (is (not (verify-proof keyed-auditor bad envelope)))
+      (is (verify-proof no-op bad envelope)))
+    (is (not (verify-audit-proof keyed envelope)))
+    (is (not (verify-keyed-proof simple envelope *audit-test-key*)))
+    (is (not (verify-audit-proof (%with-slot keyed :proof-type :sha256-hash) envelope)))
+    (is (not (verify-keyed-proof (%with-slot simple :proof-type :hmac-sha256)
+                                 envelope *audit-test-key*)))))
+
+(test audit-wrong-or-empty-key
+  (let* ((envelope (%audit-envelope))
+         (proof (create-keyed-proof envelope *audit-test-key*)))
+    (is (not (verify-keyed-proof proof envelope (babel:string-to-octets "wrong"))))
+    (dolist (key '(#() nil))
+      (signals validation-error (create-keyed-proof envelope key))
+      (signals validation-error (verify-keyed-proof proof envelope key)))
+    (signals validation-error
+      (create-proof (make-instance 'in-memory-auditor :key #()) envelope nil))))
+
+(test audit-in-memory-auditor
+  (let* ((envelope (%audit-envelope))
+         (plain (make-instance 'in-memory-auditor))
+         (keyed (make-instance 'in-memory-auditor :key *audit-test-key* :actor-id "agent-2"))
+         (simple-proof (create-proof plain envelope nil))
+         (keyed-proof (create-proof keyed envelope nil :action :receive)))
+    (is (eq :sha256-hash (audit-proof-proof-type simple-proof)))
+    (is (string= "agent-1" (audit-proof-actor-id simple-proof)))
+    (is (verify-proof plain simple-proof envelope))
+    (is (not (verify-proof plain simple-proof (%audit-envelope))))
+    (is (not (verify-proof plain keyed-proof envelope)))
+    (is (eq :hmac-sha256 (audit-proof-proof-type keyed-proof)))
+    (is (string= "agent-2" (audit-proof-actor-id keyed-proof)))
+    (is (verify-proof keyed keyed-proof envelope))
+    (is (not (verify-proof keyed simple-proof envelope)))
+    (is (verify-proof keyed (%with-slot keyed-proof :action "receive") envelope))
+    (is (not (verify-proof keyed (%with-slot keyed-proof :action :send) envelope)))
+    (let ((record (create-audit-record :envelope-id "e1" :action :send :proof simple-proof)))
+      (is (stringp (record-audit plain record)))
+      (is (equal (list record) (query-records plain :envelope-id "e1")))
+      (is (null (query-records plain :action :receive))))))
+
+(test audit-received-envelope-verifies
+  "Every shape in which the SDK hands over a received envelope."
+  (let* ((envelope (%audit-envelope))
+         (wire (encode-envelope envelope))
+         (item (encode-protocol-message
+                "sw4rm.router.StreamItem"
+                (list :msg (decode-protocol-message "sw4rm.common.Envelope" wire) :seq 3))))
+    (loop for (proof . verify) in (%both-kinds envelope)
+          do (is (funcall verify proof (decode-envelope wire)))
+             (is (funcall verify proof (decode-protocol-message "sw4rm.common.Envelope" wire)))
+             (is (funcall verify proof (sw4rm-sdk::decode-stream-item item))))))
+
+(test audit-unknown-envelope-field-is-an-error
+  (let ((envelope (list* :typo 1 (%audit-envelope))))
+    (signals validation-error (compute-envelope-hash envelope))
+    (signals validation-error (create-simple-proof envelope))))

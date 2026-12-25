@@ -10,6 +10,9 @@ Shared vectors consumed by Python, JS/TS, Rust, Elixir and Common Lisp adapter t
   `--write` after a reviewed schema change. Never hand-edit generated vectors.
 - `idempotency_vectors.json`: the portable bytes-v1 token algorithm; legacy
   JSON/plist helpers are excluded because their serialization differs.
+- `audit_proof_vectors.json`: the envelope hash, simple proof and keyed proof
+  defined in `documentation/clients/audit-proofs.md`. The expected values were
+  computed from that definition, not by an SDK. Integers are decimal strings.
 
 - `sw4_005_delegation_vectors.json` (`version: 2`)
 - `sw4_004_cancellation_vectors.json` (`version: 1`)

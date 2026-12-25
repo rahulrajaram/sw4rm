@@ -286,6 +286,30 @@ See documentation/protocol/spec.md for the canonical protocol specification.")
    #:score-summary-vote-count
    #:aggregate-votes)
 
+  ;; Audit proofs and records
+  (:export
+   #:audit-proof
+   #:make-audit-proof
+   #:audit-proof-proof-id
+   #:audit-proof-proof-type
+   #:audit-proof-proof-data
+   #:audit-proof-created-at
+   #:audit-proof-verified
+   #:audit-proof-actor-id
+   #:audit-proof-action
+   #:compute-envelope-hash
+   #:create-simple-proof
+   #:create-keyed-proof
+   #:verify-audit-proof
+   #:verify-keyed-proof
+   #:create-proof
+   #:verify-proof
+   #:record-audit
+   #:query-records
+   #:create-audit-record
+   #:in-memory-auditor
+   #:no-op-auditor)
+
   ;; Persistence backends
   (:export
    #:persistence-error

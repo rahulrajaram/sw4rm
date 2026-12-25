@@ -137,6 +137,7 @@ qualification. Missing native transport produces an error on network calls.
 | Score summary | Arithmetic mean, bounds, population deviation, confidence weighting and zero-confidence fallback |
 | Quorum | Distinct critics, thresholds, timeout actions and injected abstentions |
 | Portable idempotency | Eight shared vectors covering empty, binary and Unicode inputs and producer/operation changes |
+| Audit proofs | Eight shared vectors for simple and keyed proofs, including Unicode, binary payloads and 64-bit integers; a change to any covered field is rejected |
 | Envelope construction | Parent correlation, timestamps and payload survive the protobuf boundary; integer precision is preserved |
 
 Envelope builders preserve `parent_correlation_id`. Python `RouterClient` and
@@ -150,6 +151,8 @@ annotations: the canonical Envelope schema has no fields for them. They are not
 sent as envelope fields. Raw `ProtocolClient` inputs must use the canonical
 schema. Persistence formats, local object models, and helper defaults such as
 binary payload MIME types remain language-specific.
+
+An [audit proof](clients/audit-proofs.md) therefore has to be sent separately.
 
 ### Portable idempotency without changing existing tokens
 

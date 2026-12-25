@@ -24,16 +24,20 @@ class AuditProof:
 
     Attributes:
         proof_id: Unique identifier for this proof
-        proof_type: Type of proof (e.g., "simple_hash", "zk_proof", "signature")
+        proof_type: Type of proof ("simple_hash", "hmac_sha256", "noop", or your own)
         proof_data: The actual proof data as bytes
         created_at: Timestamp when the proof was created (HLC or unix ms)
-        verified: Whether this proof has been verified
+        verified: Set by the application; the SDK's checks do not read it
+        actor_id: Who performed the action, covered by the proof
+        action: What was done to the envelope, covered by the proof
     """
     proof_id: str
     proof_type: str
     proof_data: bytes
     created_at: str
     verified: bool = False
+    actor_id: str = ""
+    action: str = ""
 
 
 @dataclass

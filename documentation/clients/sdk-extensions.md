@@ -23,6 +23,7 @@ Each row links to the page that documents the feature in use.
 | Envelope-Level Message Tracking | Python | `ActivityBuffer` | [Activity Client](activity.md) · [Activity Buffer](../protocol/activity-buffer.md) |
 | Extended Envelope Fields | Python, JavaScript/TypeScript, Rust | envelope builders and proto adapters | [Message Types](../protocol/messages.md) |
 | Voting / Aggregation Analytics | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | voting helpers and aggregators | [Voting Strategies](../protocol/voting-strategies.md) |
+| Audit Proofs | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `audit` modules | [Audit Proofs](audit-proofs.md) |
 | Persistence Backends | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | JSON/file-backed stores and runtime persistence | [Persistence and recovery](../quickstart/persistence.md) |
 
 ## Notes

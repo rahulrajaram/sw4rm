@@ -153,6 +153,25 @@ file implementations flush a temporary snapshot, atomically replace the target,
 and sync its directory where supported. These are single-writer stores, not a
 shared database. See [SDK coverage](protocol/implementation.md).
 
+## Audit proofs
+
+In 0.6.0 the audit check accepted any 32 bytes, or any no-op proof, for any
+envelope in Python, JavaScript and Rust. A proof now matches only the envelope,
+actor and action it was made for. See [Audit Proofs](clients/audit-proofs.md).
+
+To upgrade:
+
+- Discard old proofs. They do not match the new format.
+- Pass the envelope when checking a proof. In Python, `Auditor.verify_proof`
+  takes `(envelope, proof)`, and JavaScript and Rust follow the same order. Your
+  own auditors need the new argument too.
+- In Rust, also pass the actor and action to `create_simple_proof`. `AuditProof`
+  has two new fields, `actor_id` and `action`.
+- In Common Lisp, `create-proof` methods must accept `&key action`.
+- In Elixir and Common Lisp, a proof can only be made for an envelope. Any other
+  key in the map or property list is an error.
+- Use a keyed proof if someone might change records on purpose.
+
 ## Validation and publication
 
 See the dated [verification record](release-verification.md) for actual suite

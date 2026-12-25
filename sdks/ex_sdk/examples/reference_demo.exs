@@ -46,7 +46,7 @@ idem_token = Sw4rm.Envelope.make_idempotency_token(config.agent_id, "data_send",
 env =
   Sw4rm.Envelope.new(
     producer_id: config.agent_id,
-    message_type: "DATA",
+    message_type: :data,
     payload: payload,
     idempotency_token: idem_token,
     parent_correlation_id: ""

@@ -156,6 +156,7 @@ nav:
     - Workflow Engine: clients/workflow-engine.md
     - Worktree Client: clients/worktree.md
     - Policy Store: clients/policy-store.md
+    - Audit Proofs: clients/audit-proofs.md
     - Shared Context Manager: clients/shared-context.md
     - Exceptions: clients/exceptions.md
     - Error Handling: clients/error-handling.md
