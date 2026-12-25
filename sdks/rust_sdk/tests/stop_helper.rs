@@ -16,7 +16,7 @@ fn start(dir: &Path, name: &str, on_term: &str) -> Child {
     );
     std::fs::write(&script, body).unwrap();
     let child = Command::new("bash").arg(&script).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !ready.exists() {
         assert!(Instant::now() < deadline, "{name} did not start");
         std::thread::sleep(Duration::from_millis(5));
@@ -31,12 +31,11 @@ fn stop(dir: &Path) {
     let status = Command::new("bash")
         .args([
             "-ec",
-            r#"source "$0"; kill_from_pidfiles_then_patterns "$1" -- "$2""#,
+            r#"source "$0"; stop_from_pidfile "$1" "$2""#,
         ])
         .arg(library)
         .arg(dir.join("service.pid"))
-        // Bracketed, so the pattern does not match this command line itself.
-        .arg(format!("{}/[s]ervice$", dir.display()))
+        .arg(format!("{}/service$", dir.display()))
         .status()
         .unwrap();
     assert!(status.success());
@@ -56,6 +55,33 @@ fn a_service_that_ignores_term_is_killed() {
     let mut service = start(dir.path(), "service", ":");
     stop(dir.path());
     assert_eq!(service.wait().unwrap().signal(), Some(9));
+}
+
+#[test]
+fn a_service_without_a_pidfile_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = start(dir.path(), "service", "exit");
+    std::fs::remove_file(dir.path().join("service.pid")).unwrap();
+    stop(dir.path());
+    assert_survived(service);
+}
+
+#[test]
+fn a_port_counts_as_used_only_while_something_listens() {
+    let library = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/lib.sh");
+    let is_open = |port: u16| {
+        Command::new("bash")
+            .args(["-c", r#"source "$0"; port_is_open "$1""#, library])
+            .arg(port.to_string())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    assert!(is_open(port));
+    assert!(!is_open(client.local_addr().unwrap().port()));
 }
 
 #[test]

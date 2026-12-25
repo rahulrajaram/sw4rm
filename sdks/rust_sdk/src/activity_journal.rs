@@ -1,14 +1,15 @@
 //! Append-only log of the activity changes made since the last full save.
 //!
 //! The first line names the full save it extends; each later line is one save.
-//! A full save starts a new generation, so a log left over from an earlier one
-//! no longer matches and is ignored. That makes a crash between the two files
-//! safe. Assumes a single writer.
+//! A full save starts a new generation and names the one it follows. A log of
+//! that earlier generation is left over from a crash between the two files and is
+//! ignored. A log of any other generation belongs to another full save: that is
+//! an error. The buffer's lock makes sure that there is a single writer.
 
-use crate::persistence::{sync_directory_of, PersistentActivityRecord};
+use crate::persistence::{beside, sync_directory_of, PersistentActivityRecord};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// Small buffers would otherwise be rewritten every few saves.
@@ -45,14 +46,16 @@ pub(crate) struct ActivityJournal {
 
 impl ActivityJournal {
     pub fn beside(snapshot: &Path) -> Self {
-        let mut path = snapshot.as_os_str().to_owned();
-        path.push(".journal");
         Self {
-            path: path.into(),
+            path: beside(snapshot, ".journal"),
             generation: None,
             size: 0,
             limit: 0,
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Refuse appends until the next full save.
@@ -108,6 +111,8 @@ impl ActivityJournal {
         let mut options = OpenOptions::new();
         if create {
             options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         } else {
             options.append(true);
         }
@@ -120,19 +125,31 @@ impl ActivityJournal {
         Ok(())
     }
 
+    /// The full save that the log on disk extends, or `None` if none is known.
+    pub fn generation_on_disk(&self) -> io::Result<Option<String>> {
+        let file = match fs::File::open(&self.path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            file => file?,
+        };
+        let mut first = Vec::new();
+        BufReader::new(file).read_until(b'\n', &mut first)?;
+        let header = serde_json::from_slice::<Header>(&first).ok();
+        Ok(header.map(|header| header.generation))
+    }
+
     /// Return the saves made since full save `generation`, oldest first.
+    /// `follows` is the generation before it.
     ///
     /// An unfinished last line belongs to a save that never completed and is
-    /// dropped. Any other unreadable line is an error.
+    /// dropped. Any other unreadable line is an error, and so are saves that
+    /// extend another full save.
     pub fn replay(
         &mut self,
         generation: Option<String>,
+        follows: Option<String>,
         snapshot_size: usize,
     ) -> io::Result<Vec<Entry>> {
         self.stop();
-        let Some(generation) = generation else {
-            return Ok(Vec::new());
-        };
         let data = match fs::read(&self.path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             data => data?,
@@ -142,15 +159,25 @@ impl ActivityJournal {
             .split_inclusive(|b| *b == b'\n')
             .map(|line| &line[..line.len() - 1]);
 
-        let Some(first) = lines.next() else {
-            self.start(generation, snapshot_size);
+        let header = lines.next().map(serde_json::from_slice::<Header>);
+        let header = header.transpose()?;
+        let current = header
+            .as_ref()
+            .filter(|header| Some(&header.generation) == generation.as_ref());
+        let Some(header) = current else {
+            let left_over = header.map(|header| header.generation);
+            if left_over.is_some() && left_over != follows && lines.next().is_some() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "it holds changes to another snapshot; restore that snapshot, or move \
+                     the log away to go on without them",
+                ));
+            }
+            if let Some(generation) = generation {
+                self.start(generation, snapshot_size);
+            }
             return Ok(Vec::new());
         };
-        let header: Header = serde_json::from_slice(first)?;
-        if header.generation != generation {
-            self.start(generation, snapshot_size);
-            return Ok(Vec::new());
-        }
         if header.version != VERSION {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -161,7 +188,7 @@ impl ActivityJournal {
             .map(serde_json::from_slice)
             .collect::<Result<Vec<Entry>, _>>()?;
         if complete == data.len() {
-            self.start(generation, snapshot_size);
+            self.start(header.generation.clone(), snapshot_size);
             self.size = data.len();
         }
         Ok(entries)

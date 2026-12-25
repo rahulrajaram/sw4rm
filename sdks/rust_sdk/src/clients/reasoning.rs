@@ -2,25 +2,29 @@ use crate::proto::sw4rm::reasoning::reasoning_proxy_client::ReasoningProxyClient
 use crate::proto::sw4rm::reasoning::{
     DebateEvaluateRequest, ParallelismCheckRequest, SummarizeRequest, TextSegment,
 };
-use crate::{Error, Result};
-use tonic::transport::{Channel, Endpoint};
+use std::time::Duration;
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 
 /// Client for interacting with the SW4RM Reasoning service
 #[derive(Debug, Clone)]
 pub struct ReasoningClient {
-    client: ReasoningProxyClient<Channel>,
+    client: ReasoningProxyClient<Connection>,
 }
 
 impl ReasoningClient {
-    /// Create a new reasoning client
+    /// Connect to the reasoning service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("reasoning", endpoint, timeout).await?;
         Ok(Self {
-            client: ReasoningProxyClient::new(channel),
+            client: ReasoningProxyClient::new(connection),
         })
     }
 

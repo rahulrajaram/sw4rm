@@ -42,6 +42,9 @@ async fn main() -> Result<()> {
         .build();
     let res = router.send_message(&env).await?;
     println!("accepted= {} reason= {}", res.accepted, res.reason);
+    if !res.accepted {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

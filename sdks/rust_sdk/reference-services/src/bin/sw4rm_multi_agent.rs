@@ -76,7 +76,7 @@ impl AnthropicClient {
     /// # Arguments
     ///
     /// * `api_key` - The Anthropic API key
-    /// * `model` - The model to use (e.g., "claude-sonnet-4-20250514")
+    /// * `model` - The model to use (e.g., "claude-sonnet-5-6")
     pub fn new(api_key: String, model: String) -> Self {
         Self {
             client: reqwest::Client::new(),
@@ -92,7 +92,7 @@ impl AnthropicClient {
         let api_key =
             std::env::var("ANTHROPIC_API_KEY").context("ANTHROPIC_API_KEY not set")?;
         let model = std::env::var("ANTHROPIC_MODEL")
-            .unwrap_or_else(|_| "claude-sonnet-4-20250514".to_string());
+            .unwrap_or_else(|_| "claude-sonnet-5-6".to_string());
         Ok(Self::new(api_key, model))
     }
 

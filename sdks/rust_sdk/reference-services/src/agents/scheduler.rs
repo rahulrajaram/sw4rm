@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tokio::time::{sleep, Duration};
 use tracing::{info, warn};
 
-use super::claude_cli::Claude;
+use super::claude_cli::{llm_allowed, Claude, ALLOW_LLM_ENV};
 use sw4rm_sdk::clients::{registry::RegistryClient, router::RouterClient};
 use sw4rm_sdk::constants;
 use sw4rm_sdk::envelope::EnvelopeBuilder;
@@ -32,21 +32,32 @@ pub async fn run_control() -> Result<()> {
         .with_capabilities(vec!["scheduler".into()]);
     let _ = registry.register(&agent).await;
 
-    // Heartbeats
+    // Heartbeats, until this function returns
     let mut hb_registry = RegistryClient::new(&registry_ep).await?;
-    tokio::spawn(async move { loop { let _ = hb_registry.heartbeat(&"scheduler", AgentState::Unspecified, None).await; sleep(Duration::from_secs(30)).await; } });
+    let mut heartbeats = tokio::task::JoinSet::new();
+    heartbeats.spawn(async move { loop { let _ = hb_registry.heartbeat(&"scheduler", AgentState::Unspecified, None).await; sleep(Duration::from_secs(30)).await; } });
 
     info!("[scheduler] waiting for CONTROL…");
     let mut claude = Claude::new(session_file());
-    let mut stream = router.stream_incoming(&agent_id).await?;
+    let mut stream = router.stream_incoming_with_seq(&agent_id).await?;
     while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
-        let env = match item { Ok(e) => e, Err(e) => { warn!("[scheduler] stream error: {}", e); continue; } };
+        let item = match item { Ok(e) => e, Err(e) => { warn!("[scheduler] stream error: {}", e); continue; } };
+        // Before the work: an LLM call can take longer than the router waits.
+        if let Err(e) = router.ack_delivered(&agent_id, item.seq).await { warn!("[scheduler] not acknowledged: {}", e); }
+        let env = item.envelope;
         if env.content_type != CT_SCHED_CMD { continue; }
         let payload_s = String::from_utf8(env.payload.clone()).unwrap_or_default();
         let cmd: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
         let stage = cmd.get("stage").and_then(|v| v.as_str()).unwrap_or("");
         let params = cmd.get("params").or_else(|| cmd.get("input")).cloned().unwrap_or(Value::Object(serde_json::Map::new()));
         let corr = env.correlation_id.clone();
+        // Every agent gets every message; without `to` it is for the scheduler.
+        if cmd.get("to").is_some_and(|to| to != "scheduler") { continue; }
+        let asks_llm = matches!(stage, "prompt" | "plan") || (stage == "run" && params.get("commands").is_none());
+        if asks_llm && !llm_allowed() {
+            warn!("[scheduler] {:?} refused: set {}=1 to let messages start LLM calls", stage, ALLOW_LLM_ENV);
+            continue;
+        }
 
         if stage == "prompt" || stage == "plan" {
             let user_text = params.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
@@ -73,7 +84,7 @@ pub async fn run_control() -> Result<()> {
                     "{}{}{}\n\nGuidance: {}",
                     "Return JSON ONLY as {\\\"commands\\\": { backend: { run_cmd }, frontend: { run_cmd } } }.",
                     " Execution cwd for agents is ./generated_app.",
-                    " Single program + arguments only (no shell compounds, no cd). Backend example: 'python3 backend/server.py'; Frontend example: 'python3 -m http.server 5173 --directory frontend'.",
+                    " An interpreter and a file only, without interpreter options (no shell compounds, no cd). Backend example: 'python3 backend/server.py'; Frontend example: 'python3 frontend/server.py'.",
                     guidance
                 );
                 let run_obj = claude.run(&run_prompt);

@@ -20,6 +20,7 @@
 //! Policy snapshots are immutable once stored. Each policy is versioned using
 //! timestamp-based UUIDs to ensure uniqueness and provide chronological ordering.
 
+use crate::persistence::{at_path, replace_file};
 use crate::{Error, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -275,8 +276,10 @@ pub trait PolicyStore: Send + Sync {
 
     /// Save a policy snapshot and return its policy_id.
     ///
-    /// If the policy has no version set, a new version is generated.
-    /// The policy snapshot is immutable once saved.
+    /// An empty version, or the default "1.0", is replaced by a new one, and an
+    /// empty `policy_id` by a generated ID, which is returned.
+    /// The policy snapshot is immutable once saved: saving a version that exists
+    /// is an error.
     ///
     /// # Arguments
     ///
@@ -357,17 +360,8 @@ impl PolicyStore for InMemoryPolicyStore {
             .ok_or_else(|| Error::Config(format!("Policy not found: {}", policy_id)))
     }
 
-    fn save_policy(&self, mut policy: EffectivePolicy) -> Result<String> {
-        // Generate version if not set or if using default
-        if policy.version.is_empty() || policy.version == "1.0" {
-            policy.version = generate_policy_version();
-        }
-
-        // Ensure policy_id is set
-        if policy.policy_id.is_empty() {
-            policy.policy_id = format!("policy_{}", Uuid::new_v4());
-        }
-
+    fn save_policy(&self, policy: EffectivePolicy) -> Result<String> {
+        let policy = complete(policy);
         let policy_id = policy.policy_id.clone();
 
         let mut policies = self
@@ -375,10 +369,7 @@ impl PolicyStore for InMemoryPolicyStore {
             .write()
             .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
 
-        policies
-            .entry(policy_id.clone())
-            .or_insert_with(Vec::new)
-            .push(policy);
+        add_version(policies.entry(policy_id.clone()).or_default(), policy)?;
 
         Ok(policy_id)
     }
@@ -422,12 +413,59 @@ impl std::fmt::Debug for InMemoryPolicyStore {
     }
 }
 
+/// Fill in what the caller left out.
+fn complete(mut policy: EffectivePolicy) -> EffectivePolicy {
+    if policy.version.is_empty() || policy.version == "1.0" {
+        policy.version = generate_policy_version();
+    }
+    if policy.policy_id.is_empty() {
+        policy.policy_id = format!("policy_{}", Uuid::new_v4());
+    }
+    policy
+}
+
+fn add_version(versions: &mut Vec<EffectivePolicy>, policy: EffectivePolicy) -> Result<()> {
+    let is_same = |old: &EffectivePolicy| {
+        (&old.policy_id, &old.version) == (&policy.policy_id, &policy.version)
+    };
+    if versions.iter().any(is_same) {
+        return Err(Error::Validation(format!(
+            "Policy {} already has a version {}, and versions never change",
+            policy.policy_id, policy.version
+        )));
+    }
+    versions.push(policy);
+    Ok(())
+}
+
+/// A file name that no other policy ID has. Letters, digits and most other
+/// characters stay as they are.
+fn file_name(policy_id: &str) -> String {
+    let mut name = String::new();
+    for c in policy_id.chars() {
+        if c.is_control() || "/\\%:*?\"<>|".contains(c) {
+            for byte in c.to_string().bytes() {
+                name += &format!("%{byte:02X}");
+            }
+        } else {
+            name.push(c);
+        }
+    }
+    name + ".json"
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPolicy {
+    policy_id: String,
+    versions: Vec<EffectivePolicy>,
+}
+
 /// Read one policy file. Only a missing file is `None`.
 fn read_policy_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let content = match fs::read(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => return Err(at_path(path)(error)),
     };
     serde_json::from_slice(&content).map(Some).map_err(|error| {
         Error::Persistence(format!(
@@ -441,7 +479,8 @@ fn read_policy_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Optio
 /// File-based implementation of PolicyStore using JSON.
 ///
 /// Persists policies to disk as JSON files with full version history.
-/// Each policy is stored in a separate file named `{policy_id}.json`.
+/// Each policy is stored in a separate file named `{policy_id}.json`, with
+/// characters that a file name cannot have written as `%2F`.
 ///
 /// Storage format:
 /// ```json
@@ -455,8 +494,9 @@ fn read_policy_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Optio
 /// }
 /// ```
 ///
-/// Thread-safety: This implementation is thread-safe for reads but
-/// uses file-level locking for writes.
+/// Thread-safety: This implementation is thread-safe and
+/// writes one policy at a time. Use one store per directory: a second one does
+/// not see the changes of the first at once.
 pub struct JsonFilePolicyStore {
     storage_dir: PathBuf,
     cache: Arc<RwLock<HashMap<String, Vec<EffectivePolicy>>>>,
@@ -472,7 +512,7 @@ impl JsonFilePolicyStore {
     /// * `storage_dir` - Directory to store policy JSON files
     pub fn new<P: AsRef<Path>>(storage_dir: P) -> Result<Self> {
         let storage_dir = storage_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&storage_dir).map_err(Error::Io)?;
+        fs::create_dir_all(&storage_dir).map_err(at_path(&storage_dir))?;
 
         Ok(Self {
             storage_dir,
@@ -480,49 +520,39 @@ impl JsonFilePolicyStore {
         })
     }
 
-    fn get_policy_file(&self, policy_id: &str) -> PathBuf {
-        // Sanitize policy_id for filesystem safety
-        let safe_id = policy_id.replace(['/', '\\'], "_");
-        self.storage_dir.join(format!("{}.json", safe_id))
-    }
-
-    /// Return the stored versions, or `None` if the policy has no file yet.
+    /// Everything in the file of `policy_id`, or `None` if it has no file yet.
     ///
     /// A damaged file is an error: treating it as empty would erase it on the
     /// next save.
-    fn read_versions(&self, policy_id: &str) -> Result<Option<Vec<EffectivePolicy>>> {
-        #[derive(Deserialize)]
-        struct StoredPolicy {
-            versions: Vec<EffectivePolicy>,
+    fn read_file(&self, policy_id: &str) -> Result<Option<Vec<EffectivePolicy>>> {
+        let name = file_name(policy_id);
+        if let Some(stored) = read_policy_file::<StoredPolicy>(&self.storage_dir.join(&name))? {
+            return Ok(Some(stored.versions));
         }
-
-        let stored: Option<StoredPolicy> = read_policy_file(&self.get_policy_file(policy_id))?;
-        Ok(stored.map(|stored| stored.versions))
+        // Up to 0.7.0 slashes became underscores, so that several policies could
+        // share a file.
+        let old_name = format!("{}.json", policy_id.replace(['/', '\\'], "_"));
+        if old_name == name || old_name.contains('\0') {
+            return Ok(None);
+        }
+        let stored: Option<StoredPolicy> = read_policy_file(&self.storage_dir.join(old_name))?;
+        let versions = own_versions(stored.map(|s| s.versions).unwrap_or_default(), policy_id);
+        Ok((!versions.is_empty()).then_some(versions))
     }
 
     fn load_from_file(&self, policy_id: &str) -> Result<Vec<EffectivePolicy>> {
-        self.read_versions(policy_id)?
-            .ok_or_else(|| Error::Config(format!("Policy not found: {}", policy_id)))
-    }
-
-    fn save_to_file(&self, policy_id: &str, versions: &[EffectivePolicy]) -> Result<()> {
-        let policy_file = self.get_policy_file(policy_id);
-
-        #[derive(Serialize)]
-        struct StoredPolicy<'a> {
-            policy_id: &'a str,
-            versions: &'a [EffectivePolicy],
+        let versions = self.read_file(policy_id)?.unwrap_or_default();
+        let versions = own_versions(versions, policy_id);
+        if versions.is_empty() {
+            return Err(Error::Config(format!("Policy not found: {}", policy_id)));
         }
-
-        let stored = StoredPolicy {
-            policy_id,
-            versions,
-        };
-
-        let content = serde_json::to_string_pretty(&stored).map_err(Error::Serialization)?;
-
-        crate::persistence::replace_file(&policy_file, &content, false).map_err(Error::Io)
+        Ok(versions)
     }
+}
+
+fn own_versions(mut versions: Vec<EffectivePolicy>, policy_id: &str) -> Vec<EffectivePolicy> {
+    versions.retain(|policy| policy.policy_id == policy_id);
+    versions
 }
 
 impl PolicyStore for JsonFilePolicyStore {
@@ -560,65 +590,54 @@ impl PolicyStore for JsonFilePolicyStore {
             .ok_or_else(|| Error::Config(format!("Policy has no versions: {}", policy_id)))
     }
 
-    fn save_policy(&self, mut policy: EffectivePolicy) -> Result<String> {
-        // Generate version if not set or if using default
-        if policy.version.is_empty() || policy.version == "1.0" {
-            policy.version = generate_policy_version();
-        }
-
-        // Ensure policy_id is set
-        if policy.policy_id.is_empty() {
-            policy.policy_id = format!("policy_{}", Uuid::new_v4());
-        }
-
+    fn save_policy(&self, policy: EffectivePolicy) -> Result<String> {
+        let policy = complete(policy);
         let policy_id = policy.policy_id.clone();
 
-        // Load existing versions or start fresh
-        let mut versions = self.read_versions(&policy_id)?.unwrap_or_default();
+        // Held to the end, so that two saves cannot start from the same history.
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
 
-        // Append new version
-        versions.push(policy);
+        // An old file can hold other policies too. They stay in it.
+        let mut versions = self.read_file(&policy_id)?.unwrap_or_default();
+        add_version(&mut versions, policy)?;
 
-        // Save to file
-        self.save_to_file(&policy_id, &versions)?;
+        let stored = StoredPolicy {
+            policy_id: policy_id.clone(),
+            versions,
+        };
+        let content = serde_json::to_string_pretty(&stored).map_err(Error::Serialization)?;
+        let path = self.storage_dir.join(file_name(&policy_id));
+        replace_file(&path, &content, false).map_err(at_path(&path))?;
 
-        // Update cache
-        {
-            let mut cache = self
-                .cache
-                .write()
-                .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
-
-            cache.insert(policy_id.clone(), versions);
-        }
-
+        cache.insert(policy_id.clone(), own_versions(stored.versions, &policy_id));
         Ok(policy_id)
     }
 
     fn list_policies(&self, prefix: &str) -> Result<Vec<String>> {
         let mut policy_ids = Vec::new();
 
-        for entry in fs::read_dir(&self.storage_dir).map_err(Error::Io)? {
-            let entry = entry.map_err(Error::Io)?;
-            let path = entry.path();
+        let read_error = at_path(&self.storage_dir);
+        for entry in fs::read_dir(&self.storage_dir).map_err(&read_error)? {
+            let path = entry.map_err(&read_error)?.path();
 
             if path.extension().is_some_and(|ext| ext == "json") {
-                #[derive(Deserialize)]
-                struct PartialPolicy {
-                    policy_id: String,
-                }
-
                 // The file may have been deleted since the directory was listed.
-                let stored: Option<PartialPolicy> = read_policy_file(&path)?;
+                let stored: Option<StoredPolicy> = read_policy_file(&path)?;
                 policy_ids.extend(
                     stored
-                        .map(|stored| stored.policy_id)
+                        .into_iter()
+                        .flat_map(|stored| stored.versions)
+                        .map(|policy| policy.policy_id)
                         .filter(|id| id.starts_with(prefix)),
                 );
             }
         }
 
         policy_ids.sort();
+        policy_ids.dedup();
         Ok(policy_ids)
     }
 
@@ -744,6 +763,72 @@ mod tests {
             assert!(store.get_policy_history("p").is_err());
             assert!(store.list_policies("").is_err());
             assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn similar_ids_do_not_share_a_file() {
+        let dir = TempDir::new().unwrap();
+        let ids = ["a/b", "a_b", "a\\b", "a%2Fb", "..", "e\u{301}🙂\nx"];
+        let store = JsonFilePolicyStore::new(dir.path()).unwrap();
+        for id in ids {
+            store.save_policy(EffectivePolicy::new(id.into())).unwrap();
+        }
+        let store = JsonFilePolicyStore::new(dir.path()).unwrap();
+        for id in ids {
+            let history = store.get_policy_history(id).unwrap();
+            assert_eq!(history.len(), 1, "{id}");
+            assert_eq!(history[0].policy_id, id);
+        }
+        assert_eq!(store.list_policies("").unwrap().len(), ids.len());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), ids.len());
+    }
+
+    #[test]
+    fn policies_that_shared_a_file_are_kept_apart_and_none_is_lost() {
+        let dir = TempDir::new().unwrap();
+        let versions: Vec<_> = [("a_b", "1"), ("a/b", "2"), ("a_b", "3")]
+            .map(|(id, version)| {
+                let mut policy = EffectivePolicy::new(id.to_string());
+                policy.version = version.to_string();
+                policy
+            })
+            .into();
+        let shared = serde_json::json!({"policy_id": "a_b", "versions": versions});
+        fs::write(dir.path().join("a_b.json"), shared.to_string()).unwrap();
+
+        let store = JsonFilePolicyStore::new(dir.path()).unwrap();
+        store
+            .save_policy(EffectivePolicy::new("a_b".into()))
+            .unwrap();
+        assert_eq!(store.get_policy_history("a_b").unwrap().len(), 3);
+        assert_eq!(store.get_policy("a/b").unwrap().version, "2");
+        store
+            .save_policy(EffectivePolicy::new("a/b".into()))
+            .unwrap();
+        assert_eq!(store.get_policy_history("a/b").unwrap().len(), 2);
+        assert_eq!(store.list_policies("").unwrap(), ["a/b", "a_b"]);
+    }
+
+    #[test]
+    fn a_stored_version_never_changes() {
+        let dir = TempDir::new().unwrap();
+        let stores: [Box<dyn PolicyStore>; 2] = [
+            Box::new(InMemoryPolicyStore::new()),
+            Box::new(JsonFilePolicyStore::new(dir.path()).unwrap()),
+        ];
+        for store in stores {
+            let mut policy = EffectivePolicy::new("p".to_string());
+            policy.version = "v1".to_string();
+            store.save_policy(policy.clone()).unwrap();
+            policy.negotiation.max_rounds = 99;
+            assert!(matches!(
+                store.save_policy(policy),
+                Err(Error::Validation(_))
+            ));
+            let history = store.get_policy_history("p").unwrap();
+            assert_eq!(history.len(), 1);
+            assert_ne!(history[0].negotiation.max_rounds, 99);
         }
     }
 

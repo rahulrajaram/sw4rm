@@ -21,7 +21,6 @@ RUN cargo build --release --locked \
 
 FROM debian:bookworm-slim
 
-# The services have no signal handler, so they need tini as PID 1 to stop.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -33,8 +32,8 @@ RUN apt-get update \
 
 COPY --from=build /app/sdks/rust_sdk/reference-services/target/release/router-service /usr/local/bin/
 
-# Without this the services log errors only.
-ENV RUST_LOG=info
+# Inside a container only the published ports can be reached.
+ENV REFERENCE_BIND_HOST=0.0.0.0
 USER sw4rm
 WORKDIR /home/sw4rm
 

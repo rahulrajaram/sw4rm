@@ -7,7 +7,7 @@ use tokio::time::{sleep, Duration};
 use tracing::{info, warn};
 use std::os::unix::fs::PermissionsExt;
 
-use super::claude_cli::Claude;
+use super::claude_cli::{llm_allowed, llm_disabled, Claude};
 use super::run_policy::{execute_run_stage, run_allowed};
 use sw4rm_sdk::clients::{registry::RegistryClient, router::RouterClient};
 use sw4rm_sdk::constants;
@@ -84,10 +84,20 @@ document.getElementById('btn').addEventListener('click', async () => {
   }
 });
 "#;
+    // The run policy allows no interpreter options, so not `python3 -m http.server`.
+    let server_py = r#"#!/usr/bin/env python3
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+if __name__ == '__main__':
+    handler = partial(SimpleHTTPRequestHandler, directory=Path(__file__).parent)
+    ThreadingHTTPServer(('127.0.0.1', 5173), handler).serve_forever()
+"#;
+    let _ = fs::write(gen_root().join("server.py"), server_py);
     let _ = fs::write(gen_root().join("index.html"), index_html);
     let _ = fs::write(gen_root().join("index.js"), index_js);
     let _ = fs::write(gen_root().join("PROMPT.txt"), fallback_prompt);
-    vec!["index.html".into(), "index.js".into(), "PROMPT.txt".into()]
+    vec!["index.html".into(), "index.js".into(), "server.py".into(), "PROMPT.txt".into()]
 }
 
 
@@ -111,10 +121,11 @@ pub async fn run() -> Result<()> {
         .with_capabilities(vec!["frontend".into()]);
     let _ = registry.register(&agent).await;
 
-    // Heartbeats
+    // Heartbeats, until this function returns
     let mut hb_registry = RegistryClient::new(&registry_ep).await?;
     let aid = agent_id.clone();
-    tokio::spawn(async move {
+    let mut heartbeats = tokio::task::JoinSet::new();
+    heartbeats.spawn(async move {
         loop {
             let _ = hb_registry.heartbeat(&aid, AgentState::Unspecified, None).await;
             sleep(Duration::from_secs(30)).await;
@@ -123,10 +134,13 @@ pub async fn run() -> Result<()> {
 
     info!("waiting for commands…");
     let mut claude = Claude::new(session_file());
-    let mut stream = router.stream_incoming(&agent_id).await?;
+    let mut stream = router.stream_incoming_with_seq(&agent_id).await?;
     let mut processed: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
-        let env = match item { Ok(e) => e, Err(e) => { warn!("stream error: {}", e); continue; } };
+        let item = match item { Ok(e) => e, Err(e) => { warn!("stream error: {}", e); continue; } };
+        // Before the work: an LLM call can take longer than the router waits.
+        if let Err(e) = router.ack_delivered(&agent_id, item.seq).await { warn!("not acknowledged: {}", e); }
+        let env = item.envelope;
         if env.content_type != CT_SCHED_CMD { continue; }
         let payload_s = String::from_utf8(env.payload.clone()).unwrap_or_default();
         let cmd: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
@@ -141,15 +155,15 @@ pub async fn run() -> Result<()> {
         match stage {
             "generate" => {
                 let prompt = params.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                info!("generate: invoking claude…");
-                let result_obj = claude.run(prompt);
-                let files_written = write_frontend_files(&result_obj, prompt);
-                let report = json!({
-                    "schema_version": 1,
-                    "stage": "generate",
-                    "status": "ok",
-                    "files": files_written,
-                });
+                let (files_written, report) = if llm_allowed() {
+                    info!("generate: invoking claude…");
+                    let result_obj = claude.run(prompt);
+                    let files = write_frontend_files(&result_obj, prompt);
+                    let report = json!({"schema_version": 1, "stage": "generate", "status": "ok", "files": files});
+                    (files, report)
+                } else {
+                    (vec![], json!({"schema_version": 1, "stage": "generate", "status": "error", "info": llm_disabled()}))
+                };
                 let env_out = EnvelopeBuilder::new(agent_id.clone(), constants::message_type::NOTIFICATION)
                     .with_payload(serde_json::to_vec(&report).unwrap())
                     .with_content_type(CT_AGENT_REPORT.to_string())
@@ -157,7 +171,7 @@ pub async fn run() -> Result<()> {
                     .build();
                 let _ = router.send_message(&env_out).await;
                 let preview = if files_written.len() > 5 { format!("{}…", files_written[..5].join(", ")) } else { files_written.join(", ") };
-                info!("completed generate: status=ok files={} [{}]", files_written.len(), preview);
+                info!("completed generate: status={} files={} [{}]", report["status"], files_written.len(), preview);
                 processed.insert(key);
             }
             "run" => {
@@ -165,6 +179,7 @@ pub async fn run() -> Result<()> {
                     &agent_id,
                     &params,
                     run_allowed(),
+                    llm_allowed(),
                     &demo_root().join("generated_app"),
                     &gen_root(),
                     |prompt| {

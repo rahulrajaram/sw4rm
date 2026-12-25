@@ -1,5 +1,7 @@
 use crate::types::{new_uuid, now_hlc_stub};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 /// Envelope builder for SW4RM protocol messages
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,8 +31,18 @@ pub struct EnvelopeBuilder {
     pub audit_policy_id: String,
 }
 
+fn next_sequence(producer_id: &str) -> u64 {
+    static LAST: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+    let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let sequence = last.entry(producer_id.to_string()).or_default();
+    *sequence += 1;
+    *sequence
+}
+
 impl EnvelopeBuilder {
     /// Create a new envelope builder with required fields
+    ///
+    /// Sequence numbers start at 1 for each producer in each process.
     pub fn new(producer_id: String, message_type: i32) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -38,10 +50,10 @@ impl EnvelopeBuilder {
         Self {
             message_id: new_uuid(),
             idempotency_token: String::new(),
+            sequence_number: next_sequence(&producer_id),
             producer_id,
             correlation_id: new_uuid(),
             parent_correlation_id: String::new(),
-            sequence_number: 1,
             retry_count: 0,
             message_type,
             content_type: "application/json".to_string(),
@@ -185,7 +197,6 @@ impl EnvelopeBuilder {
     }
 }
 
-/// Final envelope data structure
 /// JSON-friendly timestamp shape for [`EnvelopeData`]; converts losslessly
 /// to and from `prost_types::Timestamp` at the wire boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -212,7 +223,9 @@ impl From<prost_types::Timestamp> for WireTimestamp {
     }
 }
 
+/// Final envelope data structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "StoredEnvelope")]
 pub struct EnvelopeData {
     pub message_id: String,
     pub idempotency_token: String,
@@ -237,6 +250,68 @@ pub struct EnvelopeData {
     pub effective_policy_id: String,
     pub audit_proof: Vec<u8>,
     pub audit_policy_id: String,
+}
+
+/// [`EnvelopeData`] as any version of the SDK saved it.
+///
+/// Version 0.6 stored the timestamp in two fields of its own.
+#[derive(Deserialize)]
+struct StoredEnvelope {
+    message_id: String,
+    idempotency_token: String,
+    producer_id: String,
+    correlation_id: String,
+    #[serde(default)]
+    parent_correlation_id: String,
+    sequence_number: u64,
+    retry_count: u32,
+    message_type: i32,
+    content_type: String,
+    content_length: u64,
+    repo_id: String,
+    worktree_id: String,
+    hlc_timestamp: String,
+    #[serde(default)]
+    timestamp: Option<WireTimestamp>,
+    ttl_ms: u64,
+    payload: Vec<u8>,
+    state: i32,
+    effective_policy_id: String,
+    audit_proof: Vec<u8>,
+    audit_policy_id: String,
+    timestamp_seconds: Option<i64>,
+    timestamp_nanos: Option<i32>,
+}
+
+impl From<StoredEnvelope> for EnvelopeData {
+    fn from(stored: StoredEnvelope) -> Self {
+        let old_timestamp = stored.timestamp_seconds.map(|seconds| WireTimestamp {
+            seconds,
+            nanos: stored.timestamp_nanos.unwrap_or_default(),
+        });
+        Self {
+            message_id: stored.message_id,
+            idempotency_token: stored.idempotency_token,
+            producer_id: stored.producer_id,
+            correlation_id: stored.correlation_id,
+            parent_correlation_id: stored.parent_correlation_id,
+            sequence_number: stored.sequence_number,
+            retry_count: stored.retry_count,
+            message_type: stored.message_type,
+            content_type: stored.content_type,
+            content_length: stored.content_length,
+            repo_id: stored.repo_id,
+            worktree_id: stored.worktree_id,
+            hlc_timestamp: stored.hlc_timestamp,
+            timestamp: stored.timestamp.or(old_timestamp),
+            ttl_ms: stored.ttl_ms,
+            payload: stored.payload,
+            state: stored.state,
+            effective_policy_id: stored.effective_policy_id,
+            audit_proof: stored.audit_proof,
+            audit_policy_id: stored.audit_policy_id,
+        }
+    }
 }
 
 impl EnvelopeData {
@@ -390,6 +465,38 @@ mod tests {
         assert_eq!(deserialized.producer_id, envelope.producer_id);
         assert_eq!(deserialized.message_type, envelope.message_type);
         assert_eq!(deserialized.payload, envelope.payload);
+    }
+
+    #[test]
+    fn each_producer_numbers_its_messages() {
+        let number = |producer: &str| {
+            let envelope = EnvelopeBuilder::new(producer.to_string(), 2).build();
+            envelope.sequence_number
+        };
+        assert_eq!([number("seq-a"), number("seq-a")], [1, 2]);
+        assert_eq!([number("seq-b"), number("seq-a")], [1, 3]);
+    }
+
+    #[test]
+    fn a_saved_envelope_keeps_its_timestamp() {
+        let envelope = EnvelopeBuilder::new("a".to_string(), 2).build();
+        let timestamp = WireTimestamp {
+            seconds: 12,
+            nanos: 34,
+        };
+        let mut saved = serde_json::to_value(&envelope).unwrap();
+        saved["timestamp"] = json!({"seconds": 12, "nanos": 34});
+        let loaded: EnvelopeData = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(loaded.timestamp, Some(timestamp));
+
+        // As 0.6 saved it.
+        let old = saved.as_object_mut().unwrap();
+        old.remove("timestamp");
+        old.insert("timestamp_seconds".to_string(), json!(12));
+        old.insert("timestamp_nanos".to_string(), json!(34));
+        let loaded: EnvelopeData = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.timestamp, Some(timestamp));
+        assert_eq!(loaded.message_id, envelope.message_id);
     }
 
     #[test]

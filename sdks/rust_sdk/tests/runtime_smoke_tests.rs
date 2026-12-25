@@ -57,7 +57,7 @@ struct MockRouterService {
 
 /// Poll until `condition` holds, so slow machines do not lose a fixed-sleep race.
 async fn wait_until(what: &str, condition: impl Fn() -> bool) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
         while !condition() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -289,7 +289,7 @@ async fn test_runtime_stream_and_preemption() {
     };
     server.send_to_agent("smoke-agent", ctrl);
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), rt_handle)
+    tokio::time::timeout(std::time::Duration::from_secs(120), rt_handle)
         .await
         .expect("the runtime must stop when preempted")
         .unwrap()

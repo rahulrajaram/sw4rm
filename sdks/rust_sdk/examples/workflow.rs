@@ -299,9 +299,7 @@ fn main() {
     println!("FAILURE PATH: Node failure cascade");
     println!("{}", "=".repeat(60));
 
-    let fail_def = create_cicd_pipeline();
-    let fail_wf_id = client.create_workflow(fail_def).unwrap();
-    let fail_instance = client.start_workflow(&fail_wf_id).unwrap();
+    let fail_instance = client.start_workflow(&workflow_id).unwrap();
     println!(
         "\nStarted failure-demo instance: {}",
         fail_instance.instance_id
@@ -349,9 +347,7 @@ fn main() {
 
     // Demonstrate cancel_workflow on a fresh instance
     println!("\n--- cancel_workflow ---");
-    let cancel_def = create_cicd_pipeline();
-    let cancel_wf_id = client.create_workflow(cancel_def).unwrap();
-    let cancel_inst = client.start_workflow(&cancel_wf_id).unwrap();
+    let cancel_inst = client.start_workflow(&workflow_id).unwrap();
     client.cancel_workflow(&cancel_inst.instance_id).unwrap();
     let cancelled = client
         .get_workflow_status(&cancel_inst.instance_id)

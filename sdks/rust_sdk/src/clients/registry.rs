@@ -6,15 +6,17 @@ use crate::proto::sw4rm::registry::{
     RegistrationType,
 };
 use crate::types::AgentDescriptor;
+use std::time::Duration;
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tracing::{debug, error, info};
 
 /// Client for interacting with the SW4RM Registry service
 #[derive(Debug, Clone)]
 pub struct RegistryClient {
-    client: RegistryServiceClient<Channel>,
+    client: RegistryServiceClient<Connection>,
     endpoint: String,
 }
 
@@ -22,23 +24,18 @@ pub struct RegistryClient {
 pub type InterceptedRegistryClient = RegistryClient;
 
 impl RegistryClient {
-    /// Create a new registry client
+    /// Connect to the registry service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`].
     pub async fn new(endpoint: &str) -> Result<Self> {
-        debug!("Creating registry client for endpoint: {}", endpoint);
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid registry endpoint: {}", e)))?
-            .connect()
-            .await
-            .map_err(|e| {
-                error!("Failed to connect to registry at {}: {}", endpoint, e);
-                Error::Connection(format!("Registry connection failed: {}", e))
-            })?;
-
-        info!("Successfully connected to registry at {}", endpoint);
-
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("registry", endpoint, timeout).await?;
         Ok(Self {
-            client: RegistryServiceClient::new(channel),
+            client: RegistryServiceClient::new(connection),
             endpoint: endpoint.to_string(),
         })
     }
@@ -46,7 +43,7 @@ impl RegistryClient {
     /// Create a registry client with an existing channel (for testing)
     pub fn with_channel(channel: Channel, endpoint: String) -> Self {
         Self {
-            client: RegistryServiceClient::new(channel),
+            client: RegistryServiceClient::new(transport::with_default_deadline(channel)),
             endpoint,
         }
     }
@@ -87,7 +84,7 @@ impl RegistryClient {
             }
             Err(status) => {
                 error!("Failed to register agent {}: {}", agent.agent_id, status);
-                Err(Error::Status(status))
+                Err(Error::from(status))
             }
         }
     }
@@ -118,7 +115,7 @@ impl RegistryClient {
             }
             Err(status) => {
                 error!("Heartbeat failed for agent {}: {}", agent_id, status);
-                Err(Error::Status(status))
+                Err(Error::from(status))
             }
         }
     }
@@ -148,7 +145,7 @@ impl RegistryClient {
             }
             Err(status) => {
                 error!("Failed to deregister agent {}: {}", agent_id, status);
-                Err(Error::Status(status))
+                Err(Error::from(status))
             }
         }
     }
@@ -195,7 +192,7 @@ mod tests {
     async fn test_registry_client_creation() {
         // Test that we can create the client struct
         let endpoint = "http://localhost:50051";
-        let channel = Endpoint::from_static("http://localhost:50051").connect_lazy();
+        let channel = tonic::transport::Endpoint::from_static("http://localhost:50051").connect_lazy();
         let client = RegistryClient::with_channel(channel, endpoint.to_string());
 
         assert_eq!(client.endpoint(), endpoint);

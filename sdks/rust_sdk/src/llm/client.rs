@@ -25,6 +25,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_stream::Stream;
 
+/// An environment variable, with an empty one treated as missing.
+pub(crate) fn env_setting(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
 /// Response from an LLM API call.
 ///
 /// Contains the generated text, model identifier, token usage statistics,
@@ -38,7 +45,7 @@ use tokio_stream::Stream;
 ///
 /// let response = LlmResponse {
 ///     content: "Hello, world!".to_string(),
-///     model: "llama-3.3-70b-versatile".to_string(),
+///     model: "openai/gpt-oss-120b".to_string(),
 ///     usage: {
 ///         let mut m = HashMap::new();
 ///         m.insert("input_tokens".to_string(), 10);
@@ -133,8 +140,8 @@ pub type LlmResult<T> = std::result::Result<T, LlmError>;
 /// let response = client.query(
 ///     "Analyze this data",
 ///     Some("You are a helpful analyst."),
-///     4096,
-///     1.0,
+///     16_000,
+///     f64::NAN,
 ///     None,
 /// ).await?;
 /// println!("{}", response.content);
@@ -150,7 +157,8 @@ pub trait LlmClient: Send + Sync {
     /// * `prompt` - The user prompt/query to send.
     /// * `system_prompt` - Optional system prompt for context.
     /// * `max_tokens` - Maximum tokens to generate.
-    /// * `temperature` - Sampling temperature (0.0-2.0).
+    /// * `temperature` - Sampling temperature (0.0-2.0), or `f64::NAN` to send none.
+    ///   Current Claude models refuse any value.
     /// * `model_override` - Override the client's default model.
     ///
     /// # Returns
@@ -181,7 +189,8 @@ pub trait LlmClient: Send + Sync {
     /// * `prompt` - The user prompt/query to send.
     /// * `system_prompt` - Optional system prompt for context.
     /// * `max_tokens` - Maximum tokens to generate.
-    /// * `temperature` - Sampling temperature (0.0-2.0).
+    /// * `temperature` - Sampling temperature (0.0-2.0), or `f64::NAN` to send none.
+    ///   Current Claude models refuse any value.
     /// * `model_override` - Override the client's default model.
     ///
     /// # Returns

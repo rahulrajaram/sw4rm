@@ -28,24 +28,25 @@
 //! | Variable | Default | Description |
 //! |----------|---------|-------------|
 //! | `GROQ_API_KEY` | - | API key |
-//! | `GROQ_DEFAULT_MODEL` | `llama-3.3-70b-versatile` | Default model |
+//! | `GROQ_DEFAULT_MODEL` | `openai/gpt-oss-120b` | Default model |
 
 use std::collections::HashMap;
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{redirect, Client};
 use serde_json::json;
 use tokio_stream::Stream;
 
-use super::client::{LlmClient, LlmError, LlmResponse, LlmResult};
+use super::client::{env_setting, LlmClient, LlmError, LlmResponse, LlmResult};
 use super::rate_limiter;
+use super::sse::{self, Event};
 
 /// Base URL for the Groq chat completions API.
 const GROQ_API_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 
 /// Default model when no override is provided.
-const DEFAULT_MODEL: &str = "llama-3.3-70b-versatile";
+const DEFAULT_MODEL: &str = "openai/gpt-oss-120b";
 
 /// LLM client for the Groq API.
 ///
@@ -72,13 +73,22 @@ const DEFAULT_MODEL: &str = "llama-3.3-70b-versatile";
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GroqClient {
     api_key: String,
     default_model: String,
     http_client: Client,
-    #[allow(dead_code)]
-    timeout_secs: u64,
+    pub(super) url: String,
+}
+
+/// The API key is left out.
+impl std::fmt::Debug for GroqClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroqClient")
+            .field("default_model", &self.default_model)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GroqClient {
@@ -89,7 +99,7 @@ impl GroqClient {
     /// * `api_key` - Explicit API key. Falls back to `GROQ_API_KEY` env var,
     ///   then `~/.groq` file.
     /// * `default_model` - Default model name. Falls back to
-    ///   `GROQ_DEFAULT_MODEL` env var, then `"llama-3.3-70b-versatile"`.
+    ///   `GROQ_DEFAULT_MODEL` env var, then `"openai/gpt-oss-120b"`.
     /// * `timeout_secs` - HTTP request timeout in seconds. Defaults to 120.
     ///
     /// # Errors
@@ -102,16 +112,13 @@ impl GroqClient {
     ) -> LlmResult<Self> {
         let resolved_model = default_model
             .map(String::from)
-            .or_else(|| std::env::var("GROQ_DEFAULT_MODEL").ok())
+            .or_else(|| env_setting("GROQ_DEFAULT_MODEL"))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
         let resolved_key = resolve_api_key(api_key, "GROQ_API_KEY", ".groq")?;
 
         let timeout = timeout_secs.unwrap_or(120);
-        let http_client = Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout))
-            .build()
-            .map_err(|e| LlmError::Http(format!("Failed to create HTTP client: {}", e)))?;
+        let http_client = http_client(timeout)?;
 
         tracing::info!(model = %resolved_model, "Initialized Groq LLM client");
 
@@ -119,8 +126,32 @@ impl GroqClient {
             api_key: resolved_key,
             default_model: resolved_model,
             http_client,
-            timeout_secs: timeout,
+            url: GROQ_API_URL.to_string(),
         })
+    }
+
+    fn build_request_body(
+        prompt: &str,
+        system_prompt: Option<&str>,
+        max_tokens: u32,
+        temperature: f64,
+        model: &str,
+    ) -> serde_json::Value {
+        let mut messages = Vec::new();
+        if let Some(sys) = system_prompt {
+            messages.push(json!({"role": "system", "content": sys}));
+        }
+        messages.push(json!({"role": "user", "content": prompt}));
+
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        });
+        if !temperature.is_nan() {
+            body["temperature"] = json!(temperature);
+        }
+        body
     }
 }
 
@@ -138,22 +169,12 @@ impl LlmClient for GroqClient {
         let estimated = estimate_tokens(prompt, system_prompt);
         rate_limiter::acquire(estimated).await?;
 
-        let mut messages = Vec::new();
-        if let Some(sys) = system_prompt {
-            messages.push(json!({"role": "system", "content": sys}));
-        }
-        messages.push(json!({"role": "user", "content": prompt}));
-
-        let body = json!({
-            "model": use_model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        });
+        let body =
+            Self::build_request_body(prompt, system_prompt, max_tokens, temperature, use_model);
 
         let response = self
             .http_client
-            .post(GROQ_API_URL)
+            .post(&self.url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -186,27 +207,17 @@ impl LlmClient for GroqClient {
         temperature: f64,
         model_override: Option<&str>,
     ) -> LlmResult<Pin<Box<dyn Stream<Item = LlmResult<String>> + Send>>> {
-        let use_model = model_override.unwrap_or(&self.default_model).to_string();
+        let use_model = model_override.unwrap_or(&self.default_model);
         let estimated = estimate_tokens(prompt, system_prompt);
         rate_limiter::acquire(estimated).await?;
 
-        let mut messages = Vec::new();
-        if let Some(sys) = system_prompt {
-            messages.push(json!({"role": "system", "content": sys}));
-        }
-        messages.push(json!({"role": "user", "content": prompt}));
-
-        let body = json!({
-            "model": use_model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": true,
-        });
+        let mut body =
+            Self::build_request_body(prompt, system_prompt, max_tokens, temperature, use_model);
+        body["stream"] = json!(true);
 
         let response = self
             .http_client
-            .post(GROQ_API_URL)
+            .post(&self.url)
             .header("Authorization", format!("Bearer {}", self.api_key))
             .header("Content-Type", "application/json")
             .json(&body)
@@ -221,7 +232,7 @@ impl LlmClient for GroqClient {
         }
 
         let byte_stream = response.bytes_stream();
-        let stream = sse_text_stream(byte_stream);
+        let stream = sse::text_stream(byte_stream, "Groq", read_event);
 
         Ok(Box::pin(stream))
     }
@@ -256,11 +267,8 @@ pub(crate) fn resolve_api_key(
     }
 
     // 2. Environment variable
-    if let Ok(val) = std::env::var(env_var) {
-        let val = val.trim().to_string();
-        if !val.is_empty() {
-            return Ok(val);
-        }
+    if let Some(key) = env_setting(env_var) {
+        return Ok(key);
     }
 
     // 3. Home directory file
@@ -268,9 +276,9 @@ pub(crate) fn resolve_api_key(
         let path = home.join(file_name);
         if path.exists() {
             if let Ok(contents) = std::fs::read_to_string(&path) {
-                let key = contents.trim().to_string();
-                if !key.is_empty() {
-                    return Ok(key);
+                let key = contents.lines().map(str::trim).find(|line| !line.is_empty());
+                if let Some(key) = key {
+                    return Ok(key.to_string());
                 }
             }
         }
@@ -280,6 +288,18 @@ pub(crate) fn resolve_api_key(
         "No API key found. Set {}, pass api_key, or create ~/{}",
         env_var, file_name
     )))
+}
+
+/// The client that both providers use.
+///
+/// It never follows a redirect: that would send the prompt, and for some headers
+/// the API key, to a server that the caller did not choose.
+pub(crate) fn http_client(timeout_secs: u64) -> LlmResult<Client> {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|e| LlmError::Http(format!("Failed to create HTTP client: {}", e)))
 }
 
 /// Get the user's home directory.
@@ -310,6 +330,10 @@ pub(crate) fn map_reqwest_error(err: reqwest::Error, provider: &str) -> LlmError
 /// Map an HTTP status code to an appropriate [`LlmError`] variant.
 pub(crate) fn map_http_status(status: u16, body: &str, provider: &str) -> LlmError {
     match status {
+        300..=399 => LlmError::Api(format!(
+            "{} answered with a redirect ({}), which is not followed",
+            provider, status
+        )),
         401 | 403 => {
             LlmError::Authentication(format!("{} auth failed ({}): {}", provider, status, body))
         }
@@ -317,11 +341,24 @@ pub(crate) fn map_http_status(status: u16, body: &str, provider: &str) -> LlmErr
             rate_limiter::record_rate_limit();
             LlmError::RateLimit(format!("{} rate limit exceeded: {}", provider, body))
         }
-        400 if body.contains("context_length") || body.contains("too many tokens") => {
+        400 | 413 if is_context_length_error(body) => {
             LlmError::ContextLength(format!("{} context length exceeded: {}", provider, body))
         }
         _ => LlmError::Api(format!("{} API error ({}): {}", provider, status, body)),
     }
+}
+
+fn is_context_length_error(body: &str) -> bool {
+    let body = body.to_lowercase();
+    [
+        "context_length",
+        "context window",
+        "too many tokens",
+        "prompt is too long",
+        "reduce the length of the messages",
+    ]
+    .iter()
+    .any(|text| body.contains(text))
 }
 
 /// Parse an OpenAI-compatible chat completion response JSON.
@@ -334,6 +371,13 @@ pub(crate) fn parse_openai_response(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    let finish_reason = resp
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str());
+    if content.trim().is_empty() && finish_reason.is_some_and(sse::is_token_limit) {
+        return Err(sse::no_text("Groq"));
+    }
 
     let model = resp
         .get("model")
@@ -358,106 +402,38 @@ pub(crate) fn parse_openai_response(
         content,
         model,
         usage,
-        metadata: HashMap::new(),
+        metadata: finish_reason
+            .map(|reason| ("finish_reason".to_string(), json!(reason)))
+            .into_iter()
+            .collect(),
     })
 }
 
-/// Create a stream that extracts text deltas from an SSE byte stream.
-///
-/// Parses Server-Sent Events (SSE) formatted responses from OpenAI-compatible
-/// streaming endpoints. Each `data:` line is parsed as JSON and the
-/// `choices[0].delta.content` field is extracted.
-pub(crate) fn sse_text_stream(
-    byte_stream: impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
-) -> impl Stream<Item = LlmResult<String>> + Send {
-    use futures::StreamExt;
-
-    let buffer = String::new();
-
-    futures::stream::unfold(
-        (Box::pin(byte_stream), buffer),
-        |(mut stream, mut buf)| async move {
-            loop {
-                // Try to extract a complete line from the buffer
-                if let Some(newline_pos) = buf.find('\n') {
-                    let line = buf[..newline_pos].trim().to_string();
-                    buf = buf[newline_pos + 1..].to_string();
-
-                    if line.starts_with("data: ") {
-                        let data = &line[6..];
-                        if data == "[DONE]" {
-                            rate_limiter::record_success();
-                            return None;
-                        }
-                        match serde_json::from_str::<serde_json::Value>(data) {
-                            Ok(json) => {
-                                if let Some(content) = json
-                                    .pointer("/choices/0/delta/content")
-                                    .and_then(|v| v.as_str())
-                                {
-                                    if !content.is_empty() {
-                                        return Some((
-                                            Ok(content.to_string()),
-                                            (stream, buf),
-                                        ));
-                                    }
-                                }
-                                // No content in this chunk, continue
-                                continue;
-                            }
-                            Err(e) => {
-                                tracing::debug!(line = %data, error = %e, "SSE parse skip");
-                                continue;
-                            }
-                        }
-                    }
-                    // Not a data line, skip
-                    continue;
-                }
-
-                // Need more data from the byte stream
-                match stream.next().await {
-                    Some(Ok(bytes)) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        continue;
-                    }
-                    Some(Err(e)) => {
-                        return Some((
-                            Err(LlmError::Http(format!("Stream error: {}", e))),
-                            (stream, buf),
-                        ));
-                    }
-                    None => {
-                        // Stream ended. Process any remaining buffer content.
-                        if !buf.trim().is_empty() {
-                            let line = buf.trim().to_string();
-                            buf.clear();
-                            if line.starts_with("data: ") {
-                                let data = &line[6..];
-                                if data != "[DONE]" {
-                                    if let Ok(json) =
-                                        serde_json::from_str::<serde_json::Value>(data)
-                                    {
-                                        if let Some(content) = json
-                                            .pointer("/choices/0/delta/content")
-                                            .and_then(|v| v.as_str())
-                                        {
-                                            if !content.is_empty() {
-                                                return Some((
-                                                    Ok(content.to_string()),
-                                                    (stream, buf),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        rate_limiter::record_success();
-                        return None;
-                    }
-                }
-            }
-        },
-    )
+/// Interpret one event of an OpenAI-compatible stream.
+fn read_event(data: &str) -> Event {
+    if data == "[DONE]" {
+        return Event::End;
+    }
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Event::Failed(LlmError::Serialization(
+            "Groq sent an event that is not JSON".to_string(),
+        ));
+    };
+    if let Some(error) = json.get("error") {
+        return Event::Failed(LlmError::Api(format!("Groq stream error: {error}")));
+    }
+    if let Some(text) = json
+        .pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.is_empty())
+    {
+        return Event::Text(text.to_string());
+    }
+    match json
+        .pointer("/choices/0/finish_reason")
+        .and_then(|v| v.as_str())
+    {
+        Some(reason) => Event::Stopped(reason.to_string()),
+        None => Event::Other,
+    }
 }

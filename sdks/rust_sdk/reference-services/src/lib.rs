@@ -30,3 +30,28 @@ pub mod scheduler;
 pub mod shutdown;
 pub mod agents;
 pub mod coordination;
+
+/// Read a setting from the environment. An unreadable value is an error, because the
+/// service would otherwise run with a value that nobody chose.
+pub fn setting<T: std::str::FromStr>(name: &str, default: T) -> anyhow::Result<T> {
+    match std::env::var(name) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{name}={text:?} is not a valid value")),
+        Err(_) => Ok(default),
+    }
+}
+
+/// The address to listen on: `REFERENCE_BIND_HOST`, or this machine only.
+pub fn bind_host() -> anyhow::Result<std::net::IpAddr> {
+    setting("REFERENCE_BIND_HOST", [127, 0, 0, 1].into())
+}
+
+/// The bind host and the port from its own setting.
+pub fn listen_address(
+    port_setting: &str,
+    default_port: u16,
+) -> anyhow::Result<std::net::SocketAddr> {
+    Ok((bind_host()?, setting(port_setting, default_port)?).into())
+}

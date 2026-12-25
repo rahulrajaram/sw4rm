@@ -1,24 +1,28 @@
 use crate::proto::sw4rm::worktree::worktree_service_client::WorktreeServiceClient;
 use crate::proto::sw4rm::worktree::{BindRequest, StatusRequest, SwitchRequest, UnbindRequest};
-use crate::{Error, Result};
-use tonic::transport::{Channel, Endpoint};
+use std::time::Duration;
+use crate::transport::{self, refused, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 
 /// Client for interacting with the SW4RM Worktree service
 #[derive(Debug, Clone)]
 pub struct WorktreeClient {
-    client: WorktreeServiceClient<Channel>,
+    client: WorktreeServiceClient<Connection>,
 }
 
 impl WorktreeClient {
-    /// Create a new worktree client
+    /// Connect to the worktree service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("worktree", endpoint, timeout).await?;
         Ok(Self {
-            client: WorktreeServiceClient::new(channel),
+            client: WorktreeServiceClient::new(connection),
         })
     }
 
@@ -35,7 +39,11 @@ impl WorktreeClient {
             worktree_id: worktree_id.to_string(),
         });
 
-        self.client.bind(request).await?;
+        let response = self.client.bind(request).await?.into_inner();
+        if !response.ok {
+            let what = format!("the worktree service refused to bind {agent_id:?}");
+            return Err(refused(&what, &response.reason));
+        }
         Ok(())
     }
 
@@ -45,7 +53,10 @@ impl WorktreeClient {
             agent_id: agent_id.to_string(),
         });
 
-        self.client.unbind(request).await?;
+        if !self.client.unbind(request).await?.into_inner().ok {
+            let what = format!("the worktree service could not unbind {agent_id:?}");
+            return Err(refused(&what, ""));
+        }
         Ok(())
     }
 

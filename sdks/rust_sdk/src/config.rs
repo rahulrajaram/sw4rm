@@ -53,7 +53,9 @@ pub struct AgentConfig {
     pub capabilities: Vec<String>,
     pub endpoints: Endpoints,
     pub metadata: HashMap<String, String>,
+    /// Time limit for each call that the runtime makes to a service, 0 for none.
     pub timeout_ms: u64,
+    /// For the application's own use: the SDK never repeats a call by itself.
     pub retry_attempts: u32,
     pub heartbeat_interval_ms: u64,
     // Spec registration fields (optional overrides)
@@ -80,6 +82,14 @@ impl AgentConfig {
             modalities_supported: vec!["application/json".to_string()],
             reasoning_connectors: Vec::new(),
             public_key: Vec::new(),
+        }
+    }
+
+    /// `timeout_ms` as a time limit; 0 means none.
+    pub(crate) fn deadline(&self) -> std::time::Duration {
+        match self.timeout_ms {
+            0 => std::time::Duration::MAX,
+            ms => std::time::Duration::from_millis(ms),
         }
     }
 

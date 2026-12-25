@@ -45,8 +45,15 @@ impl SecretKey {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretValue(pub String);
+
+/// Shows that there is a value, never the value.
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(<redacted>)")
+    }
+}
 
 impl SecretValue {
     pub const MAX_LEN: usize = 8 * 1024;

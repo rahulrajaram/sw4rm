@@ -1,9 +1,11 @@
+use crate::persistence::{at_path, check_format, replace_file};
 use crate::{Error, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Actions that can be taken on worktree bindings
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +186,7 @@ impl WorktreePersistence for JsonWorktreePersistence {
         };
 
         let json_data = serde_json::to_string_pretty(&data).map_err(Error::Serialization)?;
-        crate::persistence::replace_file(&self.file_path, &json_data, false).map_err(Error::Io)
+        replace_file(&self.file_path, &json_data, false).map_err(at_path(&self.file_path))
     }
 
     fn load_binding(&mut self) -> Result<Option<WorktreeBinding>> {
@@ -192,9 +194,15 @@ impl WorktreePersistence for JsonWorktreePersistence {
             return Ok(None);
         }
 
-        let content = fs::read_to_string(&self.file_path).map_err(Error::Io)?;
-        let data: WorktreePersistenceData =
-            serde_json::from_str(&content).map_err(Error::Serialization)?;
+        let content = fs::read_to_string(&self.file_path).map_err(at_path(&self.file_path))?;
+        let data: WorktreePersistenceData = serde_json::from_str(&content).map_err(|error| {
+            Error::Persistence(format!(
+                "Worktree file is damaged: {}: {}",
+                self.file_path.display(),
+                error
+            ))
+        })?;
+        check_format(&self.file_path, &data.version)?;
 
         Ok(data.binding)
     }
@@ -217,9 +225,8 @@ impl WorktreePersistence for JsonWorktreePersistence {
 /// - BOUND_NON_HOME -> BOUND_HOME (via revert_to_home or TTL expiry check)
 /// - Any -> UNBOUND (via unbind)
 ///
-/// Unlike the JS SDK which uses setTimeout, and the Python SDK which uses
-/// threading.Timer, the Rust implementation uses a polling model: call
-/// `check_ttl_expiry()` to test whether the TTL has elapsed and auto-revert.
+/// Once the TTL of a switch has elapsed, every method treats the home worktree as the
+/// current one. A restart also returns to the home worktree.
 pub struct PersistentWorktreeState {
     binding: Option<WorktreeBinding>,
     persistence: Box<dyn WorktreePersistence>,
@@ -234,11 +241,14 @@ pub struct PersistentWorktreeState {
     pending_worktree_id: Option<String>,
     /// TTL in milliseconds for BOUND_NON_HOME state
     switch_ttl_ms: Option<u64>,
-    /// Timestamp (unix ms) when BOUND_NON_HOME was entered
-    switch_started_at: Option<i64>,
+    /// When BOUND_NON_HOME was entered. Changes of the system clock do not move it.
+    switch_started_at: Option<Instant>,
 }
 
 impl PersistentWorktreeState {
+    /// Continue with the saved home worktree.
+    ///
+    /// A file that cannot be read is an error and is left as it is.
     pub fn new(
         persistence: Option<Box<dyn WorktreePersistence>>,
         policy: Option<Box<dyn WorktreePolicyHook>>,
@@ -248,10 +258,7 @@ impl PersistentWorktreeState {
         let policy = policy.unwrap_or_else(|| Box::new(DefaultWorktreePolicy::default()));
 
         // Load existing binding on initialization
-        let binding = persistence.load_binding().unwrap_or_else(|e| {
-            tracing::warn!("Failed to load worktree binding from persistence: {}", e);
-            None
-        });
+        let binding = persistence.load_binding()?;
 
         let state = if binding.is_some() {
             "BOUND_HOME".to_string()
@@ -280,9 +287,10 @@ impl PersistentWorktreeState {
         })
     }
 
+    /// Save the home worktree: a temporary switch must not become the home after a restart.
     fn save_to_persistence(&mut self) -> Result<()> {
         self.persistence
-            .save_binding(self.binding.as_ref())
+            .save_binding(self.home_binding.as_ref())
             .map_err(|e| {
                 tracing::error!("Failed to save worktree binding to persistence: {}", e);
                 e
@@ -296,6 +304,14 @@ impl PersistentWorktreeState {
         worktree_id: String,
         metadata: Option<HashMap<String, String>>,
     ) -> Result<bool> {
+        self.check_ttl_expiry();
+        if matches!(self.state.as_str(), "SWITCH_PENDING" | "BOUND_NON_HOME") {
+            return Err(Error::WorktreeError(format!(
+                "bind is not allowed in state {}",
+                self.state
+            )));
+        }
+
         // Call before_bind hook
         if !self
             .policy
@@ -376,6 +392,7 @@ impl PersistentWorktreeState {
     /// Requires approval via `approve_switch()` or rejection via `reject_switch()`
     /// before taking effect.
     pub fn request_switch(&mut self, target_repo_id: String, target_worktree_id: String) -> bool {
+        self.check_ttl_expiry();
         if self.state != "BOUND_HOME" {
             return false;
         }
@@ -387,8 +404,7 @@ impl PersistentWorktreeState {
 
     /// Approve a pending switch (SWITCH_PENDING -> BOUND_NON_HOME).
     ///
-    /// Records the TTL and the start time. Call `check_ttl_expiry()` periodically
-    /// to auto-revert when the TTL elapses.
+    /// The binding returns to the home worktree when the TTL elapses.
     ///
     /// # Arguments
     ///
@@ -412,7 +428,7 @@ impl PersistentWorktreeState {
         self.binding = Some(new_binding);
         self.state = "BOUND_NON_HOME".to_string();
         self.switch_ttl_ms = Some(if ttl_ms == 0 { 300_000 } else { ttl_ms });
-        self.switch_started_at = Some(Utc::now().timestamp_millis());
+        self.switch_started_at = Some(Instant::now());
 
         let _ = self.save_to_persistence();
         true
@@ -438,23 +454,24 @@ impl PersistentWorktreeState {
 
     /// Check if the BOUND_NON_HOME TTL has expired and auto-revert if so.
     ///
-    /// This is the polling-based equivalent of the JS/Python timer approach.
-    /// Callers should invoke this periodically (e.g., on each status check).
+    /// Calling this is optional: the other methods already treat the switch as over.
     ///
     /// Returns `true` if the state was reverted due to TTL expiry.
     pub fn check_ttl_expiry(&mut self) -> bool {
-        if self.state != "BOUND_NON_HOME" {
-            return false;
+        let expired = self.expired();
+        if expired {
+            self.revert_to_home();
         }
+        expired
+    }
 
-        if let (Some(ttl_ms), Some(started_at)) = (self.switch_ttl_ms, self.switch_started_at) {
-            let now_ms = Utc::now().timestamp_millis();
-            if now_ms - started_at >= ttl_ms as i64 {
-                self.revert_to_home();
-                return true;
+    fn expired(&self) -> bool {
+        match (self.switch_ttl_ms, self.switch_started_at) {
+            (Some(ttl_ms), Some(started_at)) => {
+                started_at.elapsed() >= Duration::from_millis(ttl_ms)
             }
+            _ => false,
         }
-        false
     }
 
     /// Revert from non-home to home worktree (BOUND_NON_HOME -> BOUND_HOME).
@@ -476,11 +493,17 @@ impl PersistentWorktreeState {
 
     /// Get the current state machine state.
     pub fn worktree_state(&self) -> &str {
+        if self.expired() {
+            return "BOUND_HOME";
+        }
         &self.state
     }
 
     /// Get current binding.
     pub fn current(&self) -> Option<&WorktreeBinding> {
+        if self.expired() {
+            return self.home_binding.as_ref();
+        }
         self.binding.as_ref()
     }
 
@@ -491,11 +514,11 @@ impl PersistentWorktreeState {
 
     /// Get detailed status information.
     pub fn status(&self) -> serde_json::Value {
-        match &self.binding {
+        match self.current() {
             Some(binding) => {
                 let mut val = serde_json::json!({
                     "bound": true,
-                    "state": self.state,
+                    "state": self.worktree_state(),
                     "repo_id": binding.repo_id,
                     "worktree_id": binding.worktree_id,
                     "bound_at": binding.bound_at,
@@ -505,7 +528,7 @@ impl PersistentWorktreeState {
                     val["home_repo_id"] = serde_json::json!(home.repo_id);
                     val["home_worktree_id"] = serde_json::json!(home.worktree_id);
                 }
-                if let Some(ttl) = self.switch_ttl_ms {
+                if let Some(ttl) = self.switch_ttl_ms.filter(|_| !self.expired()) {
                     val["switch_ttl_ms"] = serde_json::json!(ttl);
                 }
                 val
@@ -608,5 +631,46 @@ mod tests {
 
         // Should always allow unbinding
         assert!(policy.before_unbind(&binding));
+    }
+
+    fn open(path: &Path) -> Result<PersistentWorktreeState> {
+        PersistentWorktreeState::new(Some(Box::new(JsonWorktreePersistence::new(path))), None)
+    }
+
+    fn place(state: &PersistentWorktreeState) -> (&str, Option<&str>) {
+        let tree = state.current().map(|b| b.worktree_id.as_str());
+        (state.worktree_state(), tree)
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worktree.json");
+        let newer = r#"{"binding":null,"version":"2.0"}"#.as_bytes();
+        for damaged in [&b""[..], b"{\"binding\": {\"rep", b"\xff\x00", newer] {
+            fs::write(&path, damaged).unwrap();
+            let error = open(&path).err().unwrap().to_string();
+            assert!(error.contains("worktree.json"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_switch_ends_by_itself_and_never_becomes_the_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worktree.json");
+        let mut state = open(&path).unwrap();
+        state.bind("r".into(), "home".into(), None).unwrap();
+        assert!(state.request_switch("r".into(), "other".into()));
+        assert!(state.bind("r".into(), "x".into(), None).is_err());
+        assert!(state.approve_switch(600_000));
+        assert_eq!(place(&state), ("BOUND_NON_HOME", Some("other")));
+        assert!(state.bind("r".into(), "x".into(), None).is_err());
+        assert_eq!(place(&open(&path).unwrap()), ("BOUND_HOME", Some("home")));
+
+        state.switch_ttl_ms = Some(0);
+        assert_eq!(place(&state), ("BOUND_HOME", Some("home")));
+        assert_eq!(state.status()["worktree_id"], "home");
+        assert!(state.check_ttl_expiry() && !state.check_ttl_expiry());
     }
 }

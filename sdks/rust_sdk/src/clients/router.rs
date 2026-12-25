@@ -2,13 +2,15 @@ use crate::envelope::EnvelopeData;
 use crate::proto::sw4rm::common::Envelope as ProtoEnvelope;
 use crate::proto::sw4rm::router::router_service_client::RouterServiceClient;
 use crate::proto::sw4rm::router::{
-    DeliveryAckOutcome, DeliveryAckRequest, SendMessageRequest, StreamRequest,
+    DeliveryAckOutcome, DeliveryAckRequest, SendMessageRequest, StreamItem, StreamRequest,
 };
+use std::time::Duration;
+use crate::transport::{self, check_size, Connection, DEFAULT_DEADLINE};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use std::pin::Pin;
 use tokio_stream::Stream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tracing::{debug, error, info, warn};
 
 /// Response from sending a message
@@ -45,28 +47,24 @@ pub trait RouterLike: Send + Sync {
 /// Client for interacting with the SW4RM Router service
 #[derive(Debug, Clone)]
 pub struct RouterClient {
-    client: RouterServiceClient<Channel>,
+    client: RouterServiceClient<Connection>,
     endpoint: String,
 }
 
 impl RouterClient {
-    /// Create a new router client
+    /// Connect to the router service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`].
     pub async fn new(endpoint: &str) -> Result<Self> {
-        debug!("Creating router client for endpoint: {}", endpoint);
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid router endpoint: {}", e)))?
-            .connect()
-            .await
-            .map_err(|e| {
-                error!("Failed to connect to router at {}: {}", endpoint, e);
-                Error::Connection(format!("Router connection failed: {}", e))
-            })?;
-
-        info!("Successfully connected to router at {}", endpoint);
-
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    /// Streams have no time limit.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("router", endpoint, timeout).await?;
         Ok(Self {
-            client: RouterServiceClient::new(channel),
+            client: RouterServiceClient::new(connection),
             endpoint: endpoint.to_string(),
         })
     }
@@ -74,12 +72,16 @@ impl RouterClient {
     /// Create a router client with an existing channel (for testing)
     pub fn with_channel(channel: Channel, endpoint: String) -> Self {
         Self {
-            client: RouterServiceClient::new(channel),
+            client: RouterServiceClient::new(transport::with_default_deadline(channel)),
             endpoint,
         }
     }
 
-    /// Send a message through the router
+    /// Send a message through the router.
+    ///
+    /// `accepted` means that the router queued it for at least one agent. Only an
+    /// ACK from the receiving agent shows that the message was handled. A message
+    /// over 4 MiB is [`Error::OversizePayload`] and is not sent.
     pub async fn send_message(&mut self, envelope: &EnvelopeData) -> Result<SendResult> {
         debug!(
             "Sending message {} from {} (type: {})",
@@ -88,9 +90,11 @@ impl RouterClient {
 
         let proto_envelope = ProtoEnvelope::from(envelope);
 
-        let request = tonic::Request::new(SendMessageRequest {
+        let message = SendMessageRequest {
             msg: Some(proto_envelope),
-        });
+        };
+        check_size(&message)?;
+        let request = tonic::Request::new(message);
 
         match self.client.send_message(request).await {
             Ok(response) => {
@@ -113,12 +117,16 @@ impl RouterClient {
             }
             Err(status) => {
                 error!("Failed to send message {}: {}", envelope.message_id, status);
-                Err(Error::Status(status))
+                Err(Error::from(status))
             }
         }
     }
 
-    /// Stream incoming messages for an agent
+    /// Stream incoming messages for an agent.
+    ///
+    /// Every agent gets every message: skip those whose JSON payload names another
+    /// agent in `to`. The stream ends when the router stops or when another stream
+    /// for the same agent ID replaces it. Connect again to go on.
     pub async fn stream_incoming(
         &mut self,
         agent_id: &str,
@@ -145,38 +153,39 @@ impl RouterClient {
 
         let response = self.client.stream_incoming(request).await.map_err(|e| {
             error!("Failed to start stream for agent {}: {}", agent_id, e);
-            Error::Status(e)
+            Error::from(e)
         })?;
 
         let stream = response.into_inner();
         debug!("Message stream established for agent: {}", agent_id);
 
-        let mapped_stream = tokio_stream::StreamExt::map(stream, |result| match result {
-            Ok(stream_item) => {
-                if let Some(envelope) = stream_item.msg {
-                    debug!("Received message {} for agent", envelope.message_id);
-
-                    // Preserve the wire-decoded stream state; forcing RECEIVED
-                    // here discarded the sender's lifecycle state (R9).
-                    let envelope = EnvelopeData::from(envelope);
-                    Ok(IncomingMessage {
-                        envelope,
-                        seq: stream_item.seq,
-                    })
-                } else {
+        // A broken stream gives nothing useful after its first error.
+        let messages = futures::stream::unfold(Some(stream), |open| async move {
+            let mut stream = open?;
+            Some(match tokio_stream::StreamExt::next(&mut stream).await? {
+                Ok(StreamItem { msg: None, .. }) => {
                     error!("Received stream item without envelope");
-                    Err(Error::Protocol(
-                        "Missing envelope in stream item".to_string(),
-                    ))
+                    let error = Error::Protocol("Missing envelope in stream item".to_string());
+                    (Err(error), Some(stream))
                 }
-            }
-            Err(status) => {
-                warn!("Stream error: {}", status);
-                Err(Error::Status(status))
-            }
+                // The wire-decoded stream state is kept; forcing RECEIVED here
+                // discarded the sender's lifecycle state (R9).
+                Ok(StreamItem {
+                    msg: Some(envelope),
+                    seq,
+                }) => {
+                    debug!("Received message {} for agent", envelope.message_id);
+                    let envelope = EnvelopeData::from(envelope);
+                    (Ok(IncomingMessage { envelope, seq }), Some(stream))
+                }
+                Err(status) => {
+                    warn!("Stream error: {}", status);
+                    (Err(Error::from(status)), None)
+                }
+            })
         });
 
-        Ok(Box::pin(mapped_stream))
+        Ok(Box::pin(messages))
     }
 
     /// Acknowledge a streamed delivery by its router sequence.
@@ -208,7 +217,7 @@ impl RouterClient {
                 "Failed to acknowledge delivery seq {} for agent {}: {}",
                 seq, agent_id, status
             );
-            Error::Status(status)
+            Error::from(status)
         })?;
 
         Ok(DeliveryAckResult {
@@ -236,44 +245,20 @@ impl RouterClient {
         &self.endpoint
     }
 
-    /// Check router health by attempting to send a ping message
+    /// Check whether the router answers, without sending a message.
     pub async fn health_check(&mut self) -> Result<bool> {
         debug!("Performing health check for router client");
-
-        use crate::constants;
-        use crate::envelope::EnvelopeBuilder;
-
-        // Create a minimal ping message
-        let ping_envelope = EnvelopeBuilder::new(
-            "health-check".to_string(),
-            constants::message_type::HEARTBEAT,
-        )
-        .with_json_payload(&serde_json::json!({"ping": "health-check"}))
-        .map_err(|e| Error::Internal(format!("Failed to create health check message: {}", e)))?
-        .build();
-
-        match self.send_message(&ping_envelope).await {
-            Ok(result) => {
-                debug!(
-                    "Router health check result: accepted={}, reason={}",
-                    result.accepted, result.reason
-                );
-                Ok(true)
-            }
-            Err(Error::Status(status)) => {
-                // Some errors are expected for health checks
-                match status.code() {
-                    tonic::Code::NotFound | tonic::Code::InvalidArgument => Ok(true),
-                    _ => {
-                        error!("Router health check failed: {}", status);
-                        Ok(false)
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Router health check error: {}", e);
-                Err(e)
-            }
+        // No delivery has this number, so nothing is released.
+        match self.ack_delivery("health-check", -1, "", false).await {
+            Ok(_) => Ok(true),
+            Err(Error::Status(status)) => match status.code() {
+                // Any of these is an answer. Routers before 0.7.0 do not know the call.
+                tonic::Code::NotFound
+                | tonic::Code::InvalidArgument
+                | tonic::Code::Unimplemented => Ok(true),
+                _ => Ok(false),
+            },
+            Err(error) => Err(error),
         }
     }
 }
@@ -294,7 +279,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_router_client_creation() {
         let endpoint = "http://localhost:50052";
-        let channel = Endpoint::from_static("http://localhost:50052").connect_lazy();
+        let channel = tonic::transport::Endpoint::from_static("http://localhost:50052").connect_lazy();
         let client = RouterClient::with_channel(channel, endpoint.to_string());
 
         assert_eq!(client.endpoint(), endpoint);

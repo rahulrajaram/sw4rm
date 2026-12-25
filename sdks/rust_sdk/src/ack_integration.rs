@@ -1,4 +1,4 @@
-use crate::acks::{build_ack_envelope, map_error_to_error_code};
+use crate::acks::{build_ack, build_ack_envelope, map_error_to_error_code, read_ack};
 use crate::activity_buffer::{is_final_stage, PersistentActivityBuffer};
 use crate::clients::router::RouterLike;
 use crate::clients::RouterClient;
@@ -8,7 +8,7 @@ use crate::persistence::PersistentActivityRecord;
 use crate::{Error, Result};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -16,170 +16,219 @@ use tokio::sync::RwLock;
 type MessageHandler = Box<dyn Fn(&EnvelopeData) -> Result<Value> + Send + Sync>;
 
 /// Result of sending a message with ACK tracking
+///
+/// It reports what the router did. Only an ACK from the receiving agent, passed to
+/// [`AckLifecycleManager::process_incoming_ack`], shows that a message was handled.
 #[derive(Debug, Clone)]
 pub struct SendResult {
+    /// Whether the router answered.
     pub success: bool,
     pub message_id: String,
+    /// Whether the router queued the message for at least one agent.
     pub accepted: bool,
     pub reason: String,
+    /// The tracked message: the one sent, or for an ACK the one it acknowledges.
     pub activity_record: Option<PersistentActivityRecord>,
 }
 
-/// The change our ACK makes to the received message's own record.
-struct ReceivedUpdate {
-    message_id: String,
-    stage: i32,
-    error_code: i32,
-    note: String,
+/// What to do with a message that arrived.
+pub(crate) enum Arrival<'a> {
+    /// Handle it. No other attempt starts while the guard exists.
+    New(Running<'a>),
+    /// It was handled before, with this outcome.
+    Finished(PersistentActivityRecord),
+    /// Another attempt, with this message ID, is being handled now.
+    InProgress(String),
+}
+
+/// One operation that is being handled.
+pub(crate) struct Running<'a> {
+    operations: &'a Operations,
+    key: OperationKey,
+}
+
+/// Producer and idempotency token, or message ID if there is no token.
+type OperationKey = (String, String);
+type Operations = Mutex<HashMap<OperationKey, String>>;
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        lock(self.operations).remove(&self.key);
+    }
+}
+
+fn lock(operations: &Operations) -> MutexGuard<'_, HashMap<OperationKey, String>> {
+    operations.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn ack_json(message_id: &str, stage: i32, error_code: i32, note: &str) -> Value {
-    serde_json::json!({
-        "ack_for_message_id": message_id,
-        "ack_stage": stage,
-        "error_code": error_code,
-        "note": note
-    })
+    build_ack(message_id.to_string(), stage, error_code, note.to_string())
+}
+
+/// The error code that a router names in its refusal.
+fn refusal_code(reason: &str) -> i32 {
+    let reason = reason.to_uppercase();
+    if reason.contains("NO_ROUTE") {
+        error_code::NO_ROUTE
+    } else if reason.contains("BUFFER_FULL") {
+        error_code::BUFFER_FULL
+    } else {
+        error_code::VALIDATION_ERROR
+    }
 }
 
 /// ACK lifecycle manager for message tracking and automatic acknowledgments.
 ///
-/// The manager turns on finished-record eviction for its buffer: every handled
-/// message adds several records, so a full buffer must be able to drop them.
+/// A sent message is recorded before it goes out. Router acceptance changes nothing
+/// in its record: only an ACK, a refusal, a failed send or the ACK timeout does.
 pub struct AckLifecycleManager {
     router: Arc<RwLock<Box<dyn RouterLike>>>,
     buffer: Arc<PersistentActivityBuffer>,
     agent_id: String,
-    auto_ack: bool,
     ack_timeout: Duration,
+    running: Operations,
 }
 
 impl AckLifecycleManager {
+    /// `ack_timeout_seconds` is how long a sent message waits for its RECEIVED ACK
+    /// before it counts as timed out; the protocol's default is 10.
+    ///
+    /// `_auto_ack` has no effect any more. It used to record a message as fulfilled
+    /// as soon as the router accepted it.
     pub fn new(
         router: RouterClient,
         buffer: PersistentActivityBuffer,
         agent_id: String,
-        auto_ack: bool,
+        _auto_ack: bool,
         ack_timeout_seconds: u64,
     ) -> Self {
-        Self {
-            router: Arc::new(RwLock::new(Box::new(router))),
-            buffer: Arc::new(buffer.with_finished_eviction()),
-            agent_id,
-            auto_ack,
-            ack_timeout: Duration::from_secs(ack_timeout_seconds),
-        }
+        Self::with_router(Box::new(router), buffer, agent_id, ack_timeout_seconds)
     }
 
-    #[cfg(test)]
-    fn new_for_test(
+    fn with_router(
         router: Box<dyn RouterLike>,
         buffer: PersistentActivityBuffer,
         agent_id: String,
-        auto_ack: bool,
         ack_timeout_seconds: u64,
     ) -> Self {
         Self {
             router: Arc::new(RwLock::new(router)),
-            buffer: Arc::new(buffer.with_finished_eviction()),
+            buffer: Arc::new(buffer),
             agent_id,
-            auto_ack,
             ack_timeout: Duration::from_secs(ack_timeout_seconds),
+            running: Operations::default(),
         }
     }
 
-    /// Send a message with automatic ACK lifecycle handling
-    pub async fn send_message_with_ack(&self, envelope: EnvelopeData) -> Result<SendResult> {
-        self.send_tracked(envelope, None).await
-    }
-
-    /// Send and track `envelope`.
+    /// Send a message and track what becomes of it.
     ///
-    /// `received_update` marks the envelope as our ACK for a received message and
-    /// holds the update for that message's own record. Such an ACK is sent even
-    /// if the buffer has no room to track it.
-    async fn send_tracked(
-        &self,
-        envelope: EnvelopeData,
-        received_update: Option<ReceivedUpdate>,
-    ) -> Result<SendResult> {
+    /// The message is saved first, so a crash while it is being sent leaves a record.
+    /// This returns when the router has answered, not when an agent has handled the
+    /// message.
+    pub async fn send_message_with_ack(&self, envelope: EnvelopeData) -> Result<SendResult> {
         let message_id = envelope.message_id.clone();
-
-        // Record outgoing message
         let envelope_json = serde_json::to_value(&envelope).map_err(Error::Serialization)?;
-        let activity_record = match self.buffer.record_outgoing(envelope_json) {
-            Ok(record) => Some(record),
-            Err(error @ Error::BufferFull { .. }) if received_update.is_some() => {
-                tracing::warn!("Sending ACK {} untracked: {}", message_id, error);
-                None
+        self.buffer.record_outgoing(envelope_json)?;
+        self.save().await?;
+
+        let sent = self._send_message_internal(&envelope).await;
+        let outcome = match &sent {
+            Ok((true, _)) => None,
+            Ok((false, reason)) => {
+                Some((ack_stage::REJECTED, refusal_code(reason), reason.clone()))
             }
-            Err(error) => return Err(error),
+            Err(e) => Some((ack_stage::FAILED, map_error_to_error_code(e), e.to_string())),
         };
-
-        let (success, accepted, reason, own_stage) =
-            match self._send_message_internal(&envelope).await {
-                Ok((true, reason)) => (
-                    true,
-                    true,
-                    reason,
-                    (ack_stage::FULFILLED, error_code::ERROR_CODE_UNSPECIFIED),
-                ),
-                Ok((false, reason)) => (
-                    true,
-                    false,
-                    reason,
-                    (ack_stage::REJECTED, error_code::VALIDATION_ERROR),
-                ),
-                Err(e) => (
-                    false,
-                    false,
-                    e.to_string(),
-                    (ack_stage::FAILED, map_error_to_error_code(&e)),
-                ),
-            };
-
-        // Failures are always recorded. So is the outcome of an ACK, because
-        // nobody acknowledges it. Other messages need auto_ack.
-        let record_outcome = self.auto_ack || !success || received_update.is_some();
-        if record_outcome {
-            let (stage, error_code) = own_stage;
+        if let Some((stage, error_code, note)) = outcome {
             self.buffer
-                .ack(&ack_json(&message_id, stage, error_code, &reason))?;
-        }
-        if let Some(update) = &received_update {
-            self.update_received(update, accepted, &reason)?;
-        }
-        if record_outcome {
+                .ack(&ack_json(&message_id, stage, error_code, &note))?;
             self.save().await?;
         }
+        let activity_record = self.buffer.get(&message_id)?;
+        Ok(Self::send_result(message_id, sent, activity_record))
+    }
 
-        Ok(SendResult {
+    fn send_result(
+        message_id: String,
+        sent: Result<(bool, String)>,
+        activity_record: Option<PersistentActivityRecord>,
+    ) -> SendResult {
+        let success = sent.is_ok();
+        let (accepted, reason) = sent.unwrap_or_else(|error| (false, error.to_string()));
+        SendResult {
             success,
             message_id,
             accepted,
             reason,
             activity_record,
-        })
+        }
     }
 
-    /// Move a received message's own record to the stage we acknowledged.
-    ///
-    /// A final stage is recorded even if the router did not take the ACK: our
-    /// handling is over, and an unreachable router must not fill the buffer.
-    fn update_received(&self, update: &ReceivedUpdate, accepted: bool, reason: &str) -> Result<()> {
-        let note = match (accepted, update.note.is_empty()) {
-            (true, _) => update.note.clone(),
-            (false, _) if !is_final_stage(update.stage) => return Ok(()),
-            (false, true) => format!("ACK not accepted: {reason}"),
-            (false, false) => format!("{} (ACK not accepted: {reason})", update.note),
+    /// Decide what to do with a message, and claim it if it is new.
+    pub(crate) fn arrive(&self, envelope: &EnvelopeData) -> Result<Arrival<'_>> {
+        let operation = match envelope.idempotency_token.as_str() {
+            "" => &envelope.message_id,
+            token => token,
         };
-        self.buffer.ack(&ack_json(
-            &update.message_id,
-            update.stage,
-            update.error_code,
-            &note,
-        ))?;
-        Ok(())
+        let key = (envelope.producer_id.clone(), operation.to_string());
+        let mut running = lock(&self.running);
+        if let Some(message_id) = running.get(&key) {
+            return Ok(Arrival::InProgress(message_id.clone()));
+        }
+        if let Some(record) = self.buffer.finished_before(envelope)? {
+            return Ok(Arrival::Finished(record));
+        }
+        running.insert(key.clone(), envelope.message_id.clone());
+        Ok(Arrival::New(Running {
+            operations: &self.running,
+            key,
+        }))
+    }
+
+    /// Answer a message that [`Self::arrive`] did not call new.
+    pub(crate) async fn answer_repeat(
+        &self,
+        message_id: &str,
+        arrival: Arrival<'_>,
+    ) -> Result<SendResult> {
+        let (stage, code, note) = match arrival {
+            // The same delivery again: its final ACK may not have gone out.
+            Arrival::Finished(first) if first.message_id == message_id => {
+                (first.ack_stage, first.error_code, first.ack_note)
+            }
+            Arrival::Finished(first) => (
+                first.ack_stage,
+                error_code::DUPLICATE_DETECTED,
+                format!("Duplicate of {}: {}", first.message_id, first.ack_note),
+            ),
+            Arrival::InProgress(first) => (
+                ack_stage::RECEIVED,
+                error_code::ALREADY_IN_PROGRESS,
+                format!("Duplicate of {first}, which is still being handled"),
+            ),
+            Arrival::New(_) => return Err(Error::Internal("not a repeat".to_string())),
+        };
+        self.transmit_ack(message_id, stage, code, &note).await
+    }
+
+    async fn transmit_ack(
+        &self,
+        message_id: &str,
+        stage: i32,
+        error_code: i32,
+        note: &str,
+    ) -> Result<SendResult> {
+        let envelope = build_ack_envelope(
+            self.agent_id.clone(),
+            message_id.to_string(),
+            stage,
+            Some(error_code),
+            Some(note.to_string()),
+            None,
+            None,
+        )?;
+        let sent = self._send_message_internal(&envelope).await;
+        Ok(Self::send_result(envelope.message_id, sent, None))
     }
 
     /// Record a received message. Tracking is advisory (spec section 10): a full
@@ -244,19 +293,24 @@ impl AckLifecycleManager {
             return Ok(None);
         }
 
-        // Parse ACK from envelope payload
-        let ack_data: Value = envelope
-            .json_payload()
-            .map_err(|e| Error::InvalidEnvelope(format!("Invalid ACK payload: {}", e)))?;
-
-        self.buffer.ack(&ack_data)
+        let ack = read_ack(envelope)?;
+        let message_id = ack["ack_for_message_id"].as_str().unwrap_or_default();
+        // An ACK speaks about a message that we sent, never about one we received.
+        match self.buffer.get(message_id)? {
+            Some(record) if record.direction == "out" => self.buffer.ack(&ack),
+            _ => {
+                tracing::debug!("ACK for {:?}, which this agent did not send", message_id);
+                Ok(None)
+            }
+        }
     }
 
     /// Send an ACK message for a received message.
     ///
-    /// The received message's own record moves to `stage` once the router accepts
-    /// the ACK. A final stage is recorded either way, with a note if the ACK was
-    /// not accepted; check the result to retry it.
+    /// A final stage is saved in the received message's own record before the ACK goes
+    /// out, so that a crash cannot repeat finished work. If the router does not take
+    /// the ACK, the record says so in its note; check the result to send it again. An
+    /// earlier stage is recorded once the router has taken the ACK.
     pub async fn send_ack(
         &self,
         ack_for_message_id: String,
@@ -264,27 +318,63 @@ impl AckLifecycleManager {
         error_code: Option<i32>,
         note: Option<String>,
     ) -> Result<SendResult> {
-        let received_update = ReceivedUpdate {
-            message_id: ack_for_message_id.clone(),
-            stage,
-            error_code: error_code.unwrap_or(error_code::ERROR_CODE_UNSPECIFIED),
-            note: note.clone().unwrap_or_default(),
-        };
-        let ack_envelope = build_ack_envelope(
-            self.agent_id.clone(),
-            ack_for_message_id,
-            stage,
-            error_code,
-            note,
-            None,
-            None,
-        )?;
+        let message_id = ack_for_message_id;
+        let error_code = error_code.unwrap_or(error_code::ERROR_CODE_UNSPECIFIED);
+        let note = note.unwrap_or_default();
+        let update = ack_json(&message_id, stage, error_code, &note);
 
-        self.send_tracked(ack_envelope, Some(received_update)).await
+        if is_final_stage(stage) {
+            self.buffer.ack(&update)?;
+            self.save().await?;
+        }
+        let mut result = self
+            .transmit_ack(&message_id, stage, error_code, &note)
+            .await?;
+        if is_final_stage(stage) {
+            if !result.accepted {
+                let problem = format!("ACK not accepted: {}", result.reason);
+                let note = match note.as_str() {
+                    "" => problem,
+                    note => format!("{note} ({problem})"),
+                };
+                self.buffer.set_note(&message_id, note)?;
+                self.save().await?;
+            }
+        } else if result.accepted {
+            self.buffer.ack(&update)?;
+        }
+        result.activity_record = self.buffer.get(&message_id)?;
+        Ok(result)
     }
 
-    /// Get outgoing messages that need ACK reconciliation
+    /// Finish sent messages that got no RECEIVED ACK within the ACK timeout.
+    ///
+    /// Every method that lists sent messages does this first.
+    fn time_out(&self) -> Result<()> {
+        let latest = chrono::Utc::now().timestamp_millis() - self.ack_timeout.as_millis() as i64;
+        let note = format!("No RECEIVED ACK within {} s", self.ack_timeout.as_secs());
+        for record in self.buffer.unacked()? {
+            if record.direction == "out"
+                && record.ack_stage == ack_stage::ACK_STAGE_UNSPECIFIED
+                && record.ts_ms < latest
+            {
+                self.buffer.ack(&ack_json(
+                    &record.message_id,
+                    ack_stage::TIMED_OUT,
+                    error_code::ACK_TIMEOUT,
+                    &note,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Get sent messages that still wait for a final ACK.
+    ///
+    /// A message without a RECEIVED ACK within the ACK timeout is finished as
+    /// `TIMED_OUT` with `ACK_TIMEOUT` and is no longer listed.
     pub fn get_unacked_outgoing(&self) -> Result<Vec<PersistentActivityRecord>> {
+        self.time_out()?;
         let unacked = self.buffer.unacked()?;
         let outgoing: Vec<PersistentActivityRecord> = unacked
             .into_iter()
@@ -309,20 +399,20 @@ impl AckLifecycleManager {
         Ok(pending)
     }
 
-    /// Find messages that may need retry or follow-up ACKs
+    /// Find messages that may need retry or follow-up ACKs.
+    ///
+    /// These are the unfinished ones older than the ACK timeout, and the sent ones
+    /// that this call finishes as `TIMED_OUT`.
     pub fn reconcile_acks(&self) -> Result<Vec<PersistentActivityRecord>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let timeout_ms = self.ack_timeout.as_millis() as i64;
-
-        let unacked = self.buffer.unacked()?;
-        let stale: Vec<PersistentActivityRecord> = unacked
-            .into_iter()
-            .filter(|record| {
-                let age_ms = now - record.ts_ms;
-                age_ms > timeout_ms
-            })
-            .collect();
-
+        let latest = chrono::Utc::now().timestamp_millis() - self.ack_timeout.as_millis() as i64;
+        let mut stale = self.buffer.unacked()?;
+        stale.retain(|record| record.ts_ms < latest);
+        self.time_out()?;
+        for record in &mut stale {
+            if let Some(now) = self.buffer.get(&record.message_id)? {
+                *record = now;
+            }
+        }
         Ok(stale)
     }
 
@@ -409,7 +499,10 @@ impl MessageProcessor {
         self.default_handler = Some(Box::new(handler));
     }
 
-    /// Process an incoming message with automatic ACK handling
+    /// Process an incoming message with automatic ACK handling.
+    ///
+    /// A message whose idempotency token the same producer already used within the
+    /// last hour is not handled again: the sender gets the first outcome.
     pub async fn process_message(&self, envelope: &EnvelopeData) -> Result<SendResult> {
         let message_type = envelope.message_type;
         let message_id = envelope.message_id.clone();
@@ -418,14 +511,17 @@ impl MessageProcessor {
         // each other forever.
         if message_type == message_type::ACKNOWLEDGEMENT {
             self.ack_manager.receive_ack(envelope).await?;
-            return Ok(SendResult {
-                success: true,
-                message_id,
-                accepted: true,
-                reason: "ACK processed".to_string(),
-                activity_record: None,
-            });
+            let processed = Ok((true, "ACK processed".to_string()));
+            return Ok(AckLifecycleManager::send_result(
+                message_id, processed, None,
+            ));
         }
+
+        // Hold the guard until the final ACK is recorded.
+        let _running = match self.ack_manager.arrive(envelope)? {
+            Arrival::New(running) => running,
+            repeat => return self.ack_manager.answer_repeat(&message_id, repeat).await,
+        };
 
         // Send RECEIVED ACK immediately
         self.ack_manager.auto_ack_received(envelope).await?;
@@ -473,47 +569,190 @@ mod tests {
     use async_trait::async_trait;
     use tempfile::NamedTempFile;
 
-    /// With `auto_ack` the router's answer finishes a sent message, until the
-    /// receiver's own ACKs replace it. Without it only the receiver's ACKs count.
+    /// Router acceptance leaves a message unfinished. The receiver's ACKs move it on,
+    /// the first final one stays, and unknown stages mean nothing.
     #[tokio::test]
-    async fn receiver_acks_replace_the_router_outcome() {
-        for (auto_ack, unacked_after_send) in [(true, 0), (false, 1)] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut manager = manager_at(&dir.path().join("activity.json"), 10, true);
-            manager.auto_ack = auto_ack;
-            let envelope = data_message();
-            let id = envelope.message_id.clone();
-            let sent = manager.send_message_with_ack(envelope).await.unwrap();
-            assert!(sent.accepted);
-            assert_eq!(
-                manager.get_unacked_outgoing().unwrap().len(),
-                unacked_after_send
-            );
+    async fn only_acks_from_the_receiver_finish_an_accepted_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let envelope = data_message();
+        let id = envelope.message_id.clone();
+        let sent = manager.send_message_with_ack(envelope).await.unwrap();
+        assert!(sent.accepted);
+        assert_eq!(sent.activity_record.unwrap().ack_stage, 0);
+        assert_eq!(manager.get_unacked_outgoing().unwrap().len(), 1);
 
-            for (stage, unacked) in [(ack_stage::RECEIVED, 1), (ack_stage::FULFILLED, 0)] {
-                let ack = peer_ack(&id, stage);
-                let record = manager.process_incoming_ack(&ack).unwrap().unwrap();
-                assert_eq!((record.message_id, record.ack_stage), (id.clone(), stage));
-                assert_eq!(manager.get_unacked_outgoing().unwrap().len(), unacked);
-            }
+        for (stage, stays_at) in [
+            (99, 0),
+            (ack_stage::READ, ack_stage::READ),
+            (ack_stage::RECEIVED, ack_stage::READ),
+            (ack_stage::FULFILLED, ack_stage::FULFILLED),
+            (ack_stage::READ, ack_stage::FULFILLED),
+            (ack_stage::FAILED, ack_stage::FULFILLED),
+        ] {
+            let ack = peer_ack(&id, stage);
+            let record = manager.process_incoming_ack(&ack).unwrap().unwrap();
+            assert_eq!(record.ack_stage, stays_at, "after stage {stage}");
+        }
+        assert!(manager.get_unacked_outgoing().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn acks_can_name_the_stage_or_be_protobuf() {
+        use prost::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let outcome = |id: &str| {
+            let record = manager.buffer.get(id).unwrap().unwrap();
+            (record.ack_stage, record.error_code, record.ack_note)
+        };
+        let expected = (
+            ack_stage::REJECTED,
+            error_code::BUFFER_FULL,
+            "why".to_string(),
+        );
+
+        let message = data_message();
+        let id = message.message_id.clone();
+        manager.send_message_with_ack(message).await.unwrap();
+        let mut ack = peer_ack(&id, 0);
+        ack.payload = serde_json::to_vec(&serde_json::json!({
+            "ack_for_message_id": id,
+            "ack_stage": "REJECTED",
+            "error_code": "BUFFER_FULL",
+            "note": "why",
+        }))
+        .unwrap();
+        manager.process_incoming_ack(&ack).unwrap();
+        assert_eq!(outcome(&id), expected);
+
+        let message = data_message();
+        let id = message.message_id.clone();
+        manager.send_message_with_ack(message).await.unwrap();
+        ack.content_type = "application/protobuf".to_string();
+        ack.payload = crate::proto::sw4rm::common::Ack {
+            ack_for_message_id: id.clone(),
+            ack_stage: ack_stage::REJECTED,
+            error_code: error_code::BUFFER_FULL,
+            note: "why".to_string(),
+        }
+        .encode_to_vec();
+        manager.process_incoming_ack(&ack).unwrap();
+        assert_eq!(outcome(&id), expected);
+    }
+
+    #[tokio::test]
+    async fn an_ack_cannot_change_a_received_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let received = data_message();
+        manager.record_received(&received).unwrap();
+        let ack = peer_ack(&received.message_id, ack_stage::FULFILLED);
+        assert!(manager.process_incoming_ack(&ack).unwrap().is_none());
+        let record = manager.buffer.get(&received.message_id).unwrap().unwrap();
+        assert_eq!(record.ack_stage, 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_nobody_receives_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let message = data_message();
+        let id = message.message_id.clone();
+        manager.send_message_with_ack(message).await.unwrap();
+        assert!(manager.reconcile_acks().unwrap().is_empty());
+
+        manager.ack_timeout = Duration::ZERO;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let stale = manager.reconcile_acks().unwrap();
+        assert_eq!(stale[0].ack_stage, ack_stage::TIMED_OUT);
+        assert_eq!(stale[0].error_code, error_code::ACK_TIMEOUT);
+        assert!(manager.get_unacked_outgoing().unwrap().is_empty());
+
+        // A late ACK does not change the final state.
+        let late = peer_ack(&id, ack_stage::FULFILLED);
+        let record = manager.process_incoming_ack(&late).unwrap().unwrap();
+        assert_eq!(record.ack_stage, ack_stage::TIMED_OUT);
+    }
+
+    /// Looks into the activity file while the message is on its way.
+    struct FileReader(std::path::PathBuf);
+
+    #[async_trait]
+    impl crate::clients::router::RouterLike for FileReader {
+        async fn route_send(
+            &mut self,
+            envelope: &EnvelopeData,
+        ) -> Result<crate::clients::router::SendResult> {
+            let (saved, _) = JsonFilePersistence::new(&self.0).load_records()?;
+            assert!(saved.contains_key(&envelope.message_id));
+            Err(Error::Connection("gone".to_string()))
         }
     }
 
     #[tokio::test]
-    async fn sent_acks_are_finished_without_auto_ack() {
-        for accepted in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut manager = manager_at(&dir.path().join("activity.json"), 6, accepted);
-            manager.auto_ack = false;
-            for _ in 0..20 {
-                let envelope = data_message();
-                let id = envelope.message_id.clone();
-                manager.auto_ack_received(&envelope).await.unwrap();
-                manager.auto_ack_fulfilled(id.clone(), None).await.unwrap();
-                assert!(manager.buffer.get(&id).unwrap().is_some());
-            }
-            assert!(manager.get_unacked_outgoing().unwrap().is_empty());
-        }
+    async fn a_message_is_saved_before_it_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        let store = Box::new(JsonFilePersistence::new(&path));
+        let buffer = PersistentActivityBuffer::new(10, Some(store)).unwrap();
+        let router = Box::new(FileReader(path));
+        let manager = AckLifecycleManager::with_router(router, buffer, "agent-1".into(), 5);
+        let sent = manager.send_message_with_ack(data_message()).await.unwrap();
+        assert!(!sent.success && !sent.accepted);
+        assert_eq!(sent.activity_record.unwrap().ack_stage, ack_stage::FAILED);
+    }
+
+    #[tokio::test]
+    async fn finished_work_is_not_repeated_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt = |producer: &str, token: &str| {
+            EnvelopeBuilder::new(producer.to_string(), message_type::DATA)
+                .with_idempotency_token(token.to_string())
+                .build()
+        };
+        // Each message goes to a processor that has just started.
+        let process = |envelope: EnvelopeData| {
+            let mut processor = MessageProcessor::new(manager_at(&path, 100, true));
+            let counter = runs.clone();
+            processor.set_default_handler(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Value::Null)
+            });
+            async move { processor.process_message(&envelope).await.unwrap() }
+        };
+        let count = || runs.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = attempt("a", "T");
+        process(first.clone()).await;
+        process(first).await;
+        process(attempt("a", "T")).await;
+        assert_eq!(count(), 1, "one delivery again and one retry");
+        process(attempt("b", "T")).await;
+        process(attempt("a", "U")).await;
+        process(attempt("a", "")).await;
+        process(attempt("a", "")).await;
+        assert_eq!(count(), 5, "four other operations");
+    }
+
+    #[tokio::test]
+    async fn an_operation_runs_once_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(&dir.path().join("activity.json"), 10, true);
+        let mut first = data_message();
+        first.idempotency_token = "T".to_string();
+        let second = EnvelopeData {
+            message_id: "second".to_string(),
+            ..first.clone()
+        };
+        let running = manager.arrive(&first).unwrap();
+        assert!(matches!(running, Arrival::New(_)));
+        let repeat = manager.arrive(&second).unwrap();
+        assert!(matches!(&repeat, Arrival::InProgress(id) if *id == first.message_id));
+        drop(running);
+        assert!(matches!(manager.arrive(&second).unwrap(), Arrival::New(_)));
     }
 
     /// A store whose save succeeds only if another task runs meanwhile.
@@ -551,8 +790,7 @@ mod tests {
             reason: String::new(),
         });
         let buffer = PersistentActivityBuffer::new(10, Some(store)).unwrap();
-        let manager =
-            AckLifecycleManager::new_for_test(router, buffer, "agent-1".to_string(), true, 5);
+        let manager = AckLifecycleManager::with_router(router, buffer, "agent-1".to_string(), 5);
         manager
             .buffer
             .record_outgoing(serde_json::json!({"message_id": "sent"}))
@@ -609,13 +847,8 @@ mod tests {
             accepted: false,
             reason: "validation failed".to_string(),
         };
-        let manager = AckLifecycleManager::new_for_test(
-            Box::new(fake),
-            buffer,
-            "agent-1".to_string(),
-            true,
-            5,
-        );
+        let manager =
+            AckLifecycleManager::with_router(Box::new(fake), buffer, "agent-1".to_string(), 5);
 
         let envelope = EnvelopeBuilder::new("agent-1".to_string(), constants::message_type::DATA)
             .with_json_payload(&serde_json::json!({"hello": "world"}))
@@ -639,12 +872,11 @@ mod tests {
             reason: "refused".to_string(),
         };
         let persistence = Box::new(JsonFilePersistence::new(path));
-        AckLifecycleManager::new_for_test(
+        AckLifecycleManager::with_router(
             Box::new(router),
             PersistentActivityBuffer::new(capacity, Some(persistence)).unwrap(),
             "agent-1".to_string(),
-            true,
-            5,
+            3600,
         )
     }
 
@@ -663,7 +895,8 @@ mod tests {
         manager.auto_ack_fulfilled(id.clone(), None).await.unwrap();
         assert!(manager.get_pending_acks().unwrap().is_empty());
 
-        // Read the snapshot, not memory: the update must already be saved.
+        // Read the file, not memory: the update must already be saved.
+        drop(manager);
         let saved = Box::new(JsonFilePersistence::new(&path));
         let reloaded = PersistentActivityBuffer::new(100, Some(saved)).unwrap();
         reloaded.get(&id).unwrap().unwrap()

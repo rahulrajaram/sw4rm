@@ -27,7 +27,8 @@ use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::time::Instant;
 use uuid::Uuid;
 
 /// Status of a handoff request.
@@ -306,6 +307,8 @@ impl HandoffResponse {
 struct HandoffStorage {
     handoffs: HashMap<String, (HandoffRequest, HandoffResponse)>,
     pending_by_agent: HashMap<String, Vec<String>>,
+    /// When a pending handoff with a timeout expires.
+    deadlines: HashMap<String, Instant>,
 }
 
 impl HandoffStorage {
@@ -313,7 +316,30 @@ impl HandoffStorage {
         Self {
             handoffs: HashMap::new(),
             pending_by_agent: HashMap::new(),
+            deadlines: HashMap::new(),
         }
+    }
+
+    /// Mark the handoffs that nobody answered before their deadline as expired.
+    fn expire(&mut self, now: Instant) {
+        let (handoffs, pending) = (&mut self.handoffs, &mut self.pending_by_agent);
+        self.deadlines.retain(|handoff_id, deadline| {
+            let Some((request, response)) = handoffs.get_mut(handoff_id) else {
+                return false;
+            };
+            if response.status != HandoffStatus::Pending {
+                return false;
+            }
+            if *deadline > now {
+                return true;
+            }
+            response.accepted = false;
+            response.status = HandoffStatus::Expired;
+            if let Some(waiting) = pending.get_mut(&request.to_agent) {
+                waiting.retain(|id| id != handoff_id);
+            }
+            false
+        });
     }
 }
 
@@ -343,6 +369,9 @@ impl HandoffStorage {
 /// let response = client.request_handoff(request).unwrap();
 /// println!("Handoff ID: {}", response.handoff_id);
 /// ```
+///
+/// It works inside this process and contacts no server. For the service, use the
+/// generated client `proto::sw4rm::handoff::handoff_service_client`.
 #[derive(Clone)]
 pub struct HandoffClient {
     storage: Arc<RwLock<HandoffStorage>>,
@@ -360,6 +389,16 @@ impl HandoffClient {
         Self {
             storage: Arc::new(RwLock::new(HandoffStorage::new())),
         }
+    }
+
+    /// The storage, with the handoffs that nobody answered in time marked as expired.
+    fn storage(&self) -> Result<RwLockWriteGuard<'_, HandoffStorage>> {
+        let mut storage = self
+            .storage
+            .write()
+            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        storage.expire(Instant::now());
+        Ok(storage)
     }
 
     /// Request a handoff to another agent.
@@ -394,6 +433,9 @@ impl HandoffClient {
 
         let handoff_id = request.request_id.clone();
         let to_agent = request.to_agent.clone();
+        let deadline = request
+            .timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
 
         let response = HandoffResponse {
             accepted: true,
@@ -411,11 +453,16 @@ impl HandoffClient {
             },
         };
 
-        let mut storage = self
-            .storage
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let mut storage = self.storage()?;
 
+        if storage.handoffs.contains_key(&handoff_id) {
+            return Err(Error::Validation(format!(
+                "handoff {handoff_id:?} already exists"
+            )));
+        }
+        if let Some(deadline) = deadline {
+            storage.deadlines.insert(handoff_id.clone(), deadline);
+        }
         storage
             .handoffs
             .insert(handoff_id.clone(), (request, response.clone()));
@@ -441,10 +488,7 @@ impl HandoffClient {
     ///
     /// Returns an error if handoff_id is not found or handoff is not in PENDING status.
     pub fn accept_handoff(&self, handoff_id: &str) -> Result<()> {
-        let mut storage = self
-            .storage
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let mut storage = self.storage()?;
 
         let to_agent = {
             let (request, response) = storage
@@ -501,10 +545,7 @@ impl HandoffClient {
         reason: &str,
         options: RejectHandoffOptions,
     ) -> Result<()> {
-        let mut storage = self
-            .storage
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let mut storage = self.storage()?;
 
         let to_agent = {
             let (request, response) = storage
@@ -556,10 +597,7 @@ impl HandoffClient {
     ///
     /// Returns an error if handoff_id is not found or handoff is not in ACCEPTED status.
     pub fn complete_handoff(&self, handoff_id: &str) -> Result<()> {
-        let mut storage = self
-            .storage
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let mut storage = self.storage()?;
 
         let (_, response) = storage
             .handoffs
@@ -594,10 +632,7 @@ impl HandoffClient {
     ///
     /// Vector of `HandoffRequest` objects in PENDING status for this agent.
     pub fn get_pending_handoffs(&self, agent_id: &str) -> Result<Vec<HandoffRequest>> {
-        let storage = self
-            .storage
-            .read()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let storage = self.storage()?;
 
         let pending_ids = storage
             .pending_by_agent
@@ -627,10 +662,7 @@ impl HandoffClient {
     ///
     /// `HandoffResponse` if found, None otherwise.
     pub fn get_handoff_status(&self, handoff_id: &str) -> Result<Option<HandoffResponse>> {
-        let storage = self
-            .storage
-            .read()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let storage = self.storage()?;
 
         Ok(storage.handoffs.get(handoff_id).map(|(_, r)| r.clone()))
     }
@@ -639,13 +671,11 @@ impl HandoffClient {
     ///
     /// This is primarily for testing purposes.
     pub fn clear_all_handoffs(&self) -> Result<()> {
-        let mut storage = self
-            .storage
-            .write()
-            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let mut storage = self.storage()?;
 
         storage.handoffs.clear();
         storage.pending_by_agent.clear();
+        storage.deadlines.clear();
 
         Ok(())
     }
@@ -820,6 +850,33 @@ impl HandoffResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_handoff_expires() {
+        let client = HandoffClient::new();
+        let request = |timeout_ms| {
+            HandoffRequest::new("a".to_string(), "b".to_string(), "why".to_string())
+                .with_timeout(std::time::Duration::from_millis(timeout_ms))
+        };
+        let late = client.request_handoff(request(1)).unwrap().handoff_id;
+        let open = client.request_handoff(request(3_600_000)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        assert!(client.accept_handoff(&late).is_err());
+        let status = client.get_handoff_status(&late).unwrap().unwrap();
+        assert_eq!((status.status, status.accepted), (HandoffStatus::Expired, false));
+        let pending = client.get_pending_handoffs("b").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, open.handoff_id);
+    }
+
+    #[test]
+    fn a_request_id_is_used_once() {
+        let client = HandoffClient::new();
+        let request = HandoffRequest::new("a".to_string(), "b".to_string(), "why".to_string());
+        client.request_handoff(request.clone()).unwrap();
+        assert!(client.request_handoff(request).is_err());
+    }
 
     #[test]
     fn test_request_handoff() {

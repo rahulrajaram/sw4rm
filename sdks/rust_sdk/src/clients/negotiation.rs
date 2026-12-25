@@ -3,26 +3,30 @@ use crate::proto::sw4rm::negotiation::negotiation_service_client::NegotiationSer
 use crate::proto::sw4rm::negotiation::{
     AbortRequest, CounterProposal, Decision, Evaluation, NegotiationOpen, Proposal,
 };
-use crate::{Error, Result};
+use std::time::Duration;
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 use prost_types;
-use tonic::transport::{Channel, Endpoint};
 
 /// Client for interacting with the SW4RM Negotiation service
 #[derive(Debug, Clone)]
 pub struct NegotiationClient {
-    client: NegotiationServiceClient<Channel>,
+    client: NegotiationServiceClient<Connection>,
 }
 
 impl NegotiationClient {
-    /// Create a new negotiation client
+    /// Connect to the negotiation service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("negotiation", endpoint, timeout).await?;
         Ok(Self {
-            client: NegotiationServiceClient::new(channel),
+            client: NegotiationServiceClient::new(connection),
         })
     }
 

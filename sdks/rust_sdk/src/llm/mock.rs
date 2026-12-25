@@ -40,7 +40,7 @@ pub struct MockCallRecord {
     pub system_prompt: Option<String>,
     /// The max_tokens parameter.
     pub max_tokens: u32,
-    /// The temperature parameter.
+    /// The temperature parameter, NaN if the caller sent none.
     pub temperature: f64,
     /// The model used (override or default).
     pub model: String,

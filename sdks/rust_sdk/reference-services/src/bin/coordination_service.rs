@@ -26,17 +26,18 @@
 //!
 //!   # Run with custom port
 //!   cargo run --bin coordination-service -- --port 50061
+//!
+//! It listens on this machine only. Set REFERENCE_BIND_HOST to change that. All state is
+//! in memory: a restart loses it.
 
 use clap::Parser;
-use std::net::SocketAddr;
-use tonic::transport::Server;
-use tracing::{info, Level};
-use tracing_subscriber::FmtSubscriber;
+use std::process::ExitCode;
+use tracing::Level;
 
-use sw4rm_services::shutdown;
 use sw4rm_services::coordination::{
     HandoffServiceImpl, NegotiationRoomServiceImpl, WorkflowServiceImpl,
 };
+use sw4rm_services::{bind_host, shutdown};
 
 /// SW4RM Coordination Services Server
 #[derive(Parser, Debug)]
@@ -52,42 +53,22 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     let args = Args::parse();
-
-    // Set up logging
     let level = if args.verbose {
         Level::DEBUG
     } else {
         Level::INFO
     };
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(level)
-        .with_target(true)
-        .with_thread_ids(false)
-        .with_file(false)
-        .with_line_number(false)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)?;
+    tracing_subscriber::fmt().with_max_level(level).init();
+    shutdown::exit_code(serve(args.port).await)
+}
 
-    let addr: SocketAddr = format!("0.0.0.0:{}", args.port).parse()?;
-
-    info!("Starting SW4RM Coordination Services on {}", addr);
-
-    // Create services
-    let handoff = HandoffServiceImpl::new();
-    let workflow = WorkflowServiceImpl::new();
-    let negotiation_room = NegotiationRoomServiceImpl::new();
-
-    info!("Services registered:");
-    info!("  - HandoffService");
-    info!("  - WorkflowService");
-    info!("  - NegotiationRoomService");
-
-    // Build and run server
-    let services = Server::builder()
-        .add_service(handoff.into_service())
-        .add_service(workflow.into_service())
-        .add_service(negotiation_room.into_service());
-    Ok(shutdown::serve(services, addr).await?)
+async fn serve(port: u16) -> anyhow::Result<()> {
+    let services = shutdown::server()
+        .add_service(HandoffServiceImpl::new().into_service())
+        .add_service(WorkflowServiceImpl::new().into_service())
+        .add_service(NegotiationRoomServiceImpl::new().into_service());
+    let addr = (bind_host()?, port).into();
+    shutdown::serve(services, addr, "coordination", "COORDINATION_PORT").await
 }

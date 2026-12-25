@@ -1,11 +1,11 @@
 use crate::proto::sw4rm::tool::tool_service_client::ToolServiceClient;
 use crate::proto::sw4rm::tool::{ExecutionPolicy, ToolCall, ToolError, ToolFrame};
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
 use crate::{Error, Result};
 use prost_types;
 use std::pin::Pin;
 use std::time::Duration;
-use tokio_stream::Stream;
-use tonic::transport::{Channel, Endpoint};
+use tokio_stream::{Stream, StreamExt};
 use tracing::{debug, error, info};
 
 /// Configuration for tool execution policy
@@ -25,11 +25,12 @@ impl Default for ExecutionPolicyConfig {
     fn default() -> Self {
         Self {
             timeout: Some(Duration::from_secs(30)),
-            max_retries: 3,
+            // Repeating a tool that is not idempotent can do harm (spec 18.3).
+            max_retries: 0,
             backoff: "exponential".to_string(),
             worktree_required: false,
-            network_policy: "restricted".to_string(),
-            privilege_level: "default".to_string(),
+            network_policy: "DENY_ALL".to_string(),
+            privilege_level: "MINIMAL".to_string(),
             budget_cpu_ms: 30000,
             budget_wall_ms: 30000,
         }
@@ -48,37 +49,59 @@ pub struct ToolCallParams<'a> {
     pub stream: bool,
 }
 
+/// Pass frames on up to the final one or the first error.
+fn until_final(
+    call_id: String,
+    frames: impl Stream<Item = std::result::Result<ToolFrame, tonic::Status>> + Send + 'static,
+) -> impl Stream<Item = Result<ToolFrame>> + Send {
+    futures::stream::unfold(Some((Box::pin(frames), call_id)), |open| async move {
+        let (mut frames, call_id) = open?;
+        match frames.next().await {
+            Some(Ok(frame)) if frame.r#final => Some((Ok(frame), None)),
+            Some(Ok(frame)) => Some((Ok(frame), Some((frames, call_id)))),
+            Some(Err(status)) => {
+                error!("Stream error for tool call {}: {}", call_id, status);
+                Some((Err(Error::from(status)), None))
+            }
+            None => {
+                let problem = format!("tool call {call_id}: the stream ended without a final frame");
+                Some((Err(Error::Protocol(problem)), None))
+            }
+        }
+    })
+}
+
 /// Client for interacting with the SW4RM Tool service
 #[derive(Debug, Clone)]
 pub struct ToolClient {
-    client: ToolServiceClient<Channel>,
+    client: ToolServiceClient<Connection>,
     endpoint: String,
 }
 
 impl ToolClient {
-    /// Create a new tool client
+    /// Connect to the tool service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`].
     pub async fn new(endpoint: &str) -> Result<Self> {
-        debug!("Creating tool client for endpoint: {}", endpoint);
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid tool endpoint: {}", e)))?
-            .connect()
-            .await
-            .map_err(|e| {
-                error!("Failed to connect to tool service at {}: {}", endpoint, e);
-                Error::Connection(format!("Tool service connection failed: {}", e))
-            })?;
-
-        info!("Successfully connected to tool service at {}", endpoint);
-
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    /// Streams have no time limit.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("tool", endpoint, timeout).await?;
         Ok(Self {
-            client: ToolServiceClient::new(channel),
+            client: ToolServiceClient::new(connection),
             endpoint: endpoint.to_string(),
         })
     }
 
-    /// Execute a tool call
+    /// Execute a tool call.
+    ///
+    /// The policy's `timeout` limits the wait for the answer. The tool service
+    /// decides what happens to the tool itself, and enforces the other policy fields.
     pub async fn call_tool(&mut self, params: ToolCallParams<'_>) -> Result<ToolFrame> {
+        let timeout = params.policy.as_ref().and_then(|policy| policy.timeout);
         let execution_policy = params.policy.map(|p| ExecutionPolicy {
             timeout: p.timeout.map(|t| prost_types::Duration {
                 seconds: t.as_secs() as i64,
@@ -103,12 +126,19 @@ impl ToolClient {
             stream: params.stream,
         };
 
-        let request = tonic::Request::new(tool_call);
+        let mut request = tonic::Request::new(tool_call);
+        if let Some(timeout) = timeout {
+            request.set_timeout(timeout);
+        }
         let response = self.client.call(request).await?;
         Ok(response.into_inner())
     }
 
-    /// Stream tool call responses (for long-running tools)
+    /// Stream tool call responses (for long-running tools).
+    ///
+    /// The stream ends after the final frame. If the service ends it earlier, the
+    /// last item is an error, because the result is incomplete. The policy's
+    /// `timeout` is for the tool service to enforce.
     pub async fn call_tool_stream(
         &mut self,
         call_id: &str,
@@ -147,25 +177,13 @@ impl ToolClient {
         let request = tonic::Request::new(tool_call);
         let response = self.client.call_stream(request).await.map_err(|e| {
             error!("Failed to start streaming tool call {}: {}", call_id, e);
-            Error::Status(e)
+            Error::from(e)
         })?;
 
         let stream = response.into_inner();
         info!("Streaming tool call started: {} ({})", call_id, tool_name);
 
-        let call_id_owned = call_id.to_string();
-        let mapped_stream = tokio_stream::StreamExt::map(stream, move |result| match result {
-            Ok(frame) => {
-                debug!("Received tool frame for call {}", call_id_owned);
-                Ok(frame)
-            }
-            Err(status) => {
-                error!("Stream error for tool call {}: {}", call_id_owned, status);
-                Err(Error::Status(status))
-            }
-        });
-
-        Ok(Box::pin(mapped_stream))
+        Ok(Box::pin(until_final(call_id.to_string(), stream)))
     }
 
     /// Cancel a tool call
@@ -186,7 +204,7 @@ impl ToolClient {
         let request = tonic::Request::new(cancel_tool_call);
         let response = self.client.cancel(request).await.map_err(|e| {
             error!("Failed to cancel tool call {}: {}", call_id, e);
-            Error::Status(e)
+            Error::from(e)
         })?;
 
         info!("Tool call {} canceled successfully", call_id);
@@ -209,11 +227,11 @@ mod tests {
         let config = ExecutionPolicyConfig::default();
 
         assert_eq!(config.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(config.max_retries, 3);
+        assert_eq!(config.max_retries, 0);
         assert_eq!(config.backoff, "exponential");
         assert!(!config.worktree_required);
-        assert_eq!(config.network_policy, "restricted");
-        assert_eq!(config.privilege_level, "default");
+        assert_eq!(config.network_policy, "DENY_ALL");
+        assert_eq!(config.privilege_level, "MINIMAL");
         assert_eq!(config.budget_cpu_ms, 30000);
         assert_eq!(config.budget_wall_ms, 30000);
     }
@@ -374,7 +392,7 @@ mod tests {
 
         assert!(params.policy.is_some());
         let p = params.policy.unwrap();
-        assert_eq!(p.max_retries, 3);
+        assert_eq!(p.max_retries, 0);
     }
 
     /// Test binary args

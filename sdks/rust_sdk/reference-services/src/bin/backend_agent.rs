@@ -1,10 +1,7 @@
-use sw4rm_services::agents::backend;
+use std::process::ExitCode;
+use sw4rm_services::{agents::{backend, keep_running}, shutdown};
 
 #[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
-    if let Err(e) = backend::run().await {
-        eprintln!("error: {:?}", e);
-        std::process::exit(1);
-    }
+async fn main() -> ExitCode {
+    shutdown::run_binary(keep_running(backend::run)).await
 }

@@ -14,6 +14,10 @@
 
 //! SW4RM LLM -- LLM client abstraction for SW4RM agents.
 //!
+//! **The default client is a mock.** Unless you choose a provider, by argument or
+//! with `LLM_CLIENT_TYPE`, [`create_llm_client`] logs a warning once and returns a
+//! client that repeats the prompt instead of calling a model.
+//!
 //! This module provides a unified interface for LLM interactions, supporting:
 //! - **Groq API** (API key from `~/.groq` or `GROQ_API_KEY`)
 //! - **Anthropic API** (API key from `~/.anthropic` or `ANTHROPIC_API_KEY`)
@@ -35,8 +39,8 @@
 //! let response = client.query(
 //!     "Analyze this task and suggest next steps",
 //!     Some("You are a helpful task analysis agent."),
-//!     4096,
-//!     1.0,
+//!     16_000,
+//!     f64::NAN,
 //!     None,
 //! ).await?;
 //! println!("{}", response.content);
@@ -70,6 +74,10 @@ pub mod factory;
 pub mod groq;
 #[cfg(feature = "llm")]
 pub mod anthropic;
+#[cfg(feature = "llm")]
+mod sse;
+#[cfg(all(test, feature = "llm"))]
+mod http_tests;
 
 // Re-export public API
 pub use client::{LlmClient, LlmError, LlmResponse, LlmResult};

@@ -42,6 +42,9 @@ impl sw4rm::tool::tool_service_server::ToolService for MockToolService {
             data: call.args.clone(),
             summary: Vec::new(),
         }));
+        if call.tool_name == "cut" {
+            return Ok(Response::new(UnboundedReceiverStream::new(rx)));
+        }
         let _ = tx.send(Ok(sw4rm::tool::ToolFrame {
             call_id,
             frame_no: 2,
@@ -124,6 +127,15 @@ async fn test_tool_client_unary_and_streaming() {
     assert_eq!(frames.len(), 2);
     assert!(!frames[0].r#final);
     assert!(frames[1].r#final);
+
+    // A stream that ends without its final frame is not complete.
+    let binary = "application/octet-stream";
+    let stream = client.call_tool_stream("call-4", "cut", "provider", binary, vec![], None);
+    let frames: Vec<_> = stream.await.unwrap().collect().await;
+    assert!(frames[0].is_ok());
+    let error = frames[1].as_ref().unwrap_err().to_string();
+    assert!(error.contains("without a final frame"), "{error}");
+    assert_eq!(frames.len(), 2);
 
     // Cancel
     let err = client.cancel_tool("call-3").await.unwrap();

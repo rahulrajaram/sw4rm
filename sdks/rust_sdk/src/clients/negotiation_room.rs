@@ -197,6 +197,21 @@ pub struct NegotiationVote {
     pub voted_at: DateTime<Utc>,
 }
 
+/// A vote has a score from 0 to 10 and a confidence from 0 to 1 (spec 17.5).
+fn check_vote(score: f64, confidence: f64) -> Result<()> {
+    if !(0.0..=10.0).contains(&score) {
+        return Err(Error::Config(format!(
+            "score must be in range [0, 10], got {score}"
+        )));
+    }
+    if !(0.0..=1.0).contains(&confidence) {
+        return Err(Error::Config(format!(
+            "confidence must be in range [0, 1], got {confidence}"
+        )));
+    }
+    Ok(())
+}
+
 impl NegotiationVote {
     /// Create a new negotiation vote.
     ///
@@ -227,18 +242,7 @@ impl NegotiationVote {
         recommendations: Vec<String>,
         negotiation_room_id: String,
     ) -> Result<Self> {
-        if !(0.0..=10.0).contains(&score) {
-            return Err(Error::Config(format!(
-                "score must be in range [0, 10], got {}",
-                score
-            )));
-        }
-        if !(0.0..=1.0).contains(&confidence) {
-            return Err(Error::Config(format!(
-                "confidence must be in range [0, 1], got {}",
-                confidence
-            )));
-        }
+        check_vote(score, confidence)?;
         Ok(Self {
             artifact_id,
             critic_id,
@@ -370,6 +374,9 @@ impl NegotiationDecision {
 /// let artifact_id = producer.submit_proposal(proposal).unwrap();
 /// let retrieved = critic.get_proposal(&artifact_id).unwrap();
 /// ```
+///
+/// It works inside this process and contacts no server. For the service, use the
+/// generated client `proto::sw4rm::negotiation_room::negotiation_room_service_client`.
 #[derive(Clone)]
 pub struct NegotiationRoomClient {
     store: Arc<dyn NegotiationRoomStore>,
@@ -453,6 +460,7 @@ impl NegotiationRoomClient {
     /// Returns an error if no proposal exists for the vote's artifact_id,
     /// or if the critic has already voted for this artifact.
     pub fn submit_vote(&self, vote: NegotiationVote) -> Result<()> {
+        check_vote(vote.score, vote.confidence)?;
         let artifact_id = &vote.artifact_id;
 
         if !self.store.has_proposal(artifact_id)? {
@@ -702,6 +710,11 @@ mod tests {
         )
         .unwrap();
 
+        let not_a_number = NegotiationVote {
+            score: f64::NAN,
+            ..vote.clone()
+        };
+        assert!(client.submit_vote(not_a_number).is_err());
         let result = client.submit_vote(vote);
         assert!(result.is_ok());
     }

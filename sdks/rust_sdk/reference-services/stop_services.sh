@@ -13,7 +13,7 @@ for arg in "$@"; do
 Usage: ./stop_services.sh [--local|--docker]
 Default: --docker
 
---local   Stop local Rust binaries
+--local   Stop the binaries that ./start_services.sh --local started
 --docker  Stop docker-compose stack
 EOF
       exit 0
@@ -22,20 +22,21 @@ EOF
 done
 
 if [[ "$MODE" == "docker" ]]; then
-  echo "🛑 Stopping Rust reference services (Docker)"
+  echo "Stopping Rust reference services (Docker)"
   # shellcheck disable=SC1091
   source ../scripts/lib.sh
   detect_compose || exit 1
   $COMPOSE_CMD -f docker/docker-compose.yml down
-  echo "✅ Stopped"
+  echo "Stopped"
   exit 0
 fi
 
-echo "🛑 Stopping Rust reference services (Local)"
+echo "Stopping Rust reference services (Local)"
 
 # shellcheck disable=SC1091
 source ../scripts/lib.sh
-kill_from_pidfiles_then_patterns .registry.pid .router.pid .scheduler.pid -- \
-  "/target/.*/registry-service" "/target/.*/router-service" "/target/.*/scheduler-service"
+for name in scheduler router registry; do
+  stop_from_pidfile ".$name.pid" "/$name-service$"
+done
 
-echo "✅ Stopped"
+echo "Stopped"

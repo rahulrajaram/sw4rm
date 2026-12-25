@@ -4,8 +4,9 @@ services:
     build:
       context: ../../../..
       dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.registry
+    restart: unless-stopped
     ports:
-      - "50052:50052"
+      - "127.0.0.1:50052:50052"
     networks:
       - sw4rm-rust
     healthcheck:
@@ -18,8 +19,9 @@ services:
     build:
       context: ../../../..
       dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.router
+    restart: unless-stopped
     ports:
-      - "50051:50051"
+      - "127.0.0.1:50051:50051"
     networks:
       - sw4rm-rust
     healthcheck:
@@ -32,6 +34,7 @@ services:
     build:
       context: ../../../..
       dockerfile: sdks/rust_sdk/reference-services/docker/Dockerfile.scheduler
+    restart: unless-stopped
     environment:
       ROUTER_HOST: router
       REGISTRY_HOST: registry
@@ -40,10 +43,8 @@ services:
         condition: service_healthy
       router:
         condition: service_healthy
-    # The scheduler exits when its router stream ends.
-    restart: unless-stopped
     ports:
-      - "50053:50053"
+      - "127.0.0.1:50053:50053"
     networks:
       - sw4rm-rust
     healthcheck:

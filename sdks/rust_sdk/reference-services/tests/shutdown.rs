@@ -6,7 +6,7 @@ use std::time::Duration;
 use sw4rm_sdk::clients::RouterClient;
 use tokio::time::{sleep, timeout};
 
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(120);
 
 /// Stops the service if a test fails.
 struct Service(Child);

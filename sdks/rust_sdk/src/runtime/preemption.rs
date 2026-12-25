@@ -1,6 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// A deadline has passed only after its instant.
+const TICK: Duration = Duration::from_millis(1);
 
 /// Preemption state for cooperative agent shutdown
 #[derive(Debug, Clone, Default)]
@@ -49,6 +53,8 @@ pub struct PreemptionManager {
     state: Arc<Mutex<PreemptionState>>,
     /// Open non-preemptible sections, across every clone of this manager.
     open_guards: Arc<AtomicUsize>,
+    /// Told when a request, a deadline or the end of a section changes the answer.
+    changed: Arc<Notify>,
 }
 
 impl PreemptionManager {
@@ -56,6 +62,7 @@ impl PreemptionManager {
         Self {
             state: Arc::new(Mutex::new(PreemptionState::new())),
             open_guards: Arc::new(AtomicUsize::new(0)),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -72,11 +79,30 @@ impl PreemptionManager {
         }
     }
 
+    /// Wait until [`Self::is_preemption_requested`] is true.
+    pub(crate) async fn requested(&self) {
+        loop {
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if self.is_preemption_requested() {
+                return;
+            }
+            let deadline = self.state.lock().ok().and_then(|state| state.deadline);
+            match deadline {
+                Some(deadline) => {
+                    let _ = tokio::time::timeout_at((deadline + TICK).into(), changed).await;
+                }
+                None => changed.await,
+            }
+        }
+    }
+
     /// Request preemption with an optional reason
     pub fn request_preemption(&self, reason: Option<String>) {
         if let Ok(mut state) = self.state.lock() {
             state.request_preemption(reason);
         }
+        self.changed.notify_waiters();
     }
 
     /// Set a deadline for preemption
@@ -84,6 +110,7 @@ impl PreemptionManager {
         if let Ok(mut state) = self.state.lock() {
             state.with_deadline(deadline_ms);
         }
+        self.changed.notify_waiters();
     }
 
     /// Clear preemption state
@@ -133,6 +160,7 @@ impl NonPreemptibleGuard {
 impl Drop for NonPreemptibleGuard {
     fn drop(&mut self) {
         self.manager.open_guards.fetch_sub(1, Ordering::SeqCst);
+        self.manager.changed.notify_waiters();
     }
 }
 

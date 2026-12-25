@@ -5,7 +5,7 @@
   "params": {
     "commands": {
       "backend": {"run_cmd": "python3 backend/server.py"},
-      "frontend": {"run_cmd": "python3 -m http.server 5173 --directory frontend"}
+      "frontend": {"run_cmd": "python3 frontend/server.py"}
     }
   }
 }

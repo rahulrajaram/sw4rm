@@ -1,21 +1,27 @@
 use crate::proto::sw4rm::activity::activity_service_client::ActivityServiceClient;
 use crate::proto::sw4rm::activity::{AppendArtifactRequest, Artifact, ListArtifactsRequest};
-use crate::{Error, Result};
-use tonic::transport::{Channel, Endpoint};
+use std::time::Duration;
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 
 #[derive(Debug, Clone)]
 pub struct ActivityClient {
-    client: ActivityServiceClient<Channel>,
+    client: ActivityServiceClient<Connection>,
 }
 
 impl ActivityClient {
+    /// Connect to the activity service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
+
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("activity", endpoint, timeout).await?;
         Ok(Self {
-            client: ActivityServiceClient::new(channel),
+            client: ActivityServiceClient::new(connection),
         })
     }
 
@@ -28,6 +34,9 @@ impl ActivityClient {
             .append_artifact(tonic::Request::new(req))
             .await?
             .into_inner();
+        if !res.ok {
+            tracing::warn!("Refused by the activity service: {}", res.reason);
+        }
         Ok(res.ok)
     }
 
