@@ -1,7 +1,5 @@
 # SW4RM SDK Operational Contracts
 
-**Version:** 0.5.0
-**Last Updated:** 2026-01-10
 **Status:** Normative
 
 This document defines the operational contracts that all SW4RM SDK implementations MUST honor. These are protocol-level guarantees that clients can rely on when building distributed agent systems.
@@ -40,54 +38,48 @@ These contracts apply to all official SDKs (Python, Rust, JavaScript/TypeScript)
 - Connection is lazy (established on first RPC call)
 - Connection state: managed by gRPC-JS library
 
-### 2.2. Default Timeouts
-
-| SDK        | Connection Timeout | Request Deadline | Configurable |
-|------------|-------------------|------------------|--------------|
-| Python     | N/A (lazy)        | 30s              | Yes          |
-| Rust       | N/A (async)       | 30s              | Yes          |
-| JavaScript | N/A (lazy)        | 30s              | Yes          |
+### 2.2. Deadlines
 
 **All SDKs:** Normative default deadline is 30 seconds for all RPC calls.
 
-**Python:** Default 30s timeout configurable via `timeout` parameter in client constructor and per-method calls.
+Message streams have no default deadline in any SDK. That and the exceptions below are
+[known deviations](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md#known-deviations).
+How to change the deadline of a unary call:
 
-**Rust:** Default 30s timeout set via `Endpoint::timeout()` and per-request `set_timeout()`. Use `with_timeout()` constructor for custom timeout.
+| SDK | How to set it | Differs from 30 seconds |
+|---|---|---|
+| Python | `timeout` (seconds) in the constructor | `HitlClient` waits for the person without a limit unless you set one |
+| Rust | `with_timeout` of the client | `HitlClient` waits for the person without a limit unless you set one |
+| JavaScript | `ClientOptions.deadlineMs` | |
+| Elixir | `timeout:` (milliseconds) in the call | Some calls have another default, see below |
+| Common Lisp | `:timeout-ms` of the client | |
 
-**JavaScript:** Default 30s timeout (30000ms). Configurable via `ClientOptions.deadlineMs`.
+Elixir uses the per-operation defaults of [SW4-002](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/protocol/extensions/SW4-002-timeout-profiles.md)
+where one exists, for example 5 seconds for a heartbeat and 5 minutes for a HITL decision.
 
 ### 2.3. Keep-Alive Settings
 
-**All SDKs:** Keep-alive is controlled by the underlying gRPC implementation:
+A connection can die without a sign, and an idle stream then waits for ever. A keep-alive
+ping notices that: without an answer within 20 seconds, the open calls fail.
 
-- **gRPC Default:** 2-hour idle timeout with keep-alive probes
-- **Customization:** Set via channel arguments (platform-dependent)
-- **Recommendation:** For long-running agents, enable keep-alive with 60s interval
+| SDK | Ping while a call or stream is open | Setting |
+|---|---|---|
+| Python | Every 310 seconds, on channels from `channel_with_interceptors`. Never on a channel that you make with `grpc` | `stream_keepalive_s` of that function |
+| JavaScript | Every 310 seconds | `streamKeepaliveMs` of the client; 0 turns it off. A client does not read `AgentConfig` by itself |
+| Rust | Every 310 seconds | None |
 
-Example (Python):
+**Do not ping more often than every 5 minutes** unless you have configured the server for it.
+A gRPC server with default settings closes such a connection with `too_many_pings`. See the
+[gRPC keepalive guide](https://github.com/grpc/grpc/blob/master/doc/keepalive.md).
+
+For a channel that you make yourself in Python:
+
 ```python
 channel_options = [
-    ('grpc.keepalive_time_ms', 60000),
+    ('grpc.keepalive_time_ms', 310000),
     ('grpc.keepalive_timeout_ms', 20000),
 ]
 channel = grpc.insecure_channel('localhost:50051', options=channel_options)
-```
-
-Example (Rust):
-```rust
-// tonic handles keep-alive automatically; configure via http2_keep_alive_interval
-let endpoint = Endpoint::from_shared("http://localhost:50051")?
-    .http2_keep_alive_interval(Duration::from_secs(60));
-```
-
-Example (JavaScript):
-```javascript
-// Keep-alive configured via channel options
-const client = new RegistryClient({
-  address: 'localhost:50051',
-  deadlineMs: 10000,
-  // Channel options passed to underlying gRPC-JS client
-});
 ```
 
 ## 3. Retry Policies
@@ -137,7 +129,7 @@ The following gRPC status codes are **NOT retryable**:
 - `UNAUTHENTICATED` (16): Missing or invalid credentials
 - `UNIMPLEMENTED` (12): Method not supported
 
-**JavaScript SDK:** No automatic retry by default (as of v0.5.0). Applications must explicitly configure retry policy via `ClientOptions.retry` if needed.
+**JavaScript SDK:** No automatic retry by default. Applications must explicitly configure retry policy via `ClientOptions.retry` if needed.
 
 ## 4. Data Consistency Guarantees
 
@@ -171,6 +163,10 @@ The following gRPC status codes are **NOT retryable**:
 - `shutdown_agent(agent_id, grace_period)` - Graceful agent shutdown
 - `poll_activity_buffer(agent_id)` - Retrieve activity log
 - `purge_activity(agent_id, task_ids)` - Clean up activity buffer
+
+The reference schedulers only record these requests. They start, order, preempt and stop
+nothing, and tell no agent. What this section says about ordering and preemption is for a
+scheduler that runs tasks.
 
 **Consistency Model:**
 - **Task Submission:** Atomic. Task is accepted or rejected as a unit.
@@ -221,7 +217,7 @@ The following gRPC status codes are **NOT retryable**:
 
 ### 4.4. Handoff Service (HandoffClient)
 
-**Current Implementation:** Local in-memory storage (all SDKs). Future: gRPC-based service.
+**Current Implementation:** `HandoffClient` is local in-memory storage (all SDKs). The Python and JavaScript reference servers have a gRPC `HandoffService`, which `ProtocolClient` or the generated stubs reach. It too keeps its state in memory.
 
 **Operations:**
 - `request_handoff(request)` - Initiate handoff to target agent
@@ -244,11 +240,10 @@ The following gRPC status codes are **NOT retryable**:
 
 **State Persistence:**
 - **In-Memory Only:** All handoff state is lost on process restart
-- **Future:** gRPC service will provide persistence and distributed state
 
 **Known Limitations:**
 - Single-process only (no cross-process visibility)
-- No timeout enforcement (handoffs remain PENDING indefinitely)
+- No RPC gives the outcome of a handoff to the agent that requested it
 - No durability (state lost on crash)
 
 ### 4.5. Workflow Service (WorkflowClient)
@@ -269,7 +264,6 @@ The following gRPC status codes are **NOT retryable**:
 
 **State Persistence:**
 - **None:** All workflow state is in-memory
-- **Future:** Backend service may provide durable workflow state
 
 ### 4.6. Negotiation Room Service (NegotiationRoomClient)
 
@@ -280,7 +274,7 @@ The following gRPC status codes are **NOT retryable**:
 - `submit_vote(vote)` - Submit critic vote
 - `get_votes(artifact_id)` - Retrieve all votes
 - `get_decision(artifact_id)` - Get decision if available
-- `store_decision(decision)` - Store decision (coordinator use)
+- `store_decision(decision)` - Store decision (coordinator use). A local method: no RPC records a decision
 - `wait_for_decision(artifact_id, timeout_s, poll_interval_s)` - Block until decision
 
 **Consistency Model:**
@@ -299,7 +293,7 @@ The following gRPC status codes are **NOT retryable**:
 - **Persistent Backends (colony/stores):** Durable storage with backend-specific guarantees
 
 **Concurrency:**
-- **v0.5.0 Fix:** Multiple client instances now share state via pluggable backend
+- **Shared state:** Multiple client instances share state via a pluggable backend
 - **Producer/Critic/Coordinator:** Can run in same or different processes if using shared backend
 
 ## 5. Error Handling
@@ -309,7 +303,7 @@ The following gRPC status codes are **NOT retryable**:
 **Python SDK:**
 - `RuntimeError`: Protobuf stubs not generated or gRPC stub unavailable
 - `ValueError`: Invalid arguments (e.g., handoff not found, priority out of range)
-- `grpc.RpcError`: gRPC transport errors (connection, deadline, status codes)
+- `sw4rm.exceptions.RPCError`: A failed call. It is a `grpc.RpcError` too, and after a deadline also a `sw4rm.exceptions.TimeoutError`
 
 **Rust SDK:**
 - `Error::Config`: Invalid configuration or argument
@@ -320,7 +314,6 @@ The following gRPC status codes are **NOT retryable**:
 **JavaScript SDK:**
 - `Sw4rmError`: Wrapped gRPC error with error code mapping
 - `HandoffValidationError`: Handoff operation validation failed
-- `HandoffTimeoutError`: Handoff request timed out
 - `grpc.ServiceError`: Raw gRPC error (propagated by base client)
 
 ### 5.2. Error Recovery Guidance
@@ -353,7 +346,7 @@ The following gRPC status codes are **NOT retryable**:
 ```python
 # Share channel across clients
 channel = grpc.insecure_channel('localhost:50051', options=[
-    ('grpc.keepalive_time_ms', 60000),
+    ('grpc.keepalive_time_ms', 310000),
     ('grpc.max_connection_idle_ms', 300000),
 ])
 registry_client = RegistryClient(channel)
@@ -365,7 +358,7 @@ scheduler_client = SchedulerClient(channel)
 // tonic manages connection pooling automatically
 // Share endpoint across clients if possible
 let endpoint = Endpoint::from_shared("http://localhost:50051")?
-    .http2_keep_alive_interval(Duration::from_secs(60));
+    .http2_keep_alive_interval(Duration::from_secs(310));
 let channel = endpoint.connect().await?;
 ```
 
@@ -449,6 +442,8 @@ class CircuitBreaker:
 
         try:
             result = func(*args, **kwargs)
+            if not getattr(result, "accepted", True):
+                raise Exception(f"refused: {result.reason}")
             self.on_success()
             return result
         except Exception as e:
@@ -511,19 +506,17 @@ def call_with_correlation(client_method, *args, **kwargs):
 
 **Limitation:** In-memory only, no distributed state
 **Impact:** Handoffs only work within single process
-**Workaround:** Use persistent backend or wait for gRPC service implementation
-**Timeline:** gRPC service planned for v0.7.0
+**Workaround:** Call the reference `HandoffService`, and send the outcome in a message
 
 ### 7.2. Workflow Orchestration
 
-**Limitation:** Local execution engine, no backend service
-**Impact:** Workflows cannot span multiple processes
+**Limitation:** The engine runs in one process. The reference `WorkflowService` stores states in memory and runs no node
+**Impact:** Your code has to run the nodes and report them with `ResumeWorkflow`
 **Workaround:** Use external workflow engine (Temporal, Cadence) for distributed workflows
-**Timeline:** Backend service planned for v0.8.0
 
 ### 7.3. Negotiation Room Concurrency
 
-**Fixed in v0.5.0:** Multiple client instances now share state via pluggable backend
+Multiple client instances share state via a pluggable backend.
 **Migration:** Update to use shared default store or explicit store instances
 **See:** Migration guide in `sdks/py_sdk/CHANGELOG.md`
 
@@ -557,8 +550,6 @@ def call_with_correlation(client_method, *args, **kwargs):
 
 ## 8. Version Compatibility
 
-**SDK Version:** 0.5.0
-**Protocol Version:** 0.5.0
 **Proto Compatibility:** All SDKs use same proto definitions from `protos/`
 
 **Backward Compatibility:**
@@ -576,26 +567,16 @@ def call_with_correlation(client_method, *args, **kwargs):
 
 ### 9.1. Transport Security
 
-**Current:** All SDKs default to insecure channels (no TLS)
-**Production:** MUST use TLS in production environments
+The reference services use plaintext gRPC, and so do the SDK clients by default.
 
-**Python:**
-```python
-credentials = grpc.ssl_channel_credentials()
-channel = grpc.secure_channel('server:50051', credentials)
-```
+| SDK | TLS |
+|---|---|
+| Python | Give the client a secure channel: your own `grpc.secure_channel`, or `channel_with_interceptors(..., secure=True)`. No test makes a TLS connection |
+| Common Lisp | Give the client a channel made with `make-grpc-channel` and `:tls`. Client certificates are not supported |
+| JavaScript, Rust, Elixir | Not supported. An `https://` address is an error |
 
-**Rust:**
-```rust
-let endpoint = Endpoint::from_shared("https://server:50051")?
-    .tls_config(ClientTlsConfig::new())?;
-```
-
-**JavaScript:**
-```javascript
-const credentials = grpc.credentials.createSsl();
-// Configure via gRPC-JS channel options
-```
+If traffic leaves a machine or network that you trust, run a proxy on each side that
+speaks TLS between them, and let the client connect to its local proxy.
 
 ### 9.2. Authentication
 

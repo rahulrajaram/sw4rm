@@ -5,13 +5,43 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Name the file in an I/O error. The operating system does not.
+pub(crate) fn at_path(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |error| {
+        Error::Io(std::io::Error::new(
+            error.kind(),
+            format!("{}: {}", path.display(), error),
+        ))
+    }
+}
+
+/// `path` with `suffix` added to its whole name.
+pub(crate) fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// Refuse a file whose format is newer than `1.x`: saving it again would drop
+/// whatever this version does not know.
+pub(crate) fn check_format(path: &Path, version: &str) -> Result<()> {
+    if version.split('.').next() == Some("1") {
+        return Ok(());
+    }
+    Err(Error::Persistence(format!(
+        "{} has format {version}, but this SDK reads 1.x; use a newer SDK",
+        path.display()
+    )))
+}
 
 /// Replace `path` so that a crash leaves either the old or the new contents.
 ///
 /// Everything is on disk before this returns, and a failure leaves no temporary
-/// file behind. On Unix a `private` file is readable by its owner only; any
-/// other file keeps the permissions it had.
+/// file behind. On Unix only the owner can read a new file, because it can hold
+/// message payloads. An existing file keeps its permissions unless it is
+/// `private`: then only its owner can read it afterwards.
 pub(crate) fn replace_file(path: &Path, contents: &str, private: bool) -> std::io::Result<()> {
     replace_file_via(path, contents, private, || {
         format!(".sw4rm-{}.tmp", uuid::Uuid::new_v4())
@@ -33,9 +63,7 @@ fn replace_file_via(
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
-    if private || kept.is_some() {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let (temp_path, mut file) = loop {
         let temp_path = path.with_file_name(temp_name());
         match options.open(&temp_path) {
@@ -102,6 +130,15 @@ pub trait PersistenceBackend: Send + Sync {
 
     fn load_records(&mut self) -> Result<(HashMap<String, PersistentActivityRecord>, Vec<String>)>;
     fn clear(&mut self) -> Result<()>;
+
+    /// Claim the storage for this buffer alone, until the backend is dropped.
+    ///
+    /// The buffer calls this before it loads. The default does nothing, for
+    /// storage that allows several writers.
+    #[doc(hidden)]
+    fn lock(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// JSON file-based persistence backend
@@ -110,10 +147,15 @@ pub trait PersistenceBackend: Send + Sync {
 /// `<file>.journal`, so saving an ACK writes one record rather than all of
 /// them. Once that log is as large as the snapshot, the next save writes a new
 /// snapshot. Move or copy the two files together.
+///
+/// A buffer locks `<file>.lock` while it is open, so that a second buffer, in
+/// this process or another, gets an error instead of overwriting records.
 #[derive(Debug)]
 pub struct JsonFilePersistence {
     file_path: std::path::PathBuf,
     journal: ActivityJournal,
+    /// Unlocked when it is closed.
+    lock: Option<fs::File>,
 }
 
 impl JsonFilePersistence {
@@ -121,13 +163,23 @@ impl JsonFilePersistence {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
             journal: ActivityJournal::beside(file_path.as_ref()),
+            lock: None,
         }
     }
 }
 
 impl Default for JsonFilePersistence {
+    /// `sw4rm_activity_rust.json` in the working directory. The other SDKs use other
+    /// names, because each agent keeps its own data.
     fn default() -> Self {
-        Self::new("sw4rm_activity.json")
+        let (file, before) = ("sw4rm_activity_rust.json", "sw4rm_activity.json");
+        if Path::new(before).exists() && !Path::new(file).exists() {
+            tracing::warn!(
+                "the default activity file is now {file}; {before} is not read. If a Rust agent \
+                 wrote it with SDK 0.6.0, rename it to {file} to keep its records"
+            );
+        }
+        Self::new(file)
     }
 }
 
@@ -139,6 +191,9 @@ struct PersistedData {
     /// Names this full save; the log that extends it repeats the name.
     #[serde(default)]
     generation: Option<String>,
+    /// The generation of the log that was on disk before this save.
+    #[serde(default)]
+    follows: Option<String>,
 }
 
 impl PersistenceBackend for JsonFilePersistence {
@@ -153,13 +208,17 @@ impl PersistenceBackend for JsonFilePersistence {
             order,
             version: "1.0".to_string(),
             generation: Some(generation.clone()),
+            follows: self
+                .journal
+                .generation_on_disk()
+                .map_err(at_path(self.journal.path()))?,
         };
 
         // Payloads are arrays of numbers, so indenting would write a line per byte.
         let json_data = serde_json::to_string(&data).map_err(Error::Serialization)?;
         self.journal.stop();
-        replace_file(&self.file_path, &json_data, false).map_err(Error::Io)?;
-        self.journal.clear().map_err(Error::Io)?;
+        replace_file(&self.file_path, &json_data, false).map_err(at_path(&self.file_path))?;
+        self.journal.clear().map_err(at_path(self.journal.path()))?;
         self.journal.start(generation, json_data.len());
         Ok(())
     }
@@ -172,17 +231,29 @@ impl PersistenceBackend for JsonFilePersistence {
         if !self.file_path.exists() {
             return Ok(false);
         }
-        self.journal.append(changed, removed).map_err(Error::Io)
+        self.journal
+            .append(changed, removed)
+            .map_err(|error| at_path(self.journal.path())(error))
     }
 
     fn load_records(&mut self) -> Result<(HashMap<String, PersistentActivityRecord>, Vec<String>)> {
         // Until a load succeeds, changes have no snapshot they can extend.
         self.journal.stop();
-        if !self.file_path.exists() {
-            return Ok((HashMap::new(), Vec::new()));
-        }
-
-        let content = fs::read_to_string(&self.file_path).map_err(Error::Io)?;
+        let content = match fs::read_to_string(&self.file_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.journal.path().exists() {
+                    return Err(Error::Persistence(format!(
+                        "{} is missing, but its log {} still holds records; restore the file, \
+                         or delete the log to start empty",
+                        self.file_path.display(),
+                        self.journal.path().display()
+                    )));
+                }
+                return Ok((HashMap::new(), Vec::new()));
+            }
+            Err(error) => return Err(at_path(&self.file_path)(error)),
+        };
 
         if content.trim().is_empty() {
             return Err(Error::Persistence(format!(
@@ -199,12 +270,14 @@ impl PersistenceBackend for JsonFilePersistence {
             ))
         })?;
 
+        check_format(&self.file_path, &data.version)?;
+
         let entries = self
             .journal
-            .replay(data.generation.take(), content.len())
+            .replay(data.generation.take(), data.follows.take(), content.len())
             .map_err(|error| {
                 Error::Persistence(format!(
-                    "Activity buffer log is corrupted: {}.journal: {}",
+                    "Activity buffer log cannot be used: {}.journal: {}",
                     self.file_path.display(),
                     error
                 ))
@@ -236,9 +309,41 @@ impl PersistenceBackend for JsonFilePersistence {
 
     fn clear(&mut self) -> Result<()> {
         if self.file_path.exists() {
-            fs::remove_file(&self.file_path).map_err(Error::Io)?;
+            fs::remove_file(&self.file_path).map_err(at_path(&self.file_path))?;
         }
-        self.journal.clear().map_err(Error::Io)
+        self.journal.clear().map_err(at_path(self.journal.path()))
+    }
+
+    fn lock(&mut self) -> Result<()> {
+        if self.lock.is_some() {
+            return Ok(());
+        }
+        let path = beside(&self.file_path, ".lock");
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&path).map_err(at_path(&path))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Error::Persistence(format!(
+                    "{} is already open in this or another process; give each agent its own \
+                     activity file, for example with AgentRuntime::with_activity_file",
+                    self.file_path.display()
+                )))
+            }
+            Err(fs::TryLockError::Error(error)) if error.kind() == ErrorKind::Unsupported => {
+                tracing::warn!(
+                    "{} cannot be locked on this file system; make sure that only one process \
+                     uses it",
+                    self.file_path.display()
+                );
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(at_path(&path)(error)),
+        }
+        self.lock = Some(file);
+        Ok(())
     }
 }
 

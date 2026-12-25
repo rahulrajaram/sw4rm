@@ -28,6 +28,7 @@ ALLOWED = [
     "npm start",
     "npm test",
     "npm run dev",
+    "npm run dev -- --port=5173",
     "python3 a..b --x=1 -p8000",
 ]
 REFUSED = [
@@ -37,6 +38,17 @@ REFUSED = [
     "cd backend && python3 server.py",
     "python3 server.py; ls",
     "python3 -c 'x'",
+    "python3",
+    "python3 -",
+    "python3 -c x",
+    "python3 -m http.server 5173",
+    "node -e 1",
+    "node -p 1",
+    "node --eval=1",
+    "node --require ./x.js y.js",
+    "node --import=./x.js y.js",
+    "npm run dev --script-shell=evil",
+    "npm start x",
     "python3 $HOME",
     "python3 a\nb",
     "npx serve",
@@ -47,13 +59,13 @@ REFUSED = [
     "npm run",
     "npm run --prefix=x dev",
     "python3 /etc/x",
-    "python3 --directory=/etc",
-    "python3 -d/etc",
+    "python3 x.py --directory=/etc",
+    "python3 x.py -d/etc",
     "python3 ../x",
     "python3 a/../b",
-    "python3 --directory=..",
-    "python3 -d../x",
-    "python3 --a=b=/etc",
+    "python3 x.py --directory=..",
+    "python3 x.py -d../x",
+    "python3 x.py --a=b=/etc",
     "python3 " + "a" * 513,
     "python3 " + "a " * 16,
 ]
@@ -104,3 +116,9 @@ def test_same_answers_as_the_javascript_policy() -> None:
     assert dict(zip(commands, json.loads(done.stdout))) == {
         command: _python_accepts(command) for command in commands
     }
+
+
+@pytest.mark.parametrize("role", ["backend", "frontend"])
+def test_the_file_of_the_default_run_command_is_requested(role) -> None:
+    plan = svc._normalize_agent_plan(role, "x")
+    assert parse_run_command(plan["run_cmd"])[1] in plan["expected_artifacts"]

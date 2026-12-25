@@ -11,3 +11,4 @@ coverage/
 *.tsbuildinfo
 reference-services/agents/generated_app/
 reference-services/agents/.*_session_id
+reference-services/.*.pid

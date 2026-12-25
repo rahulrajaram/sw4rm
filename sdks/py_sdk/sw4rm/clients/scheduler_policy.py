@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class SchedulerPolicyClient:
     """Client for Scheduler policy/profile/effective/evaluation RPCs.
@@ -9,23 +11,13 @@ class SchedulerPolicyClient:
     Requires generated stubs for `scheduler_policy.proto` and `policy.proto` in sw4rm.protos.
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import scheduler_policy_pb2, scheduler_policy_pb2_grpc, policy_pb2  # type: ignore
-            self._pb2 = scheduler_policy_pb2
-            self._policy_pb2 = policy_pb2
-            self._stub = scheduler_policy_pb2_grpc.SchedulerPolicyServiceStub(channel)
-        except Exception as e:  # pragma: no cover
-            self._pb2 = None
-            self._policy_pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "scheduler_policy", "SchedulerPolicyService", timeout)
 
     def _require(self) -> None:
         if not self._stub:
-            raise RuntimeError(
-                "Protobuf stubs not generated for scheduler_policy. Run protoc to generate sw4rm/protos/*_pb2.py"
-            )
+            raise RuntimeError(STUBS_MISSING)
 
     def set_negotiation_policy(self, policy: Any) -> Any:
         """Set the global negotiation policy.

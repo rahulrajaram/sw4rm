@@ -32,9 +32,9 @@ export interface LlmResponse {
 export interface QueryOptions {
   /** Optional system prompt for context. */
   systemPrompt?: string;
-  /** Maximum tokens to generate (default 4096). */
+  /** Maximum tokens to generate (default 16000 for Anthropic, 4096 for Groq). */
   maxTokens?: number;
-  /** Sampling temperature 0.0-2.0 (default 1.0). */
+  /** Sampling temperature. Sent only when set, because some models refuse it. */
   temperature?: number;
   /** Override the default model. */
   model?: string;

@@ -1,0 +1,91 @@
+name: Verify SDK
+
+# Release workflows call this before they publish. CI calls it without `tests`,
+# because each SDK has its own test workflow.
+on:
+  workflow_call:
+    inputs:
+      sdk:
+        description: SDK, named as in its release tag (py, npm, rs, ex or cl)
+        required: true
+        type: string
+      tests:
+        description: Also run the SDK's test suite
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the Python SDK and reference services
+        run: |
+          python -m pip install -e ".[dev,test]" -r sdks/py_sdk/reference-services/requirements.txt
+          python scripts/smoke_protos.py
+
+      - name: Set up Node.js
+        if: inputs.sdk == 'npm'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: '20'
+
+      - name: Set up Rust
+        if: inputs.sdk == 'rs'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+        with:
+          toolchain: stable
+
+      - name: Install protoc
+        if: inputs.sdk == 'rs'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+
+      - name: Set up Erlang/Elixir
+        if: inputs.sdk == 'ex'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124  # v1
+        with:
+          otp-version: "26"
+          elixir-version: "1.16"
+
+      - name: Install Hex and Rebar
+        if: inputs.sdk == 'ex'
+        run: mix local.hex --force && mix local.rebar --force
+
+      - name: Install SBCL, the gRPC C library and Quicklisp
+        if: inputs.sdk == 'cl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sbcl libgrpc-dev libffi-dev
+          curl --fail --silent --show-error --output quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp
+          sbcl --non-interactive --load quicklisp.lisp --eval '(quicklisp-quickstart:install)'
+
+      - name: Run the SDK's tests
+        if: inputs.tests
+        env:
+          SDK: ${{ inputs.sdk }}
+        run: |
+          case "$SDK" in
+            py) make test-python ;;
+            npm) make test-js ;;
+            rs) make test-rust ;;
+            ex) make test-elixir ;;
+            cl) make test-lisp ;;
+            *) echo "Unknown SDK: $SDK" >&2; exit 1 ;;
+          esac
+
+      - name: Install the built package in an empty project and run the README example
+        env:
+          SDK: ${{ inputs.sdk }}
+        run: python scripts/installed_package_test.py "$SDK"

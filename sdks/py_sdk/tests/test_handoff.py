@@ -596,3 +596,56 @@ class TestHandoffWorkflow:
         handoff_request = pending[0]
         context = deserialize_context(handoff_request.context_snapshot)
         assert context.metadata["agent_id"] == agent1.agent_id
+
+
+class TestHandoffExpiry:
+    """A request that nobody answers in time is EXPIRED (spec 17.6)."""
+
+    @pytest.fixture(autouse=True)
+    def clock(self, monkeypatch):
+        HandoffClient.clear_all_handoffs()
+        self.now = 100.0
+        monkeypatch.setattr("sw4rm.clients.handoff.time.monotonic", lambda: self.now)
+        yield
+        HandoffClient.clear_all_handoffs()
+
+    def test_an_unanswered_request_expires(self):
+        client = HandoffClient()
+        request = HandoffRequest("a", "b", "r", timeout=30)
+        handoff_id = client.request_handoff(request).handoff_id
+        self.now += 29
+        assert client.get_pending_handoffs("b") == [request]
+        self.now += 1
+        assert client.get_pending_handoffs("b") == []
+        response = client.get_handoff_status(handoff_id)
+        assert (response.status, response.accepted) == (HandoffStatus.EXPIRED, False)
+        with pytest.raises(ValueError, match="EXPIRED"):
+            client.accept_handoff(handoff_id)
+
+    def test_an_answer_in_time_stays(self):
+        client = HandoffClient()
+        in_time = client.request_handoff(HandoffRequest("a", "b", "r", timeout=30)).handoff_id
+        no_limit = client.request_handoff(HandoffRequest("a", "b", "r")).handoff_id
+        client.accept_handoff(in_time)
+        self.now += 10**6
+        assert client.get_handoff_status(in_time).status is HandoffStatus.ACCEPTED
+        assert client.get_handoff_status(no_limit).status is HandoffStatus.PENDING
+
+
+def test_a_request_to_nobody_is_refused():
+    with pytest.raises(ValueError, match="to_agent"):
+        HandoffClient().request_handoff(HandoffRequest("a", "", "r"))
+
+
+@pytest.mark.parametrize("data", [
+    b"[]", b"null", b"\xff", b"{}", b'{"conversation_history":[],"tool_state":{}}',
+    b'{"conversation_history":{},"tool_state":{},"metadata":{}}',
+])
+def test_a_damaged_context_is_a_value_error(data):
+    with pytest.raises(ValueError, match="Failed to deserialize HandoffContext"):
+        deserialize_context(data)
+
+
+def test_a_context_that_json_cannot_hold_is_refused():
+    with pytest.raises(ValueError, match="Failed to serialize"):
+        serialize_context(HandoffContext(metadata={"score": float("nan")}))

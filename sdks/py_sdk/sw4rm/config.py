@@ -66,13 +66,16 @@ class AgentConfig:
     - ``endpoints`` provides service addresses.
     - ``timeout_ms`` applies to unary calls unless overridden.
     - ``retry`` controls basic retry for transient failures.
+    - ``stream_keepalive_s`` is for ``channel_with_interceptors``: how often an open
+      stream checks that the server still answers. gRPC servers by default close
+      connections that ask more often than every 5 minutes.
     """
 
     agent_id: str = "agent-1"
     name: str = "Agent"
     endpoints: Endpoints = field(default_factory=Endpoints)
     timeout_ms: int = 30000
-    stream_keepalive_s: float = 60.0
+    stream_keepalive_s: float = 310.0
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     description: Optional[str] = None
     version: str = "0.1.0"

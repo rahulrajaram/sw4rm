@@ -221,9 +221,11 @@ Protobuf does not define that order, and implementations differ."
                (funcall call))
              count)))
     (let ((scheduler (make-instance 'sw4rm-sdk:scheduler-client
-                                    :address "unused" :channel :test))
+                                    :address "unused" :channel :test
+                                    :retry-max-attempts 3))
           (workflow (make-instance 'sw4rm-sdk:workflow-client
-                                   :address "unused" :channel :test)))
+                                   :address "unused" :channel :test
+                                   :retry-max-attempts 3)))
       (is (= 2 (attempts (%octets 8 1)
                          (lambda ()
                            (is (getf (sw4rm-sdk:shutdown-agent scheduler "agent-1") :ok))))))
@@ -245,6 +247,193 @@ Protobuf does not define that order, and implementations differ."
                  "agent-1" 7)
                 :recorded)))
     (is (= 1 count))))
+
+(defun %unavailable ()
+  (error 'sw4rm-sdk::rpc-unavailable :message "down" :status-code "UNAVAILABLE" :details ""))
+
+(test calls-are-sent-once-by-default
+  (let ((count 0))
+    (with-protocol-unary (channel method request deadline)
+        (progn (incf count) (%unavailable))
+      (flet ((client (class) (make-instance class :address "unused" :channel :test)))
+        (signals rpc-error (sw4rm-sdk::call-tool (client 'sw4rm-sdk::tool-client)
+                                                 '(:call-id "c" :tool-name "rm")))
+        (signals rpc-error (send-envelope (client 'router-client)
+                                          (make-envelope :producer-id "a" :message-type +data+)))
+        (signals rpc-error (sw4rm-sdk::escalate (client 'sw4rm-sdk::hitl-client) nil))))
+    (is (= 3 count))))
+
+(test a-retried-envelope-is-a-new-transmission
+  (let ((sent nil)
+        (envelope (make-envelope :producer-id "a" :message-type +data+ :idempotency-token "t"))
+        (client (make-instance 'router-client :address "unused" :channel :test
+                                              :retry-max-attempts 3)))
+    (with-protocol-unary (channel method request deadline)
+        (progn (push (decode-envelope (sw4rm-sdk::field-bytes (sw4rm-sdk::decode-fields request) 1))
+                     sent)
+               (if (cddr sent) (%octets 8 1) (%unavailable)))
+      (let ((result (send-envelope client envelope)))
+        (is-true (getf result :accepted))
+        (is (string= (getf (first sent) :message-id) (getf result :message-id)))))
+    (flet ((values-of (key) (mapcar (lambda (e) (getf e key)) (reverse sent))))
+      (is (equal '(0 1 2) (values-of :retry-count)))
+      (is (= 3 (length (remove-duplicates (values-of :message-id) :test #'string=))))
+      (is (equal '("t" "t" "t") (values-of :idempotency-token)))
+      (is (= 1 (length (remove-duplicates (values-of :correlation-id) :test #'string=)))))
+    (is (= 0 (getf envelope :retry-count)))))
+
+(test the-timeout-covers-all-attempts
+  (let ((limits nil) (start (get-internal-real-time)))
+    (signals sw4rm-sdk::rpc-timeout
+      (sw4rm-sdk::with-retry (5 :backoff-ms 10)
+        (let ((limit (sw4rm-sdk::%attempt-deadline-ms 300)))
+          (push limit limits)
+          (sleep (min 0.2 (/ limit 1000)))
+          (error 'sw4rm-sdk::rpc-timeout :message "" :status-code "" :details ""))))
+    (is (= 300 (first (last limits))))
+    (is (<= (first limits) 100))
+    (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 1))
+    (dolist (bad '(0 -1 nil "5"))
+      (signals validation-error (sw4rm-sdk::%attempt-deadline-ms bad)))))
+
+(test documented-call-options-take-effect
+  (let ((seen nil))
+    (with-protocol-unary (channel method request deadline)
+        (progn (push deadline seen) (push request seen) (%octets))
+      (sw4rm-sdk::escalate (make-instance 'sw4rm-sdk::hitl-client :address "unused" :channel :test)
+                           '(:context "c" :timeout-seconds 300))
+      (is (= 300000 (second seen)))
+      (sw4rm-sdk::call-tool (make-instance 'sw4rm-sdk::tool-client :address "unused" :channel :test)
+                            '(:call-id "c" :timeout-ms 70
+                              :policy (:timeout (:seconds 5) :privilege-level "MINIMAL")))
+      (is (= 70 (second seen)))
+      (is (equal '(:timeout (:seconds 5) :privilege-level "MINIMAL")
+                 (getf (decode-protocol-message "sw4rm.tool.ToolCall" (first seen)) :policy))))))
+
+(test a-workflow-that-does-not-end-is-a-printable-timeout
+  (with-protocol-unary (channel method request deadline) (%octets)
+    (handler-case
+        (progn (sw4rm-sdk::wait-for-completion
+                (make-instance 'workflow-client :address "unused" :channel :test)
+                "w" :timeout-s 0)
+               (fail "It did not time out"))
+      (rpc-error (e)
+        (is (equal "DEADLINE_EXCEEDED" (rpc-error-status-code e)))
+        (is (stringp (princ-to-string e)))))))
+
+(test a-failing-message-does-not-end-the-stream
+  (let ((original (symbol-function 'grpc-server-stream)) (callback nil) (seen nil) (warnings nil)
+        (client (make-instance 'router-client :address "unused" :channel :test)))
+    (flet ((item (seq id)
+             (encode-protocol-message
+              "sw4rm.router.StreamItem"
+              (list :msg (list :message-id id :payload (%octets 76)) :seq seq))))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'grpc-server-stream)
+                   (lambda (channel method request function &key deadline-ms metadata)
+                     (declare (ignore channel method request deadline-ms metadata))
+                     (setf callback function)))
+             (open-stream client "a" (lambda (envelope)
+                                       (push (getf envelope :message-id) seen)
+                                       (when (equal "bad" (getf envelope :message-id))
+                                         (error "boom"))))
+             (handler-bind ((warning (lambda (w)
+                                       (push (princ-to-string w) warnings)
+                                       (muffle-warning w))))
+               (funcall callback (item 6 "bad"))
+               (funcall callback (%octets 10 3 10 1 255 16 7)) ; an ID that is not UTF-8
+               (funcall callback (item 8 "good"))))
+        (setf (symbol-function 'grpc-server-stream) original)))
+    (is (equal '("good" "bad") seen))
+    (is (search "Delivery 6 (message bad)" (second warnings)))
+    (is (search "Delivery 7 (message unreadable)" (first warnings)))
+    (signals validation-error (open-stream client "" #'identity))
+    (signals validation-error
+      (sw4rm-sdk::register-agent (make-instance 'sw4rm-sdk::registry-client
+                                                :address "unused" :channel :test)
+                                 '(:agent-id "")))))
+
+(test server-addresses-are-checked
+  (flet ((address (text &optional tls) (sw4rm-sdk::%normalize-grpc-target text tls)))
+    (loop for (given expected tls) in '(("127.0.0.1:1" "127.0.0.1:1")
+                                        ("http://localhost:50051/" "localhost:50051")
+                                        ("https://example.org:443" "example.org:443" t)
+                                        ("[::1]:5" "[::1]:5" t)
+                                        ("dns:///a:5" "dns:///a:5"))
+          do (is (equal expected (address given tls))))
+    (dolist (bad '("https://localhost:1" "localhost" "" " localhost:1" "ftp://x:1" "a:0"
+                   "a:65536" "localhost:1/x" nil))
+      (signals validation-error (address bad)))
+    (signals validation-error (address "http://localhost:1" t))))
+
+#+sbcl
+(test tls-verifies-the-server
+  "Needs libgrpc and the openssl command."
+  (if (not (and *grpc-available*
+                (zerop (nth-value 2 (uiop:run-program '("openssl" "version")
+                                                      :ignore-error-status t)))))
+      (skip "libgrpc or the openssl command is not installed")
+      (with-state-directory (dir)
+        (flet ((file (name) (namestring (merge-pathnames name dir))))
+          (dolist (name '("a" "b"))
+            (uiop:run-program
+             (list "openssl" "req" "-x509" "-newkey" "rsa:2048" "-nodes" "-days" "2"
+                   "-subj" "/CN=localhost" "-addext" "subjectAltName=DNS:localhost"
+                   "-keyout" (file (format nil "~A.key" name))
+                   "-out" (file (format nil "~A.pem" name)))))
+          (let* ((server (uiop:launch-program
+                          (list "openssl" "s_server" "-accept" "127.0.0.1:0" "-alpn" "h2"
+                                "-key" (file "a.key") "-cert" (file "a.pem"))
+                          :output :stream :error-output nil :input :stream))
+                 (output (uiop:process-info-output server))
+                 (port (loop for line = (read-line output)
+                             when (cl-ppcre:register-groups-bind (port)
+                                      ("^ACCEPT .*:(\\d+)$" line)
+                                    port)
+                               return it)))
+            (unwind-protect
+                 (flet ((details (tls)
+                          ;; The server speaks TLS but not gRPC, so each call fails.
+                          (let ((channel (make-grpc-channel
+                                          (format nil "https://localhost:~A" port) :tls tls)))
+                            (unwind-protect
+                                 (handler-case (grpc-unary-call channel "/a/b" (%octets)
+                                                                :deadline-ms 5000)
+                                   (rpc-error (e) (princ-to-string e)))
+                              (destroy-grpc-channel channel)))))
+                   (is (cl-ppcre:scan "(?i)certificate.verify.failed" (details (file "b.pem"))))
+                   (is (null (search "CERTIFICATE" (string-upcase (details (file "a.pem"))))))
+                   (uiop:terminate-process server)
+                   ;; The trusted certificate let the client start HTTP/2.
+                   (is (loop for line = (read-line output nil)
+                             while line
+                               thereis (search "PRI * HTTP/2.0" line))))
+              (uiop:terminate-process server)
+              (uiop:wait-process server)))
+          (signals validation-error (make-grpc-channel "localhost:1" :tls (file "a.key")))
+          (signals validation-error (make-grpc-channel "localhost:1" :tls (file "none")))))))
+
+#+sbcl
+(test a-process-can-end-with-calls-in-flight
+  (if (not *grpc-available*)
+      (skip "libgrpc is not installed")
+      (let* ((listener (usocket:socket-listen "127.0.0.1" 0))
+             (address (format nil "127.0.0.1:~D" (usocket:get-local-port listener))))
+        (unwind-protect
+             (is (equal '("@waiting" 0)
+                        (multiple-value-list
+                         (%run-lisp
+                          `(dotimes (i 4)
+                             (bt:make-thread
+                              (lambda ()
+                                (ignore-errors
+                                 (grpc-unary-call (make-grpc-channel ,address) "/a/b"
+                                                  (make-array 0 :element-type '(unsigned-byte 8)))))))
+                          '(sleep 1)
+                          '(princ "@waiting")
+                          '(sb-ext:exit)))))
+          (usocket:socket-close listener)))))
 
 (defmacro with-protocol-stream ((channel method request deadline) response &body body)
   "Observe stream establishment at the transport boundary without libgrpc.

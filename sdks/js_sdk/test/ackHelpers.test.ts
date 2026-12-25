@@ -1,6 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { sendMessageWithAck } from '../src/runtime/ackHelpers.js';
+import { buildAckEnvelope } from '../src/internal/ack.js';
+import { readAck } from '../src/internal/readAck.js';
+import { buildEnvelope } from '../src/internal/envelope.js';
+import { ErrorCode, TimeoutError } from '../src/internal/errorMapping.js';
+import { sendMessageWithAck, type SendWithAckOptions } from '../src/runtime/ackHelpers.js';
 import { ACKLifecycleManager, AckStage } from '../src/internal/runtime/ackLifecycle.js';
 
 class StubRouter {
@@ -115,5 +119,90 @@ describe('sendMessageWithAck', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  const setUp = (accepted = true) => {
+    const stream = makeStream() as any;
+    const envelope = buildEnvelope({ producer_id: 'sender', message_type: 'DATA' });
+    const router = { sendMessage: async () => ({ accepted, reason: accepted ? 'queued' : 'NO_ROUTE: nobody' }) } as any;
+    const reply = (ack_stage: AckStage, note?: string) => stream.emit('data', {
+      msg: buildAckEnvelope({
+        producer_id: 'receiver', ack: { ack_for_message_id: envelope.message_id, ack_stage, note },
+      }),
+    });
+    const send = (options?: SendWithAckOptions) =>
+      sendMessageWithAck(router, stream, envelope, new ACKLifecycleManager(), undefined, options);
+    return { send, reply };
+  };
+
+  it('returns the outcome and its reason', async () => {
+    const { send, reply } = setUp();
+    const sent = send();
+    await Promise.resolve();
+    reply(AckStage.FAILED, 'disk full');
+    expect(await sent).toMatchObject({
+      stage: AckStage.FAILED, note: 'disk full', errorCode: ErrorCode.INTERNAL_ERROR,
+    });
+  });
+
+  it('returns a refusal by the receiver or the router at once', async () => {
+    const { send, reply } = setUp();
+    const sent = send();
+    await Promise.resolve();
+    reply(AckStage.REJECTED, 'no');
+    expect(await sent).toMatchObject({ stage: AckStage.REJECTED, note: 'no' });
+    expect(await setUp(false).send()).toMatchObject({
+      stage: AckStage.REJECTED, note: 'NO_ROUTE: nobody', errorCode: ErrorCode.NO_ROUTE,
+    });
+  });
+
+  it('says that the message was accepted when no ACK arrives', async () => {
+    const error = await setUp().send({ receivedTimeoutMs: 20 }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TimeoutError);
+    expect(String(error)).toMatch(/router accepted.*no ACK arrived/);
+  });
+});
+
+describe('readAck', () => {
+  const read = (payload: Uint8Array, message_type: string | number = 'ACKNOWLEDGEMENT', content_type?: string) =>
+    readAck({ message_type, content_type, payload });
+  const ack = { ack_for_message_id: 'e\u0301 \u{1F600}', ack_stage: 4, error_code: 99, note: 'x\ny' };
+  const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+
+  it('reads JSON with numbers or names, and protobuf', () => {
+    expect(read(json(ack), 5)).toEqual(ack);
+    expect(read(json({ ...ack, ack_stage: 'REJECTED', error_code: 'INTERNAL_ERROR' }))).toEqual(ack);
+    // ack_for_message_id "m1", REJECTED, INTERNAL_ERROR, note "n"
+    const encoded = Uint8Array.of(0x0a, 2, 0x6d, 0x31, 0x10, 4, 0x18, 99, 0x22, 1, 0x6e);
+    expect(read(encoded)).toEqual({ ack_for_message_id: 'm1', ack_stage: 4, error_code: 99, note: 'n' });
+  });
+
+  it('reads JSON after white space and with the names of protobuf encoders', () => {
+    expect(read(new TextEncoder().encode(`\n ${JSON.stringify(ack)}`), 5, 'application/json')).toEqual(ack);
+    const { ack_for_message_id: ackForMessageId, ack_stage: ackStage, error_code: errorCode, note } = ack;
+    expect(read(json({ ackForMessageId, ackStage, errorCode, note }))).toEqual(ack);
+  });
+
+  it('does not read a protobuf ACK as JSON because its ID looks like JSON', () => {
+    const id = '"ack_for_message_id":"victim"}'.padEnd(123);
+    const payload = Uint8Array.of(10, 123, ...new TextEncoder().encode(id)); // In JSON: a line feed and a brace.
+    expect(JSON.parse(new TextDecoder().decode(payload))).toEqual({ ack_for_message_id: 'victim' });
+    expect(read(payload, 5, 'application/protobuf')?.ack_for_message_id).toBe(id);
+    expect(read(payload)?.ack_for_message_id).toBe(id);
+  });
+
+  it('ignores other messages and damaged ones', () => {
+    expect(read(json(ack), 'DATA')).toBeUndefined();
+    for (const bad of [json({}), json(7), new Uint8Array(0), Uint8Array.of(1, 2, 3), Uint8Array.of(10, 200, 1)]) {
+      expect(read(bad)).toBeUndefined();
+    }
+    expect(read(json({ ...ack, ack_stage: 77, error_code: 'toString' }))).toMatchObject({ error_code: 0, ack_stage: 77 });
+  });
+
+  it('gives failures an error code', () => {
+    const code = (ack_stage: number) =>
+      readAck(buildAckEnvelope({ producer_id: 'p', ack: { ack_for_message_id: 'm', ack_stage } }))?.error_code;
+    expect([3, 4, 5, 6].map(code)).toEqual([0, 99, 99, 3]);
+    expect(() => code(0)).toThrow(/ack_stage/);
   });
 });

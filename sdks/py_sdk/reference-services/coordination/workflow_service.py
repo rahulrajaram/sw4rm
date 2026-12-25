@@ -35,7 +35,8 @@ Example usage:
 
 import logging
 import threading
-from typing import Dict, Set, Optional
+from collections import deque
+from typing import Dict, List, Optional, Set
 
 import grpc
 from google.protobuf import timestamp_pb2
@@ -79,40 +80,47 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
         """
         Validate that the workflow DAG has no cycles.
 
-        Uses DFS-based cycle detection.
+        Uses Kahn's algorithm: take away nodes whose dependencies are all gone.
+        What is left is on a cycle or depends on one. No recursion, so a long
+        chain is no problem.
 
         Args:
-            definition: WorkflowDefinition to validate
+            definition: WorkflowDefinition to validate; its dependencies exist
 
         Returns:
             Error message if cycle detected, None if valid
         """
-        nodes = definition.nodes
-        visited: Set[str] = set()
-        rec_stack: Set[str] = set()
+        open_dependencies = {
+            node_id: len(set(node.dependencies)) for node_id, node in definition.nodes.items()
+        }
+        dependents: Dict[str, List[str]] = {node_id: [] for node_id in definition.nodes}
+        for node_id, node in definition.nodes.items():
+            for dependency in set(node.dependencies):
+                dependents[dependency].append(node_id)
+        free = deque(node_id for node_id, count in open_dependencies.items() if count == 0)
+        while free:
+            for dependent in dependents[free.popleft()]:
+                open_dependencies[dependent] -= 1
+                if open_dependencies[dependent] == 0:
+                    free.append(dependent)
+        stuck = {node_id for node_id, count in open_dependencies.items() if count > 0}
+        if not stuck:
+            return None
+        cycle = self._find_cycle(definition, stuck)
+        shown = cycle if len(cycle) <= 10 else [*cycle[:9], "...", cycle[-1]]
+        return f"workflow_cycle_detected: {' -> '.join(shown)}"
 
-        def has_cycle(node_id: str) -> bool:
-            visited.add(node_id)
-            rec_stack.add(node_id)
-
-            node = nodes.get(node_id)
-            if node:
-                for dep in node.dependencies:
-                    if dep not in visited:
-                        if has_cycle(dep):
-                            return True
-                    elif dep in rec_stack:
-                        return True
-
-            rec_stack.discard(node_id)
-            return False
-
-        for node_id in nodes:
-            if node_id not in visited:
-                if has_cycle(node_id):
-                    return f"Cycle detected in workflow starting from node '{node_id}'"
-
-        return None
+    @staticmethod
+    def _find_cycle(definition: workflow_pb2.WorkflowDefinition, stuck: Set[str]) -> List[str]:
+        """One cycle, given nodes that each depend on another node of the set."""
+        position: Dict[str, int] = {}
+        path: List[str] = []
+        node_id = min(stuck)
+        while node_id not in position:
+            position[node_id] = len(path)
+            path.append(node_id)
+            node_id = min(dep for dep in definition.nodes[node_id].dependencies if dep in stuck)
+        return [*path[position[node_id]:], node_id]
 
     def _validate_dependencies(self, definition: workflow_pb2.WorkflowDefinition) -> Optional[str]:
         """
@@ -168,6 +176,14 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
                 success=False,
                 error="workflow must contain at least one node"
             )
+
+        for key, node in definition.nodes.items():
+            if node.node_id and node.node_id != key:
+                return workflow_pb2.CreateWorkflowResponse(
+                    workflow_id=workflow_id,
+                    success=False,
+                    error=f"node '{node.node_id}' is stored under the key '{key}'"
+                )
 
         # Validate dependencies
         dep_error = self._validate_dependencies(definition)
@@ -248,40 +264,30 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
 
             definition = self._definitions[workflow_id]
 
-            # Initialize node states
-            node_states: Dict[str, workflow_pb2.NodeState] = {}
-            for node_id, node in definition.nodes.items():
-                # Nodes with no dependencies start as READY, others as PENDING
-                if len(node.dependencies) == 0:
-                    status = workflow_pb2.NodeStatus.READY
-                else:
-                    status = workflow_pb2.NodeStatus.PENDING
-
-                node_states[node_id] = workflow_pb2.NodeState(
-                    node_id=node_id,
-                    status=status,
-                    output="",
-                    error=""
-                )
-
             # Create workflow state
             state = workflow_pb2.WorkflowState(
                 workflow_id=workflow_id,
                 workflow_data=request.workflow_data or "{}",
                 started_at=_current_timestamp()
             )
-            state.node_states.update(node_states)
+            for node_id, node in definition.nodes.items():
+                # Nodes with no dependencies start as READY, others as PENDING.
+                # A map of messages has no update(); reading a key creates it.
+                state.node_states[node_id].node_id = node_id
+                state.node_states[node_id].status = (
+                    workflow_pb2.NodeStatus.PENDING if node.dependencies
+                    else workflow_pb2.NodeStatus.READY
+                )
             state.metadata.update(request.metadata)
 
             self._instances[workflow_id] = state
             logger.info(f"Workflow started: {workflow_id}")
-
-        return workflow_pb2.StartWorkflowResponse(
-            workflow_id=workflow_id,
-            state=state,
-            success=True,
-            error=""
-        )
+            return workflow_pb2.StartWorkflowResponse(
+                workflow_id=workflow_id,
+                state=state,
+                success=True,
+                error=""
+            )
 
     def GetWorkflowState(
         self,
@@ -317,12 +323,11 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
 
             state = self._instances[workflow_id]
             logger.debug(f"GetWorkflowState: {workflow_id}")
-
-        return workflow_pb2.GetWorkflowStateResponse(
-            state=state,
-            success=True,
-            error=""
-        )
+            return workflow_pb2.GetWorkflowStateResponse(
+                state=state,
+                success=True,
+                error=""
+            )
 
     def ResumeWorkflow(
         self,
@@ -394,13 +399,12 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
             self._check_workflow_completion(state)
 
             logger.info(f"Workflow resumed: {workflow_id}, node {node_id} completed")
-
-        return workflow_pb2.ResumeWorkflowResponse(
-            workflow_id=workflow_id,
-            state=state,
-            success=True,
-            error=""
-        )
+            return workflow_pb2.ResumeWorkflowResponse(
+                workflow_id=workflow_id,
+                state=state,
+                success=True,
+                error=""
+            )
 
     def _update_dependent_nodes(
         self,

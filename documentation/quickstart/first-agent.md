@@ -1,14 +1,45 @@
 # 2.2 Your First Agent
 
-This example uses the **0.7.0 source checkout** and the Python reference Router
-and Registry. Install the source SDK and generate its protobuf modules using the
-[installation guide](installation.md). Start the reference services first.
+An agent needs a Router and a Registry to talk to. The packages contain only the
+SDK, so the services come from a checkout of the repository. You need Git, Python
+3.11 or later, and Linux. See [supported platforms](installation.md#supported-platforms).
+
+## Start the services
+
+```bash
+git clone https://github.com/rahulrajaram/sw4rm.git
+cd sw4rm
+python3 --version  # 3.11 or later
+python3 -m venv venv
+. venv/bin/activate
+pip install -e ".[dev]"
+python scripts/smoke_protos.py
+cd sdks/py_sdk/reference-services
+bash start_services.sh --local
+```
+
+`master` is the development version. If you installed a released package, check
+out the tag of the same version first. `sw4rm-doctor --version` prints yours:
+
+```bash
+git checkout py-vX.Y.Z
+```
+
+Know this before you send anything that matters:
+
+- **Every agent gets every message,** except the one that sent it. There is no
+  private message. Only an ACK goes to one agent: the producer of the message it names.
+- **Nobody checks who an agent is.** Any program that reaches the ports can use
+  any agent ID, and read or send messages in its name.
+
+The services listen only on this machine, at 127.0.0.1, unless you set
+`REFERENCE_BIND_HOST`. So run them only on a machine and network that you trust.
 
 ## Receive and acknowledge
 
 Run this consumer before sending a message:
 
-```python
+```python title="Runs until stopped"
 import grpc
 from sw4rm.clients.registry import RegistryClient
 from sw4rm.clients.router import RouterClient
@@ -16,8 +47,10 @@ from sw4rm.clients.router import RouterClient
 agent_id = "example-consumer"
 registry = RegistryClient(grpc.insecure_channel("localhost:50052"))
 router = RouterClient(grpc.insecure_channel("localhost:50051"))
-registry.register({"agent_id": agent_id, "name": "Example consumer",
-                   "capabilities": ["display"]})
+answer = registry.register({"agent_id": agent_id, "name": "Example consumer",
+                            "capabilities": ["display"]})
+if not answer.accepted:
+    raise SystemExit(f"The registry refused the agent: {answer.reason}")
 
 for item in router.stream_incoming(agent_id):
     # Printing is the work in this example. An interrupted delivery may print twice.
@@ -65,10 +98,119 @@ response = router.send_message(envelope)
 print(response.accepted, response.reason)
 ```
 
-The Python reference routing profile delivers to eligible known queues except
-the producer. It is not a general addressed task router. An accepted send means
-the router accepted delivery responsibility; it does not mean the consumer's
-work completed.
+`True` means that the router stored the message for at least one other agent that
+it knows. It does not mean that your consumer was among them, or that any work was
+done. The reference Scheduler is an agent too, so with the full stack you see
+`True` even if no consumer has ever connected. A consumer that connects for the
+first time does not get earlier messages, so start it first.
+
+## Send to one agent
+
+The router ignores the payload, so agree on a field for the recipient. The SDK's
+own payloads use `to`. An agent must skip a message for somebody else, and still
+acknowledge it, or the router keeps sending it again:
+
+```python
+import json
+
+def is_for(agent_id: str, payload: bytes) -> bool:
+    """True unless the payload names another agent."""
+    try:
+        message = json.loads(payload)
+    except ValueError:
+        return True
+    return not isinstance(message, dict) or message.get("to", agent_id) == agent_id
+
+assert is_for("example-consumer", b'{"to": "example-consumer"}')
+assert not is_for("example-consumer", b'{"to": "somebody-else"}')
+assert is_for("example-consumer", b"hello")
+```
+
+In the consumer's loop:
+
+```python title="Fragment: needs agent_id, is_for, router"
+for item in router.stream_incoming(agent_id):
+    if is_for(agent_id, item.msg.payload):
+        print(item.msg.payload)
+    router.ack_delivery(agent_id, item.seq, item.msg.message_id)
+```
+
+## Ask and wait for an answer
+
+A reply is an ordinary message with the `correlation_id` of the request. This
+complete program runs both agents, asks two questions at once, and matches each
+answer to its question. It gives up after ten seconds, because the other agent may
+be gone:
+
+```python
+import json
+import threading
+import time
+import uuid
+
+import grpc
+from sw4rm import constants as C
+from sw4rm.clients.router import RouterClient
+from sw4rm.envelope import build_envelope
+
+router = RouterClient(grpc.insecure_channel("localhost:50051"))
+run = uuid.uuid4().hex[:8]  # A fresh pair of agents for each run.
+asker, worker = f"asker-{run}", f"worker-{run}"
+
+
+def send(sender, message, correlation_id):
+    sent = router.send_message(build_envelope(
+        producer_id=sender, message_type=C.DATA, content_type="application/json",
+        payload=json.dumps(message).encode(), correlation_id=correlation_id))
+    if not sent.accepted:
+        raise RuntimeError(sent.reason)
+
+
+def messages_for(agent_id):
+    for item in router.stream_incoming(agent_id):
+        message = json.loads(item.msg.payload) if item.msg.content_type == "application/json" else {}
+        if message.get("to") == agent_id:
+            yield item.msg.correlation_id, message
+        router.ack_delivery(agent_id, item.seq, item.msg.message_id)
+
+
+def work():
+    for correlation_id, request in messages_for(worker):
+        if request["number"] < 0:
+            answer = {"to": request["from"], "status": "failed", "error": "negative number"}
+        else:
+            answer = {"to": request["from"], "status": "ok", "result": request["number"] ** 2}
+        send(worker, answer, correlation_id)
+
+
+answers = {}
+
+
+def collect():
+    for correlation_id, answer in messages_for(asker):
+        answers[correlation_id] = answer
+
+
+for loop in (work, collect):
+    threading.Thread(target=loop, daemon=True).start()
+time.sleep(2)  # Let both agents connect.
+
+questions = {str(uuid.uuid4()): number for number in (7, -1)}
+for correlation_id, number in questions.items():
+    send(asker, {"to": worker, "from": asker, "number": number}, correlation_id)
+
+deadline = time.monotonic() + 10
+while len(answers) < len(questions) and time.monotonic() < deadline:
+    time.sleep(0.1)
+for correlation_id, number in questions.items():
+    print(number, answers.get(correlation_id, {"status": "no answer in time"}))
+if len(answers) < len(questions):
+    raise SystemExit("The worker did not answer every question.")
+assert answers[next(iter(questions))]["result"] == 49
+```
+
+"No answer in time" does not tell you whether the work was done. Before you ask
+again, give the request an `idempotency_token` that the worker recognizes.
 
 ## Add real work
 
@@ -92,7 +234,7 @@ after the handler has reached its chosen completion point. The activity buffer
 is an application aid; it does not make an external database or API call
 atomic with the acknowledgement.
 
-```python
+```python title="Runs until stopped"
 import grpc
 from pathlib import Path
 
@@ -111,12 +253,14 @@ buffer = PersistentActivityBuffer(
 )
 registry = RegistryClient(grpc.insecure_channel("localhost:50052"))
 router = RouterClient(grpc.insecure_channel("localhost:50051"))
-registry.register({
+answer = registry.register({
     "agent_id": agent_id,
     "name": "Example consumer",
     "description": "A bounded quickstart consumer",
     "capabilities": ["display"],
 })
+if not answer.accepted:
+    raise SystemExit(f"The registry refused the agent: {answer.reason}")
 
 for item in router.stream_incoming(agent_id):
     envelope = item.msg
@@ -156,7 +300,8 @@ it fills the required identity and content metadata. Keep the request's
 stable `idempotency_token`. This fragment belongs inside the handler above and
 uses its `envelope`, `agent_id`, and `router`:
 
-```python
+```python title="Fragment: needs agent_id, envelope, router"
+from sw4rm import constants as C
 from sw4rm.envelope import build_envelope
 
 # Derive this from the incoming logical operation, not a fixed global token.
@@ -193,6 +338,8 @@ on restart; this fragment alone is not a durable request/response runtime.
   configured routing profile.
 - A message appears twice: this is expected when a process dies before
   `ack_delivery`; use the idempotency token and persisted completion state.
+- `accepted` is `False`: read `reason`. The router knows no other agent, or their
+  queues are full.
 - State will not load: inspect the persistence error and restore the snapshot;
   only opt into `load_failure_mode="empty"` when losing recovery history is
   acceptable.

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class ConnectorClient:
     """Client for interacting with the ConnectorService.
@@ -18,13 +20,7 @@ class ConnectorClient:
         """
         self._channel = channel
         self._timeout = timeout
-        try:
-            from sw4rm.protos import connector_pb2, connector_pb2_grpc  # type: ignore
-            self._pb2 = connector_pb2
-            self._stub = connector_pb2_grpc.ConnectorServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "connector", "ConnectorService", timeout)
 
     def register_provider(
         self,
@@ -54,7 +50,7 @@ class ConnectorClient:
             RuntimeError: If protobuf stubs are not generated
         """
         if not self._stub or not self._pb2:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
 
         tool_descriptors = [
             self._pb2.ToolDescriptor(**tool) for tool in tools
@@ -79,7 +75,7 @@ class ConnectorClient:
             RuntimeError: If protobuf stubs are not generated
         """
         if not self._stub or not self._pb2:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.DescribeToolsRequest(provider_id=provider_id)
         return self._stub.DescribeTools(req, timeout=timeout or self._timeout)
 

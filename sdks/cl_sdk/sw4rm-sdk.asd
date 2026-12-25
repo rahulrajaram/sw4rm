@@ -32,6 +32,7 @@
                              (:file "voting")
                              (:file "quorum-policy")
                              (:file "audit")
+                             (:file "state-file")
                              (:file "persistence")
                              (:file "secrets")
                              (:file "ack-manager")

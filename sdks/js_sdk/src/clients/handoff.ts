@@ -78,7 +78,7 @@ export interface HandoffRequest {
   requestId: string;
   /** Agent ID of the agent initiating the handoff */
   fromAgent: string;
-  /** Agent ID of the target agent (or empty for capability-based routing) */
+  /** Agent ID of the target agent. Required: routing by capability is not implemented. */
   toAgent: string;
   /** Human-readable reason for the handoff */
   reason: string;
@@ -195,8 +195,8 @@ export class HandoffTimeoutError extends Error {
  * Client for managing agent-to-agent handoffs.
  *
  * Enables agents to transfer work to other agents while preserving
- * context and ensuring proper capability matching. This is an in-memory
- * implementation for Phase 2; future phases will integrate with gRPC services.
+ * context. It works within one process, in memory, and forgets nothing until it
+ * is discarded. For a handoff server use ProtocolClient.
  */
 export class HandoffClient {
   private requests: Map<string, HandoffRequest> = new Map();
@@ -235,6 +235,10 @@ export class HandoffClient {
         `Handoff request with ID '${request.requestId}' already exists`
       );
     }
+    if (!request.toAgent) {
+      // Nothing here could find an agent by its capabilities.
+      throw new HandoffValidationError('toAgent is required: this client does not route by capability');
+    }
     if (
       request.budget !== undefined &&
       (!request.budget.deadlineEpochMs || request.budget.deadlineEpochMs <= 0)
@@ -257,12 +261,10 @@ export class HandoffClient {
     this.requests.set(request.requestId, requestWithTimestamp);
 
     // Add to pending list for target agent
-    if (request.toAgent) {
-      if (!this.pendingByAgent.has(request.toAgent)) {
-        this.pendingByAgent.set(request.toAgent, new Set());
-      }
-      this.pendingByAgent.get(request.toAgent)!.add(request.requestId);
+    if (!this.pendingByAgent.has(request.toAgent)) {
+      this.pendingByAgent.set(request.toAgent, new Set());
     }
+    this.pendingByAgent.get(request.toAgent)!.add(request.requestId);
 
     // Wait for response with timeout
     const timeoutMs = request.timeoutMs || 30000;

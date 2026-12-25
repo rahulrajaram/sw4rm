@@ -9,7 +9,7 @@ metadata:
     {{- include "sw4rm-reference-services.labels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $name }}
 spec:
-  type: {{ $svc.service.type | default $.Values.service.type }}
+  type: {{ $.Values.service.type }}
   selector:
     {{- include "sw4rm-reference-services.selectorLabels" $ | nindent 4 }}
     app.kubernetes.io/component: {{ $name }}
@@ -18,11 +18,9 @@ spec:
       protocol: TCP
       port: {{ $svc.port }}
       targetPort: grpc
-    {{- if $svc.metrics_port }}
     - name: metrics
       protocol: TCP
-      port: {{ $svc.metrics_port }}
+      port: {{ $svc.metricsPort }}
       targetPort: metrics
-    {{- end }}
 {{- end }}
 {{- end }}

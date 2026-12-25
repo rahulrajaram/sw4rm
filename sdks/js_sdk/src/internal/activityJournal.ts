@@ -14,9 +14,10 @@ const MIN_LIMIT_BYTES = 64 * 1024;
  * Append-only log of the activity changes made since the last full save.
  *
  * The first line names the full save it extends; each later line is one save.
- * A full save starts a new generation, so a log left over from an earlier one
- * no longer matches and is ignored. That makes a crash between the two files
- * safe. Python writes the same format. Assumes a single writer.
+ * A full save starts a new generation and names the one it follows. A log of
+ * that earlier generation is left over from a crash between the two files, and
+ * is ignored. A log of any other generation belongs to a different full save.
+ * Python and Rust write the same format. Assumes a single writer.
  */
 export class ActivityJournal {
   private generation?: string;
@@ -61,6 +62,16 @@ export class ActivityJournal {
     return true;
   }
 
+  /** The full save that the saved log extends, or null if none is known. */
+  generationOnDisk(): string | null {
+    const [header] = this.read().split('\n', 1);
+    try {
+      return JSON.parse(header)?.generation ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Return the text of the log, which is empty if there is none. */
   read(): string {
     return readFileIfPresentSync(this.file) ?? '';
@@ -70,27 +81,30 @@ export class ActivityJournal {
    * Return the saves that `text`, the log just read, holds since full save
    * `generation`, oldest first.
    *
-   * An unfinished last line belongs to a save that never completed and is
-   * dropped. Any other unreadable line throws.
+   * `follows` is the generation before it, or undefined for a snapshot whose
+   * writer did not store that. An unfinished last line belongs to a save that
+   * never completed and is dropped. An unreadable line, or a log that extends
+   * another full save, throws.
    */
-  replay(text: string, generation: string | undefined, snapshotSize: number): JournalEntry[] {
+  replay(
+    text: string, generation: string | undefined, follows: unknown, snapshotSize: number,
+  ): JournalEntry[] {
     this.stop();
-    if (generation === undefined) return [];
-
     const lines = text.split('\n');
     const unfinished = lines.pop();
-    if (lines.length === 0) {
-      this.start(generation, snapshotSize);
-      return [];
+    const header = lines.length > 0 ? JSON.parse(lines[0]) : undefined;
+    if (header !== undefined) {
+      if (header?.version !== '1.0') {
+        throw new Error(`unsupported activity log version ${String(header?.version)}`);
+      }
+      if (typeof header.generation !== 'string') throw new Error('activity log has no generation');
     }
-    const header = JSON.parse(lines[0]);
-    if (typeof header?.generation !== 'string') throw new Error('activity log has no generation');
-    if (header.generation !== generation) {
-      this.start(generation, snapshotSize);
+    if (generation === undefined || header?.generation !== generation) {
+      if (lines.length > 1 && header.generation !== follows && follows !== undefined) {
+        throw new Error(`${this.file} holds changes to another snapshot`);
+      }
+      if (generation !== undefined) this.start(generation, snapshotSize);
       return [];
-    }
-    if (header.version !== '1.0') {
-      throw new Error(`unsupported activity log version ${String(header.version)}`);
     }
     const entries = lines.slice(1).map((line) => {
       const entry = JSON.parse(line);

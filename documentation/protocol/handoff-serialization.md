@@ -20,6 +20,8 @@ Agent handoffs transfer execution context from one agent to another. The handoff
 The `HandoffContext` dataclass captures all state needed for a receiving agent to continue execution:
 
 ```python
+from dataclasses import asdict
+from sw4rm.handoff import HandoffContext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -172,6 +174,8 @@ tool_state = {
 ### serialize_context(context)
 
 ```python
+from sw4rm.handoff import HandoffContext
+
 def serialize_context(context: HandoffContext) -> bytes:
     """Serialize HandoffContext to compact JSON bytes.
 
@@ -209,6 +213,8 @@ data = serialize_context(context)
 ### deserialize_context(data)
 
 ```python
+from sw4rm.handoff import HandoffContext
+
 def deserialize_context(data: bytes) -> HandoffContext:
     """Deserialize bytes to a HandoffContext.
 
@@ -255,6 +261,7 @@ class HandoffRequest:
         preserve_history: Whether to preserve conversation history (default: True)
         capabilities_required: List of capabilities the target agent must have
         metadata: Additional metadata for the handoff
+        timeout: Seconds within which the target must accept (default: no limit)
     """
     from_agent: str
     to_agent: str
@@ -263,6 +270,7 @@ class HandoffRequest:
     preserve_history: bool = True
     capabilities_required: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    timeout: Optional[float] = None
 ```
 
 ### Fields
@@ -276,6 +284,7 @@ class HandoffRequest:
 | `preserve_history` | `bool` | `True` | Include conversation history |
 | `capabilities_required` | `list[str]` | `[]` | Required target capabilities |
 | `metadata` | `dict` | `{}` | Additional handoff metadata |
+| `timeout` | `float` | `None` | Seconds within which the target must accept |
 
 ## HandoffResponse
 
@@ -292,6 +301,7 @@ class HandoffStatus(Enum):
     ACCEPTED = "ACCEPTED"
     REJECTED = "REJECTED"
     COMPLETED = "COMPLETED"
+    EXPIRED = "EXPIRED"
 
 @dataclass
 class HandoffResponse:
@@ -329,14 +339,23 @@ class HandoffResponse:
 | `ACCEPTED` | Target agent accepted the handoff |
 | `REJECTED` | Target agent rejected the handoff |
 | `COMPLETED` | Handoff completed successfully |
+| `EXPIRED` | Nobody accepted the request in time |
 
 ## Agent Hooks
 
-Override these methods in your `Agent` subclass to handle handoffs:
+Override these methods in your `Agent` subclass to handle handoffs. **The SDK never calls
+them.** Your code has to look for requests with `get_pending_handoffs`, call the hook, and
+send its answer with `accept_handoff` or `reject_handoff`. Without that, the request stays
+`PENDING`.
+
+Both answers need the handoff ID, and `get_pending_handoffs` does not return it. The
+source has to pass it on. The samples below put it into `request.metadata["handoff_id"]`
+right after the request; a target that does not find it there yet looks again later. This
+works because `HandoffClient` keeps the request itself in the memory of one process.
 
 ### on_handoff_request(request)
 
-```python
+```python title="Illustrative: from the SDK source"
 def on_handoff_request(self, request: HandoffRequest) -> HandoffResponse:
     """Called when another agent requests handoff to this agent.
 
@@ -356,6 +375,10 @@ def on_handoff_request(self, request: HandoffRequest) -> HandoffResponse:
 Example implementation:
 
 ```python
+import uuid
+from sw4rm.runtime.agent import Agent, AgentState
+from sw4rm.handoff.types import HandoffRequest, HandoffResponse, HandoffStatus
+
 class SpecialistAgent(Agent):
     CAPABILITIES = ["code_review", "security_analysis"]
 
@@ -390,7 +413,7 @@ class SpecialistAgent(Agent):
 
 ### on_handoff_received(context)
 
-```python
+```python title="Illustrative: from the SDK source"
 def on_handoff_received(self, context: HandoffContext) -> None:
     """Called after handoff is accepted and context is received.
 
@@ -407,7 +430,13 @@ def on_handoff_received(self, context: HandoffContext) -> None:
 Example implementation:
 
 ```python
+import logging
+from sw4rm.runtime.agent import Agent
+from sw4rm.handoff import HandoffContext
+
 class SpecialistAgent(Agent):
+    logger = logging.getLogger("specialist")
+
     def on_handoff_received(self, context: HandoffContext) -> None:
         # Restore conversation history
         self.conversation_history = context.conversation_history
@@ -427,8 +456,9 @@ class SpecialistAgent(Agent):
 
 ### Basic Handoff with History Preservation
 
-```python
-from sw4rm.handoff import HandoffRequest, HandoffContext
+```python title="Fragment: needs handoff_client"
+import time
+from sw4rm.handoff import HandoffRequest, HandoffContext, HandoffStatus
 from sw4rm.handoff.context import serialize_context
 
 # Source agent initiates handoff
@@ -448,41 +478,55 @@ request = HandoffRequest(
     context_snapshot=serialize_context(context),
     preserve_history=True,
     capabilities_required=["security_analysis"],
-    metadata={"urgency": "high"}
+    metadata={"urgency": "high"},
+    timeout=30
 )
 
-# Send request via HandoffClient
-response = handoff_client.request_handoff(request)
+# Send request via HandoffClient. Its accepted=True only means that the request is stored.
+handoff_id = handoff_client.request_handoff(request).handoff_id
+request.metadata["handoff_id"] = handoff_id  # the target needs it to answer
 
-if response.accepted:
-    print(f"Handoff accepted: {response.handoff_id}")
+# The target answers later. After `timeout` seconds without an answer, the status is EXPIRED.
+while (answer := handoff_client.get_handoff_status(handoff_id)).status is HandoffStatus.PENDING:
+    time.sleep(0.1)
+
+# A fast target may have finished already.
+if answer.status in (HandoffStatus.ACCEPTED, HandoffStatus.COMPLETED):
+    print(f"Handoff accepted: {handoff_id}")
 else:
-    print(f"Handoff rejected: {response.rejection_reason}")
+    print(f"Handoff not accepted: {answer.status.value}, {answer.rejection_reason}")
 ```
 
 ### Capability-Based Routing
 
+The Registry has no RPC to list agents, so the caller supplies what it knows about
+them:
+
 ```python
+import uuid
+from typing import Optional
+from sw4rm.handoff.types import HandoffRequest, HandoffResponse, HandoffStatus
+
 class CapabilityRouter:
     """Route handoffs based on required capabilities."""
 
-    def __init__(self, registry_client):
-        self.registry = registry_client
+    def __init__(self, handoff_client, agents: dict[str, set[str]]):
+        """`agents` maps each agent ID to its capabilities."""
+        self.handoff_client = handoff_client
+        self.agents = agents
 
     def find_capable_agent(self, capabilities: list[str]) -> Optional[str]:
         """Find an agent with all required capabilities."""
-        agents = self.registry.list_agents()
-
-        for agent in agents:
-            agent_caps = set(agent.capabilities)
-            if all(cap in agent_caps for cap in capabilities):
-                if agent.state == "RUNNABLE":
-                    return agent.agent_id
-
+        for agent_id, offered in self.agents.items():
+            if offered.issuperset(capabilities):
+                return agent_id
         return None
 
     def route_handoff(self, request: HandoffRequest) -> HandoffResponse:
-        """Route a handoff to an appropriate agent."""
+        """Send a handoff to an appropriate agent. Its answer comes later; see above.
+
+        The caller passes the returned `handoff_id` on to that agent.
+        """
         if not request.to_agent:
             # Find suitable agent
             target = self.find_capable_agent(request.capabilities_required)
@@ -500,7 +544,12 @@ class CapabilityRouter:
 
 ### Handoff Rejection Handling
 
-```python
+```python title="Fragment: needs handoff_client"
+import time
+import uuid
+from sw4rm.handoff import HandoffContext, serialize_context
+from sw4rm.handoff.types import HandoffRequest, HandoffResponse, HandoffStatus
+
 def initiate_handoff_with_fallback(
     from_agent: str,
     context: HandoffContext,
@@ -515,17 +564,22 @@ def initiate_handoff_with_fallback(
             to_agent=agent_id,
             reason="Task delegation",
             context_snapshot=serialize_context(context),
-            capabilities_required=capabilities
+            capabilities_required=capabilities,
+            timeout=30  # then the request expires, and the agent can no longer accept it
         )
 
-        response = handoff_client.request_handoff(request)
+        handoff_id = handoff_client.request_handoff(request).handoff_id
+        request.metadata["handoff_id"] = handoff_id  # the target needs it to answer
+        while (answer := handoff_client.get_handoff_status(handoff_id)).status is HandoffStatus.PENDING:
+            time.sleep(0.1)
 
-        if response.accepted:
-            return response
+        # A fast target may have finished already.
+        if answer.status in (HandoffStatus.ACCEPTED, HandoffStatus.COMPLETED):
+            return answer
 
-        print(f"Agent {agent_id} rejected: {response.rejection_reason}")
+        print(f"Agent {agent_id}: {answer.status.value}, {answer.rejection_reason}")
 
-    # All preferred agents rejected
+    # No preferred agent accepted
     return HandoffResponse(
         accepted=False,
         handoff_id=str(uuid.uuid4()),
@@ -548,6 +602,8 @@ Large handoff contexts can impact performance. Consider these guidelines:
 ### Trimming Large Contexts
 
 ```python
+from sw4rm.handoff import HandoffContext
+
 def prepare_handoff_context(
     full_history: list[dict],
     tool_state: dict,

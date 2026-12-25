@@ -18,31 +18,55 @@ Examples are organized by capability and labeled by fidelity. Python is the refe
 
 ## 4.2 Run These First
 
+Run each group from the repository root, after its SDK is
+[installed](../quickstart/installation.md). The echo agents need the
+[reference services](../quickstart/first-agent.md#start-the-services).
+
 ```bash
 # Python
-cd sdks/py_sdk
-python examples/echo_agent.py --agent-id echo-1
-python examples/workflow_orchestration_example.py
+(
+  cd sdks/py_sdk
+  python examples/echo_agent.py --agent-id echo-1
+  python examples/workflow_orchestration_example.py
+)
+```
 
+```bash
 # JavaScript / TypeScript
-cd sdks/js_sdk
-npx tsx examples/echoAgent.ts --agent-id echo-1
-npx tsx examples/handoffExample.ts
+(
+  cd sdks/js_sdk
+  npx tsx examples/echoAgent.ts --agent-id echo-1
+  npx tsx examples/handoffExample.ts
+)
+```
 
+```bash
 # Rust
-cd sdks/rust_sdk
-cargo run --example echo_agent
-cargo run --example workflow
+(
+  cd sdks/rust_sdk
+  cargo run --example echo_agent
+  cargo run --example workflow
+)
+```
 
+```bash
 # Common Lisp
-cd sdks/cl_sdk
-sbcl --load examples/echo-agent.lisp
-sbcl --load examples/tool-streaming.lisp
+(
+  cd sdks/cl_sdk
+  sbcl --load ~/quicklisp/setup.lisp \
+       --eval '(push (truename ".") asdf:*central-registry*)' \
+       --eval '(load "examples/echo-agent.lisp")'
+)
+```
 
+```bash
 # Elixir
-cd sdks/ex_sdk
-mix run examples/basic_agent.exs
-mix run examples/handoff.exs
+(
+  cd sdks/ex_sdk
+  mix deps.get
+  mix run examples/basic_agent.exs
+  mix run examples/handoff.exs
+)
 ```
 
 ## 4.3 Notes

@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent import futures
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
 import grpc
 
@@ -34,6 +34,7 @@ from reference_config import (
 )
 from health_service import add_reference_health_service
 from graceful_shutdown import ReferenceServiceShutdownCoordinator
+from service_runtime import SERVER_OPTIONS, listen, run
 
 
 _DEFAULT_DB_DIR = str(Path.cwd() / ".reference_services_state")
@@ -67,9 +68,10 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
         self.db_path = db_path or base_config.registry_db_path
         self.state = RegistryStateStore(self.db_path)
         self.agents: Dict[str, Dict] = dict(self.state.load_agents())
-        self.agent_heartbeats: Dict[str, float] = {}
-        for agent_id, info in self.agents.items():
-            self.agent_heartbeats[agent_id] = float(info.get("last_heartbeat", 0.0))
+        # When each agent was last heard of, on a clock that never jumps. After a
+        # restart every agent has the full time to report.
+        self._last_heard: Dict[str, float] = {agent_id: time.monotonic() for agent_id in self.agents}
+        self._unavailable: Set[str] = set()
         self.lock = threading.RLock()
         self._heartbeat_timeout_seconds = heartbeat_timeout_seconds
         self._cleanup_interval_seconds = cleanup_interval_seconds
@@ -81,12 +83,8 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                 grace_period_seconds=base_config.shutdown_grace_seconds,
             )
         )
-        # Agents that MUST NOT be removed by cleanup (e.g., scheduler)
-        self.protected_agents = {"scheduler"}
-
-        # Start heartbeat cleanup task
-        self.cleanup_thread = threading.Thread(target=self._heartbeat_cleanup, daemon=True)
-        self.cleanup_thread.start()
+        self._heartbeat_thread = threading.Thread(target=self._watch_heartbeats, daemon=True)
+        self._heartbeat_thread.start()
 
         logging.info("Registry service initialized")
 
@@ -113,6 +111,12 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
         with self._shutdown_manager.track_request("RegisterAgent"):
             agent = request.agent
             agent_id = agent.agent_id
+            if not agent_id:
+                logging.warning("Refused to register an agent without an ID")
+                return registry_pb2.RegisterAgentResponse(
+                    accepted=False,
+                    reason="VALIDATION_ERROR: agent_id is empty",
+                )
 
             now = time.time()
             with self.lock:
@@ -141,7 +145,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     last_heartbeat=now,
                 )
                 self.agents[agent_id] = record
-                self.agent_heartbeats[agent_id] = now
+                self._heard_from(agent_id)
 
                 logging.info(f"Registered agent: {agent_id} ({agent.name})")
 
@@ -163,7 +167,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
 
             with self.lock:
                 if agent_id not in self.agents:
-                    logging.warning(f"Heartbeat from unregistered agent: {agent_id}")
+                    logging.warning(f"Heartbeat from unregistered agent: {agent_id}. It must register again.")
                     return registry_pb2.HeartbeatResponse(ok=False)
 
                 now = time.time()
@@ -184,7 +188,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     last_heartbeat=now,
                 )
                 self.agents[agent_id] = info
-                self.agent_heartbeats[agent_id] = now
+                self._heard_from(agent_id)
 
                 logging.debug(f"Heartbeat from {agent_id}, state: {state}")
                 return registry_pb2.HeartbeatResponse(ok=True)
@@ -203,7 +207,8 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                 if agent_id in self.agents:
                     self.state.delete_agent(agent_id)
                     del self.agents[agent_id]
-                    self.agent_heartbeats.pop(agent_id, None)
+                    self._last_heard.pop(agent_id, None)
+                    self._unavailable.discard(agent_id)
 
                     logging.info(f"Deregistered agent: {agent_id}, reason: {reason}")
                     return registry_pb2.DeregisterAgentResponse(ok=True)
@@ -211,31 +216,26 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     logging.warning(f"Attempted to deregister unknown agent: {agent_id}")
                     return registry_pb2.DeregisterAgentResponse(ok=False)
 
-    def _heartbeat_cleanup(self):
-        """Remove agents that haven't sent heartbeats in a while."""
-        while True:
-            if self._shutdown_manager.is_draining:
-                return
-            try:
-                self._refresh_runtime_config()
-                time.sleep(self._cleanup_interval_seconds)
-                now = time.time()
+    def _heard_from(self, agent_id: str) -> None:
+        self._last_heard[agent_id] = time.monotonic()
+        if agent_id in self._unavailable:
+            self._unavailable.discard(agent_id)
+            logging.info(f"Agent {agent_id} is available again")
 
-                with self.lock:
-                    expired_agents = []
-                    for agent_id, last_heartbeat in list(self.agent_heartbeats.items()):
-                        if agent_id in self.protected_agents:
-                            continue
-                        if now - last_heartbeat > self._heartbeat_timeout_seconds:
-                            expired_agents.append(agent_id)
-
-                    for agent_id in expired_agents:
-                        self.state.delete_agent(agent_id)
-                        self.agents.pop(agent_id, None)
-                        self.agent_heartbeats.pop(agent_id, None)
-                        logging.info(f"Removed expired agent: {agent_id}")
-            except Exception as e:
-                logging.error(f"Error in heartbeat cleanup: {e}")
+    def _watch_heartbeats(self):
+        """Report agents that stop sending heartbeats. Only DeregisterAgent removes one (spec 14)."""
+        while not self._shutdown_manager.is_draining:
+            self._refresh_runtime_config()
+            time.sleep(self._cleanup_interval_seconds)
+            with self.lock:
+                oldest = time.monotonic() - self._heartbeat_timeout_seconds
+                silent = {a for a, heard in self._last_heard.items() if heard < oldest}
+                for agent_id in sorted(silent - self._unavailable):
+                    logging.warning(
+                        f"Agent {agent_id} is unavailable: no heartbeat for more than "
+                        f"{self._heartbeat_timeout_seconds:g} s. It stays registered."
+                    )
+                self._unavailable |= silent
 
     def get_registered_agents(self):
         """Get list of currently registered agents (for debugging)."""
@@ -245,21 +245,21 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
 
 def serve():
     """Start the registry service."""
-    config_watcher = start_reference_service_config_watcher("registry")
-    config = config_watcher.config
-
     configure_reference_service_logging(
         service_name="registry-service",
         level=os.getenv("REFERENCE_LOG_LEVEL", "INFO"),
     )
+    config_watcher = start_reference_service_config_watcher("registry")
+    config = config_watcher.config
 
-    # Create gRPC server
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=10),
         interceptors=list(build_auth_interceptors(service_name="registry")),
+        options=SERVER_OPTIONS,
     )
+    # First, so that a second copy stops before it touches the state.
+    listen(server, config.registry_port, "REGISTRY_PORT")
 
-    # Add our service to the server
     registry_service = RegistryServiceImpl(
         config_watcher=config_watcher,
         db_path=config.registry_db_path,
@@ -279,16 +279,8 @@ def serve():
         registry_service_name = "sw4rm.registry.RegistryService"
     add_reference_health_service(server, service_names=(registry_service_name,))
 
-    # Listen on configurable port (default 50052)
-    port = int(config.registry_port)
-    listen_addr = f"0.0.0.0:{port}"
-    bound_port = server.add_insecure_port(listen_addr)
-    if bound_port == 0:
-        raise RuntimeError(f"Failed to bind Registry service to {listen_addr}. Is the port in use?")
-
-    # Start server
     server.start()
-    logging.info(f"Registry service started on {listen_addr}")
+    logging.info("Registry service started")
 
     # Handle graceful shutdown
     def signal_handler(signum, frame):
@@ -321,4 +313,4 @@ def serve():
 
 
 if __name__ == '__main__':
-    serve()
+    sys.exit(run(serve))

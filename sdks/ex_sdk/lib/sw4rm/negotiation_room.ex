@@ -4,6 +4,26 @@ defmodule Sw4rm.NegotiationRoom do
 
   Supports SW4-001 extensions: quorum policies, vote collection timeouts,
   late vote tracking, and unavailable critic detection.
+
+  A room lives in the memory of one process. `Sw4rm.Clients.NegotiationRoom` calls
+  the NegotiationRoomService, which agents on different machines can share.
+
+  The coordinator records the decision with `decide/3`. If there is none when the
+  vote collection window closes, the room records one itself, which has
+  `collection_timeout_reached: true` and one of these outcomes:
+
+  - `:approved` - the quorum was met and the votes meet the default approval
+    thresholds of spec section 17.5: a confidence-weighted mean of 7.0, a mean
+    confidence of 0.7, 80% of the votes with `passed: true`, and a standard
+    deviation of at most 2.0. Without a quorum the outcome is
+    `:approved_with_abstains`, where a missing vote counts as a failing one with
+    score 0, or `:approved_with_available`, if the policy says so.
+  - `:escalated_to_hitl` - the quorum was not met and the policy is
+    `:fail_closed`, there was no vote, a critic had a confidence below 0.3, or the
+    standard deviation was above 3.0.
+  - `:revision_requested` - anything else.
+
+  A decision never changes. A vote after it is kept as a late vote.
   """
   use GenServer
 
@@ -50,14 +70,40 @@ defmodule Sw4rm.NegotiationRoom do
   """
   def submit_proposal(server, proposal), do: GenServer.call(server, {:submit, proposal})
 
-  @doc "Add a `%Critique{}` for the given artifact ID."
-  def add_critique(server, artifact_id, critique),
-    do: GenServer.call(server, {:critique, artifact_id, critique})
+  @doc """
+  Add a `%Critique{}` for the given artifact ID.
+
+  The score goes from 0 to 10 and the confidence from 0 to 1. Other values are
+  refused with `{:error, %Sw4rm.Error.Validation{}}`. Returns `{:ok, :late_vote}`
+  if there is a decision already.
+  """
+  def add_critique(server, artifact_id, %Critique{} = critique) do
+    with :ok <- in_range(:score, critique.score, 10),
+         :ok <- in_range(:confidence, critique.confidence, 1),
+         do: GenServer.call(server, {:critique, artifact_id, critique})
+  end
+
+  defp in_range(_field, nil, _max), do: :ok
+  defp in_range(_field, value, max) when is_number(value) and value >= 0 and value <= max, do: :ok
+
+  defp in_range(field, value, max) do
+    {:error,
+     Sw4rm.Error.Validation.exception(
+       message: "#{field} must be from 0 to #{max}, got: #{inspect(value)}",
+       field: to_string(field),
+       constraint: "0..#{max}"
+     )}
+  end
 
   @doc "Get all critiques/votes for an artifact."
   def get_votes(server, artifact_id), do: GenServer.call(server, {:get_votes, artifact_id})
 
-  @doc "Record a final decision for an artifact."
+  @doc """
+  Record a final decision for an artifact.
+
+  Returns `{:error, :not_found}` without a proposal and `{:error, :already_exists}`
+  if there is a decision, which does not change.
+  """
   def decide(server, artifact_id, decision),
     do: GenServer.call(server, {:decide, artifact_id, decision})
 
@@ -124,8 +170,8 @@ defmodule Sw4rm.NegotiationRoom do
         {:reply, {:error, :not_found}, s}
 
       _proposal ->
-        if MapSet.member?(s.timed_out, artifact_id) do
-          # After timeout — store as late vote
+        if MapSet.member?(s.timed_out, artifact_id) or Map.has_key?(s.decisions, artifact_id) do
+          # After timeout or decision — store as late vote
           late = Map.get(s.late_votes, artifact_id, [])
 
           late_entry = %{
@@ -153,7 +199,11 @@ defmodule Sw4rm.NegotiationRoom do
   end
 
   def handle_call({:decide, artifact_id, decision}, _from, s) do
-    {:reply, :ok, %{s | decisions: Map.put(s.decisions, artifact_id, decision)}}
+    cond do
+      not Map.has_key?(s.proposals, artifact_id) -> {:reply, {:error, :not_found}, s}
+      Map.has_key?(s.decisions, artifact_id) -> {:reply, {:error, :already_exists}, s}
+      true -> {:reply, :ok, %{s | decisions: Map.put(s.decisions, artifact_id, decision)}}
+    end
   end
 
   def handle_call({:get_decision, artifact_id}, _from, s) do
@@ -196,7 +246,7 @@ defmodule Sw4rm.NegotiationRoom do
       s = %{s | unavailable_critics: Map.put(s.unavailable_critics, artifact_id, unavailable)}
 
       decision = %{
-        outcome: decision_outcome(result, details),
+        outcome: decision_outcome(result, details, votes),
         quorum_met: result == :quorum_met,
         votes_received: details.votes_received,
         votes_expected: details.votes_expected,
@@ -221,16 +271,50 @@ defmodule Sw4rm.NegotiationRoom do
     %{s | timers: Map.put(s.timers, proposal.artifact_id, ref)}
   end
 
-  defp decision_outcome(:quorum_met, _details), do: :approved
+  defp decision_outcome(_result, _details, []), do: :escalated_to_hitl
 
-  defp decision_outcome(:quorum_not_met, %{action: {:escalate_hitl, _}}),
+  defp decision_outcome(:quorum_not_met, %{action: {:escalate_hitl, _}}, _votes),
     do: :escalated_to_hitl
 
-  defp decision_outcome(:quorum_not_met, %{action: :decided_with_abstains}),
-    do: :approved_with_abstains
+  defp decision_outcome(result, details, votes) do
+    approved =
+      case {result, details[:action]} do
+        {:quorum_met, _} -> :approved
+        {_, :decided_with_abstains} -> :approved_with_abstains
+        {_, :decided_with_available} -> :approved_with_available
+      end
 
-  defp decision_outcome(:quorum_not_met, %{action: :decided_with_available}),
-    do: :approved_with_available
+    # With the abstain votes, if there are any.
+    counted = details.all_votes
+
+    cond do
+      Enum.any?(votes, &(confidence(&1) < 0.3)) or summary(votes).std_dev > 3.0 ->
+        :escalated_to_hitl
+
+      approve?(counted, summary(counted)) ->
+        approved
+
+      true ->
+        :revision_requested
+    end
+  end
+
+  defp approve?(votes, summary) do
+    count = length(votes)
+
+    summary.weighted_mean >= 7.0 and summary.std_dev <= 2.0 and
+      Enum.sum(Enum.map(votes, &confidence/1)) / count >= 0.7 and
+      Enum.count(votes, &(&1.passed == true)) / count >= 0.8
+  end
+
+  defp summary(votes) do
+    votes
+    |> Enum.map(&%{score: &1.score || 0, confidence: confidence(&1)})
+    |> Sw4rm.Voting.aggregate_votes()
+  end
+
+  # A critic who gives no confidence is not uncertain.
+  defp confidence(vote), do: vote.confidence || 1.0
 end
 
 defmodule Sw4rm.NegotiationRoom.Store do

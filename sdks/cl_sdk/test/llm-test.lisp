@@ -529,3 +529,177 @@
   "anthropic-client is a subclass of llm-client."
   (let ((client (sw4rm-sdk:make-anthropic-client :api-key "key")))
     (is (typep client 'sw4rm-sdk:llm-client))))
+
+
+;;; =======================================================================
+;;;  Provider requests against local HTTP servers
+;;; =======================================================================
+
+(def-suite llm-http-suite :description "Requests and replies over HTTP" :in llm-suite)
+(in-suite llm-http-suite)
+
+(defun %read-http-request (stream)
+  "Return the header lines and the body of one HTTP request as one string."
+  (flet ((line ()
+           (coerce (loop for byte = (read-byte stream)
+                         until (= byte 10)
+                         unless (= byte 13) collect (code-char byte))
+                   'string)))
+    (let* ((headers (loop for line = (line) until (string= line "") collect line))
+           (length (loop for header in headers
+                         when (eql 0 (search "content-length:" header :test #'char-equal))
+                           return (parse-integer header :start 15)))
+           (body (make-array (or length 0) :element-type '(unsigned-byte 8))))
+      (read-sequence body stream)
+      (format nil "~{~A~%~}~%~A" headers
+              (babel:octets-to-string body :encoding :utf-8)))))
+
+(defun %call-with-http-server (respond function &key (host "127.0.0.1"))
+  "Call FUNCTION with the URL of a server on a free port and a function that
+returns the requests it received. RESPOND takes no arguments and returns a
+status, a body and optionally a list of header lines."
+  ;; usocket comes with drakma.
+  (let* ((listener (usocket:socket-listen host 0 :element-type '(unsigned-byte 8)))
+         (requests nil)
+         (stop nil)
+         (thread (bt:make-thread
+                  (lambda ()
+                    (loop until stop
+                          do (when (usocket:wait-for-input listener :timeout 0.1 :ready-only t)
+                               (let ((socket (usocket:socket-accept listener)))
+                                 (ignore-errors
+                                  (let ((stream (usocket:socket-stream socket)))
+                                    (push (%read-http-request stream) requests)
+                                    (destructuring-bind (status body &rest headers)
+                                        (funcall respond)
+                                      (let ((octets (babel:string-to-octets body :encoding :utf-8)))
+                                        (write-sequence
+                                         (babel:string-to-octets
+                                          (format nil "HTTP/1.1 ~D X~C~C~{~A~C~:*~C~}Content-Type: application/json~C~CContent-Length: ~D~C~CConnection: close~C~C~C~C"
+                                                  status #\Return #\Newline
+                                                  (loop for header in headers
+                                                        collect (format nil "~A~C" header #\Return)
+                                                        collect #\Newline)
+                                                  #\Return #\Newline (length octets)
+                                                  #\Return #\Newline #\Return #\Newline
+                                                  #\Return #\Newline))
+                                         stream)
+                                        (write-sequence octets stream)
+                                        (finish-output stream)))))
+                                 (ignore-errors (usocket:socket-close socket)))))))))
+    (unwind-protect
+         (funcall function
+                  (format nil "http://~A:~D/v1" host (usocket:get-local-port listener))
+                  (lambda () (reverse requests)))
+      (setf stop t)
+      (bt:join-thread thread)
+      (usocket:socket-close listener))))
+
+(defmacro with-http-server ((url requests &rest response) &body body)
+  `(%call-with-http-server (lambda () (list ,@response))
+                           (lambda (,url ,requests)
+                             (declare (ignorable ,requests))
+                             ,@body)))
+
+(defun %client-at (url constructor &rest arguments)
+  "Make a client that sends to URL, which no public option can set."
+  (let ((client (apply constructor arguments)))
+    (setf (slot-value client 'sw4rm-sdk::api-url) url)
+    client))
+
+(defun %both-clients (url)
+  (list (%client-at url #'make-anthropic-client :api-key "sk-LEAKMARK" :timeout 5)
+        (%client-at url #'make-groq-client :api-key "sk-LEAKMARK" :timeout 5)))
+
+(defparameter *claude-reply*
+  "{\"model\":\"m\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\"},{\"type\":\"text\",\"text\":\"Hello\"}],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}")
+
+(test llm-redirects-are-refused
+  "The key and the prompt never go to another address."
+  (with-http-server (other other-requests 200 *claude-reply*)
+    (dolist (status '(301 302 303 307 308))
+      (with-http-server (url requests status "" (format nil "Location: ~A" other))
+        (dolist (client (%both-clients url))
+          (signals llm-error (llm-query client "prompt")))
+        (is (= 2 (length (funcall requests))))))
+    (is (null (funcall other-requests)))))
+
+(test anthropic-request-and-reply
+  (with-http-server (url requests 200 *claude-reply*)
+    (let* ((client (%client-at url #'make-anthropic-client :api-key "k"))
+           (prompt (format nil "caf~C ~C" (code-char #xE9) (code-char #x1F600)))
+           (reply (llm-query client prompt :system-prompt "sys")))
+      (is (string= "Hello" (llm-response-content reply)))
+      (is (equal '(:input-tokens 3 :output-tokens 2) (llm-response-usage reply)))
+      (llm-query client "x" :temperature 0 :max-tokens 5 :model "other")
+      (destructuring-bind (first second) (funcall requests)
+        (is (search "x-api-key: k" first :test #'char-equal))
+        (is (search "\"model\":\"claude-sonnet-5-6\"" first))
+        (is (search "\"max_tokens\":16000" first))
+        (is (search "\"system\":\"sys\"" first))
+        (is (search prompt first))
+        (is (null (search "temperature" first)) "current models refuse a temperature")
+        (is (search "\"temperature\":0" second))
+        (is (search "\"model\":\"other\"" second))))))
+
+(test groq-request-and-reply
+  (with-http-server (url requests 200 "{\"model\":\"m\",\"choices\":[{\"message\":{\"content\":\"Hi\"}}]}")
+    (is (string= "Hi" (llm-response-content
+                       (llm-query (%client-at url #'make-groq-client :api-key "k") "p"))))
+    (is (search "authorization: Bearer k" (first (funcall requests)) :test #'char-equal))
+    (is (null (search "temperature" (first (funcall requests)))))))
+
+(test broken-llm-replies-are-errors
+  "A cut, malformed or empty reply is never a short success."
+  (dolist (body (list "" "{" "<html>" "[]" "{}" "{\"content\":\"text\"}"
+                      "{\"model\":\"m\",\"stop_reason\":\"end_turn\"}"
+                      "{\"content\":{\"type\":\"text\",\"text\":\"x\"}}"
+                      "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"\"}}]}"
+                      (subseq *claude-reply* 0 60)
+                      "{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}]}"))
+    (with-http-server (url requests 200 body)
+      (dolist (client (%both-clients url))
+        (signals llm-error (llm-query client "p"))))))
+
+(test llm-errors-have-their-documented-types
+  (loop for (status type) in '((400 llm-error) (401 llm-authentication-error)
+                               (402 llm-authentication-error) (403 llm-authentication-error)
+                               (408 llm-timeout-error) (429 llm-rate-limit-error)
+                               (500 llm-error) (504 llm-timeout-error) (529 llm-error))
+        do (with-http-server (url requests status "{\"error\":\"key sk-LEAKMARK\"}")
+             (dolist (client (%both-clients url))
+               (let ((condition (nth-value 1 (ignore-errors (llm-query client "p")))))
+                 (is (eq type (type-of condition)) "~A" status)
+                 (is (null (search "LEAKMARK" (princ-to-string condition))))))))
+  (reset-global-rate-limiter)
+  (with-http-server (url requests 400 "{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long\"}")
+    (signals llm-context-length-error
+      (llm-query (%client-at url #'make-anthropic-client :api-key "k") "p"))))
+
+(test llm-clients-do-not-show-their-key
+  (dolist (client (%both-clients "http://127.0.0.1:1/"))
+    (is (string= "sk-LEAKMARK" (llm-client-api-key client)))
+    (is (null (search "LEAKMARK" (with-output-to-string (out)
+                                   (describe client out)
+                                   (prin1 client out)))))
+    (block failed
+      (handler-bind ((error (lambda (e)
+                              (declare (ignore e))
+                              (is (null (search "LEAKMARK"
+                                                (with-output-to-string (out)
+                                                  (uiop:print-backtrace :stream out)))))
+                              (return-from failed))))
+        (llm-query client "p")
+        (fail "Nothing listens on port 1")))))
+
+(test blank-llm-credentials-are-missing
+  (with-stubs ((uiop:getenv (lambda (name) (declare (ignore name)) " "))
+               (load-key-from-file (lambda (name) (declare (ignore name)) nil)))
+    (signals llm-authentication-error (make-anthropic-client :api-key ""))
+    (signals llm-authentication-error (make-groq-client))))
+
+(test the-mock-default-is-announced-once
+  (let ((sw4rm-sdk::*mock-default-warned* nil))
+    (with-stubs ((uiop:getenv (lambda (name) (declare (ignore name)) nil)))
+      (signals warning (create-llm-client))
+      (is (typep (create-llm-client) 'mock-llm-client)))))

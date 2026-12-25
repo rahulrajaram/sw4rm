@@ -5,7 +5,11 @@ defmodule Sw4rm.Envelope do
   Three identifiers track messages:
   1. `message_id` (UUIDv4) - unique per delivery attempt
   2. `correlation_id` (UUIDv4) - groups related operations
-  3. `idempotency_token` - enables exactly-once semantics
+  3. `idempotency_token` - stays the same when an operation is sent again, so that
+     the consumer can recognize it
+
+  To send again, build a new envelope with the same `:idempotency_token` and
+  `:correlation_id` and a `:retry_count` that is one higher.
   """
 
   @type t :: %__MODULE__{}
@@ -52,6 +56,10 @@ defmodule Sw4rm.Envelope do
   Build a new envelope.
 
   Required keys: `:producer_id`, `:message_type`.
+
+  Without `:sequence_number`, each envelope gets a higher number than the ones
+  before it in this run of the program. The numbers start again after a restart;
+  use `Sw4rm.Envelope.SequenceTracker` with `:start` to continue them.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -64,7 +72,10 @@ defmodule Sw4rm.Envelope do
       idempotency_token: Keyword.get(opts, :idempotency_token, ""),
       producer_id: producer_id,
       correlation_id: Keyword.get(opts, :correlation_id, generate_uuid()),
-      sequence_number: Keyword.get(opts, :sequence_number, 1),
+      sequence_number:
+        Keyword.get_lazy(opts, :sequence_number, fn ->
+          System.unique_integer([:positive, :monotonic])
+        end),
       retry_count: Keyword.get(opts, :retry_count, 0),
       message_type: message_type,
       content_type: Keyword.get(opts, :content_type, "application/json"),

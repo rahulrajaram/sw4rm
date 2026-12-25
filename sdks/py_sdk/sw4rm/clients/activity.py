@@ -2,25 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class ActivityClient:
     """Client for ActivityService to append/list artifacts."""
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import activity_pb2, activity_pb2_grpc  # type: ignore
-            self._pb2 = activity_pb2
-            self._stub = activity_pb2_grpc.ActivityServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "activity", "ActivityService", timeout)
 
     def _require(self) -> None:
         if not self._stub:
-            raise RuntimeError(
-                "Protobuf stubs not generated for activity. Run protoc to generate sw4rm/protos/*_pb2.py"
-            )
+            raise RuntimeError(STUBS_MISSING)
 
     def append_artifact(self, negotiation_id: str, kind: str, version: str, content_type: str, content: bytes, created_at: str) -> Any:
         self._require()

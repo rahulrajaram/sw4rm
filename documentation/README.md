@@ -116,7 +116,7 @@ The site supports:
 
 ### Example Formatting
 
-```markdown
+````markdown
 !!! tip "Pro Tip"
     Use code blocks with language specification for syntax highlighting.
 
@@ -129,7 +129,7 @@ The site supports:
     ```bash
     pip install sw4rm-sdk
     ```
-```
+````
 
 ### Adding Pages
 

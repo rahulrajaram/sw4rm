@@ -68,12 +68,14 @@ async function main() {
         correlation_id: msg.correlation_id || undefined,
       });
       try {
-        await router.sendMessage(ack);
-        console.log(`[ack] sent ACK for ${targetId}`);
+        const sent = await router.sendMessage(ack);
+        console.log(`[ack] ACK for ${targetId}: accepted=${sent.accepted} ${sent.reason ?? ''}`);
       } catch (e) {
         console.warn('[ack] failed to send ACK:', e);
+        return; // Not acknowledged, so the router delivers the message again.
       }
     }
+    router.ackStreamItem(AGENT_ID, item).catch(e => console.warn('[ack] delivery not acknowledged:', e.message));
   });
 
   stream.on('reconnecting', (_nextDelay, e) => {

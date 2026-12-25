@@ -38,6 +38,7 @@ Usage:
 
 Environment variables:
     COORDINATION_PORT: gRPC server port (default: 50060)
+    REFERENCE_BIND_HOST: address to listen on (default: 127.0.0.1)
     COORDINATION_WORKERS: Worker threads for calls that do not wait (default: 10)
     COORDINATION_MAX_WAITERS: WaitForDecision calls that may wait at once
         (default: 200); each has a thread of its own
@@ -57,6 +58,7 @@ import grpc
 # Add parent directories to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hive"))
 
 from sw4rm.protos import (
     handoff_pb2_grpc,
@@ -70,6 +72,9 @@ from coordination.negotiation_room_service import (
     DEFAULT_MAX_WAITERS,
     NegotiationRoomServiceImpl,
 )
+
+from reference_auth_middleware import build_access_interceptors, restricted_caller
+from service_runtime import SERVER_OPTIONS, listen, run
 
 # Configure logging
 logging.basicConfig(
@@ -118,7 +123,7 @@ class CoordinationServer:
         self._shutdown_event = threading.Event()
 
         # Initialize services
-        self.handoff_service = HandoffServiceImpl()
+        self.handoff_service = HandoffServiceImpl(caller=restricted_caller)
         self.workflow_service = WorkflowServiceImpl()
         self.negotiation_room_service = NegotiationRoomServiceImpl(max_waiters=max_waiters)
 
@@ -135,7 +140,9 @@ class CoordinationServer:
             futures.ThreadPoolExecutor(
                 max_workers=self.max_workers + self.negotiation_room_service.max_waiters
             ),
+            interceptors=build_access_interceptors(),
             options=[
+                *SERVER_OPTIONS,
                 ('grpc.max_send_message_length', 50 * 1024 * 1024),
                 ('grpc.max_receive_message_length', 50 * 1024 * 1024),
             ]
@@ -155,13 +162,9 @@ class CoordinationServer:
             self._server
         )
 
-        # Bind to port
-        self.port = self._server.add_insecure_port(f"0.0.0.0:{self.port}")
-        address = f"0.0.0.0:{self.port}"
-
-        # Start server
+        self.port = listen(self._server, self.port, "COORDINATION_PORT")
         self._server.start()
-        logger.info(f"Coordination server started on {address}")
+        logger.info("Coordination server started")
         logger.info("Services registered:")
         logger.info("  - HandoffService")
         logger.info("  - WorkflowService")
@@ -220,6 +223,7 @@ Examples:
 
 Environment Variables:
   COORDINATION_PORT    Port number (default: 50060)
+  REFERENCE_BIND_HOST  Address to listen on (default: 127.0.0.1)
   COORDINATION_WORKERS Worker threads for calls that do not wait (default: 10)
   COORDINATION_MAX_WAITERS WaitForDecision calls that may wait at once (default: 200)
         """
@@ -228,21 +232,21 @@ Environment Variables:
     parser.add_argument(
         "--port", "-p",
         type=int,
-        default=int(os.getenv("COORDINATION_PORT", str(DEFAULT_PORT))),
+        default=os.getenv("COORDINATION_PORT") or DEFAULT_PORT,
         help=f"Port to listen on (default: {DEFAULT_PORT})"
     )
 
     parser.add_argument(
         "--workers", "-w",
         type=int,
-        default=int(os.getenv("COORDINATION_WORKERS", str(DEFAULT_WORKERS))),
+        default=os.getenv("COORDINATION_WORKERS") or DEFAULT_WORKERS,
         help=f"Worker threads for calls that do not wait (default: {DEFAULT_WORKERS})"
     )
 
     parser.add_argument(
         "--max-waiters",
         type=int,
-        default=int(os.getenv("COORDINATION_MAX_WAITERS", str(DEFAULT_MAX_WAITERS))),
+        default=os.getenv("COORDINATION_MAX_WAITERS") or DEFAULT_MAX_WAITERS,
         help=f"WaitForDecision calls that may wait at once (default: {DEFAULT_MAX_WAITERS})"
     )
 
@@ -277,15 +281,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    try:
-        server.start()
-        server.wait_for_termination()
-    except Exception as e:
-        logger.error(f"Server error: {e}")
-        return 1
-
+    server.start()
+    server.wait_for_termination()
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run(main))

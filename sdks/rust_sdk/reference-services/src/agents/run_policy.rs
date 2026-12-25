@@ -5,6 +5,7 @@
 //! an allowlist, never a shell string, and an LLM failure never runs the
 //! unconfirmed suggestion.
 
+use super::claude_cli::llm_disabled;
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io;
@@ -55,13 +56,16 @@ fn arg_is_safe(arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// npm may only run the project's own scripts: `exec` and `x` run any package.
+/// npm may only run the project's own scripts: `exec` and `x` run any package, and its
+/// options can name another project or shell. Options after `--` are for the script.
 fn npm_command_is_allowed(args: &[String]) -> bool {
-    match args.first().map(String::as_str) {
-        Some("start" | "test") => true,
-        Some("run") => args.get(1).is_some_and(|script| !script.starts_with('-')),
-        _ => false,
-    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let rest = match args.as_slice() {
+        ["start" | "test", rest @ ..] => rest,
+        ["run", script, rest @ ..] if !script.starts_with('-') => rest,
+        _ => return false,
+    };
+    rest.first().is_none_or(|separator| *separator == "--")
 }
 
 /// Validate a full argv. Returns the validated argv or an explanation.
@@ -84,10 +88,37 @@ pub fn validate_run_argv(argv: &[String]) -> Result<Vec<String>, String> {
     }
     if interpreter == "npm" && !npm_command_is_allowed(&argv[1..]) {
         return Err(
-            "npm is allowed only as \"npm start\", \"npm test\" or \"npm run <script>\"".into(),
+            "npm is allowed only as \"npm start\", \"npm test\" or \"npm run <script>\", with \
+             \"--\" before other arguments"
+                .into(),
         );
     }
+    // Options such as -c, -m or --require run code that is in no file here.
+    let has_file = argv.get(1).is_some_and(|file| !file.starts_with('-'));
+    if interpreter != "npm" && !has_file {
+        return Err(format!("{interpreter} must be followed by the file to run"));
+    }
     Ok(argv.to_vec())
+}
+
+/// Check that what a valid command runs is a file inside `app_dir`.
+fn check_workspace(argv: &[String], app_dir: &Path) -> Result<(), String> {
+    // Without a package.json here, npm would use one of a parent directory.
+    let file = match argv[0].as_str() {
+        "npm" => "package.json",
+        _ => argv[1].as_str(),
+    };
+    let real = app_dir
+        .canonicalize()
+        .and_then(|app| Ok((app.join(file).canonicalize()?, app)));
+    match real {
+        Err(_) => Err(format!("{file:?} is not in the workspace")),
+        Ok((file_path, app)) if !file_path.starts_with(&app) => {
+            Err(format!("{file:?} leads outside the workspace"))
+        }
+        Ok((file_path, _)) if !file_path.is_file() => Err(format!("{file:?} is not a file")),
+        Ok(_) => Ok(()),
+    }
 }
 
 /// Parse a legacy single-string command strictly. Shell compounds are
@@ -122,6 +153,7 @@ pub fn run_allowed() -> bool {
 fn resolve_run_stage(
     params: &Value,
     allowed: bool,
+    llm_allowed: bool,
     confirm_cmd: impl FnOnce(&str) -> Option<String>,
 ) -> Result<Vec<String>, Value> {
     if !allowed {
@@ -142,6 +174,9 @@ fn resolve_run_stage(
     if suggested.trim().is_empty() {
         return Err(json!({"error": "no_run_command"}));
     }
+    if !llm_allowed {
+        return Err(llm_disabled());
+    }
     let confirmed = confirm_cmd(suggested)
         .ok_or_else(|| json!({"error": "llm_confirmation_unavailable", "cmd": suggested}))?;
     validate_run_cmd_string(&confirmed).map_err(|e| json!({"error": e, "cmd": confirmed}))
@@ -158,6 +193,7 @@ fn start_service(argv: &[String], app_dir: &Path, service_dir: &Path) -> io::Res
     let child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(app_dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
         .spawn()?;
@@ -170,6 +206,7 @@ pub fn execute_run_stage(
     agent: &str,
     params: &Value,
     allowed: bool,
+    llm_allowed: bool,
     app_dir: &Path,
     service_dir: &Path,
     run_claude: impl FnOnce(&str) -> Value,
@@ -185,7 +222,11 @@ pub fn execute_run_stage(
         let answer = run_claude(&prompt);
         answer.get("run_cmd")?.as_str().map(String::from)
     };
-    let (status, info) = match resolve_run_stage(params, allowed, confirm_cmd) {
+    let resolved = resolve_run_stage(params, allowed, llm_allowed, confirm_cmd).and_then(|argv| {
+        check_workspace(&argv, app_dir).map_err(|error| json!({"error": error}))?;
+        Ok(argv)
+    });
+    let (status, info) = match resolved {
         Err(info) => ("error", info),
         Ok(argv) => {
             let mut info = json!({"cmd": argv.join(" "), "argv": argv});
@@ -229,7 +270,7 @@ mod tests {
 
     #[test]
     fn only_local_paths_and_known_programs_are_accepted() {
-        for accepted in ["server.py", "--directory=frontend", "a..b", "x=1"] {
+        for accepted in ["server.py", "a..b", "x=1"] {
             validate_run_argv(&argv(&["python3", accepted])).unwrap();
         }
         for rejected in [
@@ -255,26 +296,44 @@ mod tests {
     }
 
     #[test]
-    fn flags_cannot_carry_outside_paths() {
+    fn an_interpreter_runs_a_file_without_options() {
         for rejected in [
-            "-d/etc",
-            "-d../x",
-            "-d..",
-            "-da/../../x",
-            "--directory=/etc",
-            "--directory=../x",
+            "python3",
+            "python3 -m http.server",
+            "python3 -c pass",
+            "python3 -",
+            "python3 -i server.py",
+            "node -e 1",
+            "node --require x.js y.js",
+            "node -p 1",
         ] {
-            let command = argv(&["python3", "-m", "http.server", rejected]);
+            assert!(validate_run_cmd_string(rejected).is_err(), "{rejected}");
+        }
+        for rejected in ["-d/etc", "-d../x", "-da/../../x", "--directory=/etc"] {
+            let command = argv(&["python3", "server.py", rejected]);
             assert!(validate_run_argv(&command).is_err(), "{rejected}");
         }
-        for accepted in [
-            "python3 -m http.server 5173",
-            "python3 -m http.server -dfrontend/dist",
-            "python3 -m http.server --directory frontend/dist",
-            "python3 -m http.server --directory=frontend/dist",
-        ] {
+        for accepted in ["python3 backend/server.py", "python3 server.py -d dist", "node a.js"] {
             validate_run_cmd_string(accepted).unwrap();
         }
+    }
+
+    #[test]
+    fn only_files_inside_the_workspace_run() {
+        let dir = std::env::temp_dir().join(format!("sw4rm-run-{}", uuid::Uuid::new_v4()));
+        let app = dir.join("app");
+        fs::create_dir_all(app.join("folder")).unwrap();
+        fs::write(dir.join("outside.py"), "").unwrap();
+        fs::write(app.join("inside.py"), "").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside.py"), app.join("link.py")).unwrap();
+        let check = |args: &[&str]| check_workspace(&argv(args), &app);
+        let inside = check(&["python3", "inside.py"]);
+        let outside = ["link.py", "folder", "missing.py"].map(|file| check(&["python3", file]));
+        let project = check(&["npm", "start"]);
+        fs::remove_dir_all(&dir).unwrap();
+        inside.unwrap();
+        assert!(outside.iter().all(Result::is_err), "{outside:?}");
+        assert!(project.is_err());
     }
 
     #[test]
@@ -296,6 +355,8 @@ mod tests {
             "npm run --silent dev",
             "npm --yes exec cowsay",
             "npm --silent start",
+            "npm start --prefix x",
+            "npm run dev --script-shell=x",
         ] {
             assert!(validate_run_cmd_string(rejected).is_err(), "{rejected}");
         }
@@ -308,7 +369,7 @@ mod tests {
             json!({"confirm": true, "cmd": "python3 server.py"}),
             json!({"confirm": true, "cmd_argv": ["python3", "server.py"]}),
         ] {
-            let report = execute_run_stage("backend", &params, false, missing, missing, |_| {
+            let report = execute_run_stage("backend", &params, false, true, missing, missing, |_| {
                 panic!("the LLM must not be asked")
             });
             assert_eq!(report["status"], "error");
@@ -327,7 +388,7 @@ mod tests {
             (json!({"confirm": true}), "no_run_command"),
             (json!({"confirm": true, "cmd": "  "}), "no_run_command"),
         ] {
-            assert_eq!(error_of(resolve_run_stage(&params, true, no_llm)), error);
+            assert_eq!(error_of(resolve_run_stage(&params, true, true, no_llm)), error);
         }
     }
 
@@ -335,13 +396,15 @@ mod tests {
     fn only_the_confirmed_command_is_used_and_it_is_validated() {
         let params = json!({"confirm": true, "cmd": "python3 suggested.py"});
         let resolve =
-            |answer: Option<&str>| resolve_run_stage(&params, true, |_| answer.map(String::from));
+            |answer: Option<&str>| resolve_run_stage(&params, true, true, |_| answer.map(String::from));
         assert_eq!(
             resolve(Some("python3 b.py")).unwrap(),
             argv(&["python3", "b.py"])
         );
         assert_eq!(error_of(resolve(None)), "llm_confirmation_unavailable");
         assert!(resolve(Some("bash b.sh")).is_err());
+        let refused = resolve_run_stage(&params, true, false, no_llm);
+        assert_eq!(error_of(refused), "llm_disabled");
     }
 
     #[test]

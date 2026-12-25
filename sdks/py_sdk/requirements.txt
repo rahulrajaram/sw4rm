@@ -2,11 +2,13 @@
 # These match pyproject.toml and are sufficient to run the examples
 # without needing to regenerate protobuf stubs.
 
-protobuf>=4.23,<5
+protobuf>=4.23,<7; python_version < "3.14"
+protobuf>=5.27.5,<7; python_version >= "3.14"
 grpcio>=1.56,<2
 googleapis-common-protos>=1.60,<2
 
 # Optional — only needed if you want to (re)generate protobuf stubs locally.
 # Including this here ensures a single `pip install -r requirements.txt`
 # equips both runtime and dev flows without extra steps.
-grpcio-tools>=1.56,<2
+grpcio-tools>=1.62,<1.63; python_version < "3.13"
+grpcio-tools>=1.66.2,<2; python_version >= "3.13"

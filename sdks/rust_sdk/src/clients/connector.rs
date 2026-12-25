@@ -2,34 +2,29 @@ use crate::proto::sw4rm::connector::connector_service_client::ConnectorServiceCl
 use crate::proto::sw4rm::connector::{
     DescribeToolsRequest, ProviderRegisterRequest, ToolDescriptor as ProtoToolDescriptor,
 };
-use crate::{Error, Result};
+use crate::transport::{self, refused, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 use std::time::Duration;
-use tonic::transport::{Channel, Endpoint};
 
 /// Client for interacting with the SW4RM Connector service
 #[derive(Debug, Clone)]
 pub struct ConnectorClient {
-    client: ConnectorServiceClient<Channel>,
-    timeout: Duration,
+    client: ConnectorServiceClient<Connection>,
 }
 
 impl ConnectorClient {
-    /// Create a new connector client with default 30 second timeout
+    /// Connect to the connector service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        Self::with_timeout(endpoint, Duration::from_secs(30)).await
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
     }
 
-    /// Create a new connector client with custom timeout
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
     pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .timeout(timeout)
-            .connect()
-            .await?;
-
+        let connection = transport::connect("connector", endpoint, timeout).await?;
         Ok(Self {
-            client: ConnectorServiceClient::new(channel),
-            timeout,
+            client: ConnectorServiceClient::new(connection),
         })
     }
 
@@ -53,22 +48,24 @@ impl ConnectorClient {
             })
             .collect();
 
-        let mut request = tonic::Request::new(ProviderRegisterRequest {
+        let request = tonic::Request::new(ProviderRegisterRequest {
             provider_id: provider_id.to_string(),
             tools: proto_tools,
         });
-        request.set_timeout(self.timeout);
 
-        self.client.register_provider(request).await?;
+        let response = self.client.register_provider(request).await?.into_inner();
+        if !response.ok {
+            let what = format!("the connector service refused provider {provider_id:?}");
+            return Err(refused(&what, &response.reason));
+        }
         Ok(())
     }
 
     /// Describe available tools from a provider
     pub async fn describe_tools(&mut self, provider_id: &str) -> Result<Vec<ToolDescriptor>> {
-        let mut request = tonic::Request::new(DescribeToolsRequest {
+        let request = tonic::Request::new(DescribeToolsRequest {
             provider_id: provider_id.to_string(),
         });
-        request.set_timeout(self.timeout);
 
         let response = self.client.describe_tools(request).await?;
         let tools = response

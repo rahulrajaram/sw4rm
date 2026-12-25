@@ -22,6 +22,7 @@ enum TaskState {
   FAILED = 5;
   CANCELED = 6;
   AUTH_REQUIRED = 7;
+  REJECTED = 8;
 }
 
 enum Role {

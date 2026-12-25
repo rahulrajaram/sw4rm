@@ -1,107 +1,92 @@
 #!/usr/bin/env python3
+"""Release every SDK, one tag at a time, in the order of RELEASES.md.
+
+With --push, each tag is pushed only after the workflow of the tag before it
+has succeeded. A failure stops the release. Run the command again to continue:
+tags that are already published are checked, not pushed again. Reading workflow
+results needs the GitHub CLI, `gh`. Without --push, it only checks that the
+release could start.
+"""
+from __future__ import annotations
+
 import argparse
+import json
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
-import json
-import re
+import time
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release import ROOT, ReleaseError, ensure_tag, preflight  # noqa: E402
 
-SPEC_FILE = ROOT / "documentation/protocol/spec.md"
-PYPROJECT = ROOT / "pyproject.toml"
-PKG_JSON = ROOT / "sdks/js_sdk/package.json"
-CARGO = ROOT / "sdks/rust_sdk/Cargo.toml"
-
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-
-
-def die(msg: str):
-    print(msg, file=sys.stderr)
-    sys.exit(1)
+# GitHub starts no workflow when more than three tags arrive in one push, so
+# the tags must never be pushed together.
+WORKFLOWS = {
+    "py": "release-python.yml",
+    "npm": "release-npm.yml",
+    "rs": "release-rust.yml",
+    "ex": "release-elixir.yml",
+    "cl": "release-notes.yml",
+}
 
 
-def read_spec_version() -> str:
-    text = SPEC_FILE.read_text(encoding="utf-8")
-    for line in text.splitlines():
-        m = re.match(r"^Version:\s*([0-9]+\.[0-9]+\.[0-9]+)", line.strip())
-        if m:
-            return m.group(1)
-    die("Could not find spec version in spec.md")
+def latest_run(root: Path, workflow: str, tag: str) -> dict | None:
+    result = subprocess.run(
+        ["gh", "run", "list", "--workflow", workflow, "--branch", tag, "--limit", "1",
+         "--json", "status,conclusion,url"], cwd=root, text=True, capture_output=True)
+    if result.returncode:
+        raise ReleaseError(f"Cannot read the {workflow} result: {result.stderr.strip()}")
+    runs = json.loads(result.stdout)
+    return runs[0] if runs else None
 
 
-def read_py_version() -> str:
-    text = PYPROJECT.read_text(encoding="utf-8")
-    in_project = False
-    for line in text.splitlines():
-        if line.strip().startswith("[project]"):
-            in_project = True
-            continue
-        if in_project and line.strip().startswith("["):
-            in_project = False
-        if in_project:
-            m = re.match(r"version\s*=\s*\"([^\"]+)\"", line.strip())
-            if m:
-                return m.group(1)
-    die("Could not find Python version in pyproject.toml")
+def wait_for_success(root: Path, workflow: str, tag: str, timeout: float, interval: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        run = latest_run(root, workflow, tag)
+        if run and run["status"] == "completed":
+            if run["conclusion"] != "success":
+                raise ReleaseError(f"{tag}: {workflow} ended with {run['conclusion']}: {run['url']}\n"
+                                   "No further tag was pushed. See 'If a release stops half-way' in RELEASES.md")
+            print(f"{tag}: {workflow} succeeded")
+            return
+        if time.monotonic() >= deadline:
+            raise ReleaseError(f"{tag}: {workflow} has not finished"
+                               f" ({run['url'] if run else 'no run found'}). Run this command again later")
+        time.sleep(interval)
 
 
-def read_js_version() -> str:
-    return json.loads(PKG_JSON.read_text(encoding="utf-8"))["version"]
+def release_all(root: Path, version: str, push: bool, timeout: float, interval: float) -> None:
+    preflight(root, version)
+    if not push:
+        print("Ready to release, in this order: "
+              + ", ".join(f"{sdk}-v{version}" for sdk in WORKFLOWS))
+        return
+    try:
+        subprocess.run(["gh", "--version"], check=True, stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ReleaseError("--push needs the GitHub CLI, gh, to check each workflow. Without it, "
+                           "push one tag at a time with scripts/release.py") from error
+    for sdk, workflow in WORKFLOWS.items():
+        tag = f"{sdk}-v{version}"
+        ensure_tag(root, tag, push=True)
+        wait_for_success(root, workflow, tag, timeout, interval)
 
 
-def read_rs_version() -> str:
-    text = CARGO.read_text(encoding="utf-8")
-    in_pkg = False
-    for line in text.splitlines():
-        if line.strip().startswith("[package]"):
-            in_pkg = True
-            continue
-        if in_pkg and line.strip().startswith("["):
-            in_pkg = False
-        if in_pkg:
-            m = re.match(r"version\s*=\s*\"([^\"]+)\"", line.strip())
-            if m:
-                return m.group(1)
-    die("Could not find Rust version in Cargo.toml")
-
-
-def ensure_versions_equal(expected: str):
-    from release_contract import inventory, version_errors
-    rows = inventory(lambda path: (ROOT / path).read_text())
-    errors = version_errors(rows)
-    if errors or rows[0][1] != expected:
-        die(f"Version mismatch: expected={expected}; {errors or rows}")
-
-
-def create_tag(tag: str):
-    subprocess.run(["git", "tag", tag], check=True)
-    print(f"Created tag {tag}")
-
-
-def push_tags(tags):
-    subprocess.run(["git", "push", "origin", *tags], check=True)
-    print(f"Pushed tags: {' '.join(tags)}")
-
-
-def main():
-    ap = argparse.ArgumentParser(description="Create release tags for all SDKs")
-    ap.add_argument("version", help="SemVer X.Y.Z")
-    ap.add_argument("--push", action="store_true", help="Push the created tags to origin")
-    args = ap.parse_args()
-
-    if not SEMVER_RE.match(args.version):
-        die("Version must be SemVer X.Y.Z")
-
-    ensure_versions_equal(args.version)
-
-    tags = [f"{prefix}-v{args.version}" for prefix in ("py", "npm", "rs", "ex", "cl")]
-    for t in tags:
-        create_tag(t)
-    if args.push:
-        push_tags(tags)
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version", help="SemVer X.Y.Z")
+    parser.add_argument("--push", action="store_true", help="push the tags, which publishes the SDKs")
+    parser.add_argument("--timeout", type=float, default=3600, help="seconds to wait for each workflow")
+    parser.add_argument("--interval", type=float, default=15, help="seconds between checks")
+    args = parser.parse_args()
+    try:
+        release_all(ROOT, args.version, args.push, args.timeout, args.interval)
+    except ReleaseError as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
-
+    raise SystemExit(main())

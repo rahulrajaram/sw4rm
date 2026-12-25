@@ -126,7 +126,7 @@ export {
   type EnvelopeRecord,
   ActivityBufferLoadError,
   PersistentActivityBuffer,
-  // Skip PersistenceBackend, JSONFilePersistence — canonical versions exported from persistence/persistence.js
+  // Skip PersistenceBackend, JSONFilePersistence — persistence/persistence.js exports other types with these names
 } from './persistentActivityBuffer.js';
 
 // Secrets (experimental)

@@ -668,7 +668,7 @@ The following proto files define the SW4RM protocol services and messages:
 | `registry.proto` | `sw4rm.registry` | Agent registration and capability discovery |
 | `router.proto` | `sw4rm.router` | Message routing service |
 | `scheduler.proto` | `sw4rm.scheduler` | Task scheduling and execution control |
-| `scheduler_policy.proto` | `sw4rm.scheduler_policy` | Scheduling policy configuration |
+| `scheduler_policy.proto` | `sw4rm.scheduler` | Scheduling policy configuration |
 | `worktree.proto` | `sw4rm.worktree` | Repository worktree binding |
 | `tool.proto` | `sw4rm.tool` | MCP-compatible tool invocation |
 | `hitl.proto` | `sw4rm.hitl` | Human-in-the-loop escalation |
@@ -1522,7 +1522,7 @@ sequenceDiagram
     C1->>NR: SubmitVote(score=8, confidence=0.9, passed=true)
     C2->>NR: SubmitVote(score=6, confidence=0.7, passed=true)
     CO->>NR: aggregate votes
-    Note over CO: weighted_mean=7.2, std_dev=1.0
+    Note over CO: weighted_mean=7.125, std_dev=1.0
     alt Auto-Approve (meets thresholds)
         CO->>NR: NegotiationDecision(APPROVED)
     else High Disagreement

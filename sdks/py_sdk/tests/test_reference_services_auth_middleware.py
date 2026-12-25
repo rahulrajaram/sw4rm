@@ -292,3 +292,59 @@ def test_tracing_interceptor_wraps_handler_with_request_scope() -> None:
 def test_build_auth_interceptors_includes_reference_tracing() -> None:
     interceptors = build_auth_interceptors(service_name="router")
     assert any(interceptor.__class__.__name__ == "ReferenceTracingInterceptor" for interceptor in interceptors)
+
+
+def _token(**claims) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    def encode(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+    signed = f"{encode(json.dumps({'alg': 'HS256'}).encode())}.{encode(json.dumps(claims).encode())}"
+    return f"{signed}.{encode(hmac.new(b'secret', signed.encode(), hashlib.sha256).digest())}"
+
+
+@pytest.mark.parametrize("claims", [
+    {"sub": "a"}, {"sub": "a", "exp": None}, {"sub": "a", "exp": "never"}, {"sub": "a", "exp": float("inf")},
+])
+def test_a_token_needs_an_expiration(claims) -> None:
+    metadata = [("authorization", f"Bearer {_token(**claims)}")]
+    assert extract_subject_from_metadata(metadata, "secret") is None
+
+
+def test_the_secret_is_not_in_the_text_of_the_policy() -> None:
+    assert "s3cr3t" not in repr(ReferenceAuthPolicy.with_defaults(secret="s3cr3t"))
+
+
+@pytest.mark.parametrize("policy, message", [
+    ("[]", "must contain a JSON object"),
+    ("{", "cannot read"),
+    ('{"method_permission": {}}', "unknown setting 'method_permission'"),
+    ('{"method_permissions": {"SendMessage": "a"}}', "'method_permissions' must be"),
+    ('{"self_bound_methods": "SendMessage"}', "'self_bound_methods' must be"),
+])
+def test_a_bad_policy_file_stops_the_start(monkeypatch, tmp_path, policy, message) -> None:
+    path = tmp_path / "policy.json"
+    path.write_text(policy)
+    monkeypatch.setenv("REFERENCE_AUTH_ENABLED", "1")
+    monkeypatch.setenv("REFERENCE_AUTH_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("REFERENCE_AUTH_POLICY_PATH", str(path))
+    with pytest.raises(ValueError, match=message):
+        ReferenceAuthPolicy.from_environment()
+
+
+def test_agent_permissions_allow_a_method_for_one_agent(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "policy.json"
+    path.write_text('{"agent_permissions": {"operator": ["ShutdownAgent"], "root": ["*"]}}')
+    monkeypatch.setenv("REFERENCE_AUTH_ENABLED", "1")
+    monkeypatch.setenv("REFERENCE_AUTH_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("REFERENCE_AUTH_POLICY_PATH", str(path))
+    policy = ReferenceAuthPolicy.from_environment()
+    request = scheduler_pb2.ShutdownAgentRequest(agent_id="worker")
+    assert policy.authorize("ShutdownAgent", "operator", request)
+    assert policy.authorize("ShutdownAgent", "root", request)
+    assert not policy.authorize("ShutdownAgent", "worker", request)
+    assert not policy.authorize("RequestPreemption", "operator", request)

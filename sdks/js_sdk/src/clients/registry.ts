@@ -1,5 +1,6 @@
 import * as grpc from '@grpc/grpc-js';
 import { BaseClient, ClientOptions } from '../internal/baseClient.js';
+import { requireId } from '../internal/requireId.js';
 
 type RegistryServiceClient = grpc.Client & {
   RegisterAgent(req: { agent: AgentDescriptor }, meta: grpc.Metadata, opts: grpc.CallOptions, cb: (err: grpc.ServiceError | null, res: { accepted: boolean; reason?: string }) => void): void;
@@ -26,6 +27,7 @@ export class RegistryClient extends BaseClient {
   }
 
   async registerAgent(agent: AgentDescriptor): Promise<{ accepted: boolean; reason?: string }> {
+    requireId('agent_id', agent.agent_id);
     const meta = this.metadata();
     const opts: grpc.CallOptions = { deadline: this.deadlineFromNow() };
     return this.withRetryUnary(() => new Promise((resolve, reject) => {

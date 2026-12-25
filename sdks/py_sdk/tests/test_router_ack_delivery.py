@@ -86,6 +86,9 @@ class _FakeStreamContext:
     def add_callback(self, callback):
         return True
 
+    def send_initial_metadata(self, metadata):
+        pass
+
 
 def _drain_stream(router, agent_id: str, count: int = 1, timeout: float = 3.0):
     """Pull up to `count` items from StreamIncoming without acking."""
@@ -390,6 +393,7 @@ def test_explicit_queue_limit_beats_the_configuration(tmp_path: Path, monkeypatc
 
 def test_recent_messages_are_the_newest_in_order_after_restart(tmp_path: Path) -> None:
     router = _make_router(tmp_path)
+    _register_consumer(router, "consumer-1")
     _send(router, "m-1", "m-2", "m-3")
     restarted = _make_router(tmp_path)
     assert [m["message_id"] for m in restarted.get_recent_messages(2)] == ["m-2", "m-3"]

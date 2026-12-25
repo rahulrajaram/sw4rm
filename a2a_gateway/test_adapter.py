@@ -1,11 +1,15 @@
 """Tests for A2A-to-SW4RM adapter."""
+import base64
 import json
 import os
+import sqlite3
+from pathlib import Path
 
 import grpc
 import pytest
 from unittest.mock import MagicMock
 
+import sw4rm
 from sw4rm.clients.router import RouterClient
 from sw4rm.clients.scheduler import SchedulerClient
 from sw4rm.protos import common_pb2, router_pb2, scheduler_pb2
@@ -16,6 +20,7 @@ from a2a_gateway.adapter import (
     SqliteTaskStore,
     TaskState,
     TaskStore,
+    TaskStoreFull,
     a2a_message_to_sw4rm_envelope,
     sw4rm_envelope_to_a2a_message,
     sw4rm_agent_state_to_a2a_task_state,
@@ -61,7 +66,10 @@ class TestAgentCard:
 
         assert card["name"] == "Code Writer Agent"
         assert card["description"] == "Writes Python code"
-        assert card["protocolVersion"] == "0.3"
+        assert card["version"] == sw4rm.__version__
+        # Nothing that no test proves may be claimed.
+        assert "protocolVersion" not in card
+        assert not any(card["capabilities"].values())
         assert card["capabilities"]["streaming"] is False
         assert len(card["skills"]) == 2
         assert card["skills"][0]["tags"] == ["code-generation"]
@@ -185,8 +193,14 @@ class TestMessageTranslation:
 
         assert message["role"] == "agent"
         assert len(message["parts"]) == 1
-        # Binary content should be wrapped as file part
-        assert "file" in message["parts"][0]
+        # Binary content should be wrapped as file part, readable from JSON
+        content = json.loads(json.dumps(message))["parts"][0]["file"]["bytes"]
+        assert base64.b64decode(content) == envelope["payload"]
+
+    @pytest.mark.parametrize("payload", [b"[1]", b"text", b"3", b'{"parts": "x"}', b'{"parts": [1]}'])
+    def test_envelope_to_message_other_text(self, payload):
+        message = sw4rm_envelope_to_a2a_message({"payload": payload})
+        assert message["parts"] == [{"text": {"text": payload.decode()}}]
 
 
 class TestTaskStore:
@@ -238,6 +252,39 @@ class TestTaskStore:
         assert len(ctx1_tasks) == 2
 
 
+    def test_a_full_store_drops_the_oldest_finished_task_only(self):
+        store = TaskStore(max_tasks=3)
+        running, first, second = (store.create_task("a", {}) for _ in range(3))
+        with pytest.raises(TaskStoreFull):
+            store.create_task("a", {})
+        for task in (first, second):
+            store.update_state(task["id"], TaskState.COMPLETED)
+        added = store.create_task("a", {})
+        assert [t["id"] for t in store.list_tasks()] == [running["id"], second["id"], added["id"]]
+
+    def test_the_store_is_bounded_in_bytes(self):
+        store = TaskStore(max_bytes=100_000)
+        for _ in range(100):
+            task = store.create_task("a", {"parts": [{"text": {"text": "x" * 5000}}]})
+            store.add_artifact(task["id"], {"parts": "y" * 5000})
+            store.update_state(task["id"], TaskState.COMPLETED)
+        assert len(store.list_tasks()) > 1
+        used = sum(len(json.dumps(t)) for t in store.list_tasks())
+        assert store._bytes == used <= 101_000  # A state change always fits.
+        with pytest.raises(TaskStoreFull):
+            store.add_artifact(task["id"], {"parts": "z" * 100_000})
+
+
+    def test_a_change_that_fails_drops_no_finished_task(self):
+        store = TaskStore(max_bytes=2000)
+        task = store.create_task("a", {})
+        store.update_state(task["id"], TaskState.COMPLETED)
+        with pytest.raises(TaskStoreFull):
+            store.create_task("a", {"parts": "x" * 5000})
+        assert store.add_artifact("unknown", {"parts": "x" * 1900}) is None
+        assert store.get_task(task["id"])
+
+
 class TestStateMapping:
     """Tests for SW4RM AgentState → A2A TaskState mapping."""
 
@@ -274,7 +321,7 @@ class TestAdapter:
         task = adapter.send_message(message, target_agent_id="agent-1")
 
         assert task["id"]
-        assert task["status"]["state"] == TaskState.WORKING
+        assert task["status"]["state"] == TaskState.SUBMITTED
         assert len(router._stub.requests) == 1
 
     def test_send_message_rejected_by_the_router_fails(self):
@@ -314,8 +361,10 @@ class TestAdapter:
         message = {"role": "user", "parts": []}
         task = adapter.send_message(message, target_agent_id="agent-1")
 
-        canceled = adapter.cancel_task(task["id"])
-        assert canceled["status"]["state"] == TaskState.CANCELED
+        # Only the agent knows whether it stopped.
+        asked = adapter.cancel_task(task["id"])
+        assert asked["status"]["state"] == TaskState.SUBMITTED
+        assert "has not confirmed" in json.dumps(asked["status"]["message"])
         submitted, preempted = scheduler._stub.requests
         assert (submitted.agent_id, submitted.task_id) == ("agent-1", task["id"])
         assert (preempted.agent_id, preempted.task_id) == ("agent-1", task["id"])
@@ -325,7 +374,7 @@ class TestAdapter:
         task = adapter.send_message({"parts": []}, target_agent_id="agent-1")
 
         result = adapter.cancel_task(task["id"])
-        assert result["status"]["state"] == TaskState.WORKING
+        assert result["status"]["state"] == TaskState.SUBMITTED
         assert "Cancel failed" in json.dumps(result["status"]["message"])
 
     def test_cancel_leaves_a_finished_task_alone(self):
@@ -352,6 +401,25 @@ class TestSqliteTaskStore:
     def _make_store(self, tmp_path):
         db_path = os.path.join(tmp_path, "test_tasks.db")
         return SqliteTaskStore(db_path=db_path), db_path
+
+    def test_a_new_file_is_private(self, tmp_path):
+        _, path = self._make_store(tmp_path)
+        assert os.stat(path).st_mode & 0o777 == 0o600
+
+    @pytest.mark.parametrize("damage", ["corrupt", "read-only"])
+    def test_a_message_that_cannot_be_stored_is_not_sent(self, tmp_path, damage):
+        store, path = self._make_store(tmp_path)
+        router = _router()
+        adapter = A2AToSW4RMAdapter(router_client=router, task_store=store)
+        if damage == "corrupt":
+            Path(path).write_bytes(b"not a database" * 100)
+        else:
+            store._connect = lambda: sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        with pytest.raises(sqlite3.Error):
+            adapter.send_message({"parts": []}, target_agent_id="agent-1")
+        assert router._stub.requests == []
+        if damage == "corrupt":
+            assert Path(path).read_bytes().startswith(b"not a database")
 
     def test_create_and_get(self, tmp_path):
         store, _ = self._make_store(tmp_path)
@@ -481,7 +549,8 @@ class TestJSONRPC:
 
         result = _dispatch(adapter, "CancelTask", {"task_id": task["id"]})
         assert "task" in result
-        assert result["task"]["status"]["state"] == TaskState.CANCELED
+        assert result["task"]["status"]["state"] == TaskState.SUBMITTED
+        assert "no scheduler" in json.dumps(result["task"]["status"]["message"])
 
     def test_method_not_found(self):
         adapter = self._make_adapter()

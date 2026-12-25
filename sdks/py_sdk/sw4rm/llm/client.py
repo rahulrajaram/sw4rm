@@ -9,6 +9,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
+#: Thinking counts toward the limit, so a low one can leave no room for text.
+_DEFAULT_MAX_TOKENS = 16000
+
 
 @dataclass
 class LLMResponse:
@@ -60,8 +63,8 @@ class LLMClient(ABC):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> LLMResponse:
         """Send a query to the LLM and get a complete response.
@@ -69,8 +72,9 @@ class LLMClient(ABC):
         Args:
             prompt: The user prompt/query to send.
             system_prompt: Optional system prompt for context.
-            max_tokens: Maximum tokens to generate.
-            temperature: Sampling temperature (0.0-2.0).
+            max_tokens: Maximum tokens to generate, thinking included.
+            temperature: Sampling temperature. Sent only if set, because
+                current Claude models refuse it.
             model: Override the default model.
 
         Returns:
@@ -90,8 +94,8 @@ class LLMClient(ABC):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a query response chunk by chunk.
@@ -99,8 +103,9 @@ class LLMClient(ABC):
         Args:
             prompt: The user prompt/query to send.
             system_prompt: Optional system prompt for context.
-            max_tokens: Maximum tokens to generate.
-            temperature: Sampling temperature (0.0-2.0).
+            max_tokens: Maximum tokens to generate, thinking included.
+            temperature: Sampling temperature. Sent only if set, because
+                current Claude models refuse it.
             model: Override the default model.
 
         Yields:

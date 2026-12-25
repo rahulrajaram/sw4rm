@@ -194,7 +194,7 @@ class ContentTypeRegistry:
         """
         # Split by semicolon to separate base type from parameters
         parts = ct.split(";")
-        base_type = parts[0].strip()
+        base_type = parts[0].strip().lower()  # media types ignore case
 
         # Parse parameters
         params: Dict[str, str] = {}

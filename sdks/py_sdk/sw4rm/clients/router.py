@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from sw4rm import tracing
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
 
 
 class RouterClient:
@@ -12,20 +13,21 @@ class RouterClient:
     delivery of envelopes to their intended recipients and supports streaming
     for continuous message reception.
 
+    ``timeout`` is the deadline in seconds of each call (default: 30). The stream
+    of incoming messages has none.
+
+    A failed call raises an error that is both ``sw4rm.exceptions.RPCError`` and
+    ``grpc.RpcError``. After UNAVAILABLE or DEADLINE_EXCEEDED the router may still
+    have the message, so send it again with the same ``idempotency_token``.
+
     Attributes:
         _channel: gRPC channel for service communication
         _stub: Generated gRPC stub for RouterService
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import router_pb2, router_pb2_grpc  # type: ignore
-            self._pb2 = router_pb2
-            self._stub = router_pb2_grpc.RouterServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "router", "RouterService", timeout)
 
     def send_message(self, envelope: dict) -> Any:
         """Send a message envelope to its destination.
@@ -37,7 +39,7 @@ class RouterClient:
             SendMessageResponse with delivery status
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         from sw4rm.protos import common_pb2
 
         current_trace = tracing.get_current_trace()
@@ -78,7 +80,7 @@ class RouterClient:
             Iterator of StreamItem objects containing incoming envelopes
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.StreamRequest(agent_id=agent_id)
         return self._stub.StreamIncoming(req)
 
@@ -107,7 +109,7 @@ class RouterClient:
             DeliveryAckResponse (recorded=False when already acked/expired)
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         outcome = (
             self._pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE
             if permanent_failure

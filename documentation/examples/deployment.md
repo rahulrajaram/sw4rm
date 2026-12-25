@@ -1,12 +1,14 @@
 # 4.3 Deployment Patterns
 
-This guide is a pragmatic, step-by-step walkthrough for deploying SW4RM-based systems from local development to production. It includes actionable commands for macOS and Debian Linux, Python SDK usage snippets, and Infrastructure-as-Code examples with Docker Compose and Kubernetes. When a detail is ambiguous or environment-specific, we call it out explicitly and suggest a safe default. Outstanding ambiguities and assumptions are called out inline where they arise.
+This guide runs the reference services locally, in containers, on one server and in Kubernetes. It lists only settings that the services or the Python SDK read.
+
+**The reference services are for development and trusted networks.** They run as single processes, use no TLS, and do not check who an agent is. The Python ones have an optional JWT check and keep their state in SQLite files, except for handoffs and workflows, which are lost on restart. The JavaScript and Rust ones keep it in memory and have no such check. See [implementation coverage](../protocol/implementation.md) and the [security policy](https://github.com/rahulrajaram/sw4rm/blob/master/SECURITY.md).
 
 Important defaults used by the Python SDK (see `sdks/py_sdk/sw4rm/constants.py`):
 
 - Router address env var: `SW4RM_ROUTER_ADDR` (default `localhost:50051`)
 - Registry address env var: `SW4RM_REGISTRY_ADDR` (default `localhost:50052`)
-- Python accepts these with or without `http://`; its configuration removes the prefix. The Rust clients need the full URL.
+- Python accepts these with or without `http://`; its configuration removes the prefix. So do the Rust clients.
 - Optional: `AGENT_ID`, `AGENT_NAME` for client identity; sensible defaults apply.
 
 Tip: After setup, validate SDK wiring:
@@ -28,7 +30,7 @@ Choose your OS to prepare a baseline environment for local development and opera
     ```
 2. Install core tools and Docker Desktop:
     ```bash
-    brew install python@3.11 grpcurl kubectl
+    brew install python@3.11 kubectl
     brew install --cask docker
     ```
 3. Enable Docker Desktop and ensure it’s running (for Compose/Kubernetes demos).
@@ -62,12 +64,11 @@ Choose your OS to prepare a baseline environment for local development and opera
 **Notes and caveats**:
 
 
-- `grpcurl` is optional but useful for quick gRPC health checks.
-- If your environment uses a proxy or corporate CA, ensure Docker and Python trust your CA (custom CA and mTLS notes appear inline below where relevant).
+- If your environment uses a proxy or corporate CA, ensure Docker and Python trust your CA.
 
 ## 4.3.2 Local Development (Single Node)
 
-Run the core control plane services (Router, Registry, Scheduler) on localhost for fast iteration. Use file-backed persistence and allow insecure transport locally unless you are explicitly testing mTLS.
+Run the core control plane services (Router, Registry, Scheduler) on localhost for fast iteration. 
 
 Option A — Python SDK only (connect to an existing control plane):
 
@@ -99,10 +100,18 @@ Option A — Python SDK only (connect to an existing control plane):
     export A2A_API_KEY="$(openssl rand -hex 32)"
     docker compose up --build -d
     ```
-2. Check that Router and Registry are listening:
+2. Ask the health service of the Router, the Registry and the Scheduler. Each line must
+   end with `True`. A service that does not answer within 30 seconds is an error. This
+   needs the package `grpcio`, which the virtual environment from Option A has.
     ```bash
-    grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
-    grpcurl -plaintext localhost:50052 grpc.health.v1.Health/Check
+    python - <<'PY'
+    import grpc
+
+    for name, port in (("Router", 50051), ("Registry", 50052), ("Scheduler", 50053)):
+        check = grpc.insecure_channel(f"localhost:{port}").unary_unary("/grpc.health.v1.Health/Check")
+        # An empty request asks for the whole service. The answer 08 01 means SERVING.
+        print(name, check(b"", timeout=30, wait_for_ready=True) == b"\x08\x01")
+    PY
     ```
 3. Point the SDK at them with the environment variables below.
 
@@ -111,7 +120,7 @@ virtual environment from Option A active:
 
 ```bash
 cd sdks/py_sdk/reference-services
-./start_services.sh --local
+bash start_services.sh --local
 ```
 
 ### 4.3.2.1 Python: connecting to Router and Registry
@@ -132,7 +141,7 @@ The example below demonstrates:
 The reference Router delivers a message to every other agent that has opened a
 stream. If there is none, it answers `accepted=False`.
 
-```python
+```python title="Runs until stopped"
 import grpc
 from sw4rm import constants as C
 from sw4rm.clients.registry import RegistryClient
@@ -148,7 +157,7 @@ from sw4rm.envelope import build_envelope
 
 cfg = from_env()
 
-# Plaintext for local use. In production, use grpc.secure_channel with credentials.
+# Plaintext. The reference services have no TLS of their own.
 registry = RegistryClient(grpc.insecure_channel(cfg.endpoints.registry_addr))
 router = RouterClient(grpc.insecure_channel(cfg.endpoints.router_addr))
 
@@ -164,7 +173,7 @@ envelope = build_envelope(
     message_type=C.DATA,
     content_type="text/plain",
     payload=b"hello from local dev",
-    correlation_id="local-dev-123",
+    correlation_id="6c0367e2-b2fa-464e-a35f-8e2e0e89e07a",
 )
 sent = router.send_message(envelope)
 print("Sent:", sent.accepted, sent.reason)
@@ -229,326 +238,97 @@ docker compose -f sdks/rust_sdk/reference-services/docker/docker-compose.yml up 
 To stop a stack, use the same command with `down` in place of `up --build -d`.
 Named volumes are kept unless you add `-v`.
 
-To run your own service image instead, adapt this Dockerfile and Compose file:
+## 4.3.4 One Server without Containers
 
-```dockerfile
-FROM python:3.11-slim
-WORKDIR /app
-COPY . /app
-RUN python -m pip install --no-cache-dir -e .
-EXPOSE 50051
-CMD ["python", "-m", "your_service.entrypoint", "--addr", "0.0.0.0:50051"]
+Run each service under a supervisor. This systemd unit starts the Router from a
+checkout in `/opt/sw4rm` whose virtual environment holds the SDK and the
+requirements of the reference services:
+
+```bash
+cd /opt/sw4rm
+python3 -m venv venv
+venv/bin/pip install -e ".[dev]" -r sdks/py_sdk/reference-services/requirements.txt
+venv/bin/python scripts/smoke_protos.py
 ```
-
-```yaml
-services:
-  router:
-    build: .
-    image: sw4rm-router:dev
-    ports: ["50051:50051"]
-    volumes: ["router-data:/var/lib/sw4rm"]
-    restart: unless-stopped
-
-volumes:
-  router-data:
-```
-
-Replace the entry point, image, and state directory with the service's actual
-implementation. Keep state on a named volume or external store rather than in
-the container layer. A Compose file starts processes; it does not provide
-shared-state failover, TLS, authorization, backups, or a guarantee that two
-Router instances coordinate pending rows.
-
-## 4.3.4 Single-Node Production (VM/Bare metal)
-
-Consolidate services on one host/VM for a small production footprint. Add supervision, persistence, and security hardening.
-
-Recommended practices:
-
-
-- Security: enable TLS/mTLS across service-to-service traffic. Store certs/keys in a secure location and mount read-only. Rotate credentials regularly.
-- Persistence: configure volumes for Router state and any local WAL/logs. Set up periodic backups and verify restores.
-- Resource isolation: set per-service CPU/memory limits. Use systemd (or Docker restart policies) for restarts.
-- Observability: ship logs to your SIEM; export metrics/traces. Establish alerting on SLOs.
-
-Example: systemd unit for Router (non-containerized)
 
 ```ini
 [Unit]
-Description=SW4RM Router
+Description=SW4RM reference Router
 After=network.target
 
 [Service]
 User=sw4rm
-Group=sw4rm
-ExecStart=/usr/local/bin/sw4rm-router --addr 0.0.0.0:50051 --state-dir /var/lib/sw4rm
+WorkingDirectory=/opt/sw4rm/sdks/py_sdk/reference-services
+Environment=REFERENCE_SERVICE_DB_DIR=/var/lib/sw4rm
+Environment=ROUTER_PORT=50051
+StateDirectory=sw4rm
+ExecStart=/opt/sw4rm/venv/bin/python hive/router_service.py
 Restart=always
 RestartSec=5
-LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Note: Binary names and flags may differ depending on your distribution or packaging. If you rely on containers even on single-node hosts, prefer the Docker Compose approach with pinned image tags.
+The Registry (`hive/registry_service.py`, `REGISTRY_PORT`) and the Scheduler
+(`hive/scheduler_service.py`, `SCHEDULER_PORT`) work the same way.
 
-## 4.3.5 Multi-Node, Highly Available
+- **Network:** let only trusted machines reach the ports, with a firewall. If
+  traffic leaves a trusted network, put a proxy that terminates TLS and speaks
+  HTTP/2 in front of the services.
+- **Backup:** stop the service and copy its SQLite file together with the `-wal`
+  and `-shm` files next to it.
+- **Metrics:** Prometheus text on port 9100 for Registry, 9101 for Router and 9102
+  for Scheduler.
 
-Scale out the control plane horizontally behind L4/L7 load balancers; use HA backends for shared state where applicable.
+## 4.3.5 No High Availability
 
-Checklist:
+Run exactly one process of each service. Two processes must not share a SQLite
+file, and two Routers do not know each other's queues. If a service stops, agents
+must retry until it is back. The state on disk survives a restart; its volume
+is the thing to protect.
 
+## 4.3.6 Kubernetes
 
-- State: If Router/Scheduler depend on external stores (e.g., Postgres/Redis), deploy them in HA (primary/replica or cluster) with backups.
-- Upgrades: perform rolling or canary deployments; validate with synthetic checks before 100% rollout.
-- Networking: enforce mTLS for all east-west traffic; segment networks by environment/tenant. Use security groups and network policies.
-- Capacity: set HPA or autoscaling policies and budget headroom for failover.
+Use the Helm chart in the repository. It runs one pod per service, each with its
+own volume, and needs images that you build and push yourself. Its
+[README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/py_sdk/reference-services/helm/sw4rm-reference-services/README.md)
+has the commands and every setting.
 
-## 4.3.6 Kubernetes Reference Manifests
-
-The snippet below targets a minimal, non-mTLS dev cluster. The `emptyDir` volume is deleted with the Pod; use a PersistentVolumeClaim to keep Router state, and set the Pod's `securityContext.fsGroup` to `10001`, because the images run as that user. Replace image tags with your approved versions. For production, add PodSecurity, NetworkPolicy, Secrets for TLS, resource quotas, and PodDisruptionBudgets.
-
-```yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: sw4rm
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: router
-  namespace: sw4rm
-spec:
-  replicas: 1
-  selector: { matchLabels: { app: router } }
-  template:
-    metadata:
-      labels: { app: router }
-    spec:
-      containers:
-        - name: router
-          image: localhost:5000/sw4rm-router:dev
-          env:
-            - name: REFERENCE_SERVICE_DB_DIR
-              value: /var/lib/sw4rm
-          ports:
-            - containerPort: 50051
-          volumeMounts:
-            - name: router-data
-              mountPath: /var/lib/sw4rm
-          readinessProbe:
-            grpc:
-              port: 50051
-            initialDelaySeconds: 2
-            periodSeconds: 5
-          livenessProbe:
-            grpc:
-              port: 50051
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          resources:
-            requests: { cpu: "100m", memory: "128Mi" }
-            limits: { cpu: "500m", memory: "512Mi" }
-      volumes:
-        - name: router-data
-          emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: router
-  namespace: sw4rm
-spec:
-  selector: { app: router }
-  ports:
-    - name: grpc
-      port: 50051
-      targetPort: 50051
-      protocol: TCP
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: registry
-  namespace: sw4rm
-spec:
-  replicas: 1
-  selector: { matchLabels: { app: registry } }
-  template:
-    metadata:
-      labels: { app: registry }
-    spec:
-      containers:
-        - name: registry
-          image: localhost:5000/sw4rm-registry:dev
-          ports:
-            - containerPort: 50052
-          readinessProbe:
-            grpc:
-              port: 50052
-            initialDelaySeconds: 2
-            periodSeconds: 5
-          livenessProbe:
-            grpc:
-              port: 50052
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          resources:
-            requests: { cpu: "50m", memory: "64Mi" }
-            limits: { cpu: "250m", memory: "256Mi" }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: registry
-  namespace: sw4rm
-spec:
-  selector: { app: registry }
-  ports:
-    - name: grpc
-      port: 50052
-      targetPort: 50052
-      protocol: TCP
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: scheduler
-  namespace: sw4rm
-spec:
-  replicas: 1
-  selector: { matchLabels: { app: scheduler } }
-  template:
-    metadata:
-      labels: { app: scheduler }
-    spec:
-      containers:
-        - name: scheduler
-          image: localhost:5000/sw4rm-scheduler:dev
-          env:
-            - name: ROUTER_HOST
-              value: router
-            - name: REGISTRY_HOST
-              value: registry
-          ports:
-            - containerPort: 50053
-          readinessProbe:
-            grpc:
-              port: 50053
-            initialDelaySeconds: 2
-            periodSeconds: 5
-          livenessProbe:
-            grpc:
-              port: 50053
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          resources:
-            requests: { cpu: "50m", memory: "64Mi" }
-            limits: { cpu: "250m", memory: "256Mi" }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: scheduler
-  namespace: sw4rm
-spec:
-  selector: { app: scheduler }
-  ports:
-    - name: grpc
-      port: 50053
-      targetPort: 50053
-      protocol: TCP
-```
-
-Client configuration inside the cluster (Python SDK):
+In the cluster, agents use the names of the services. For a release `sw4rm` in
+the namespace `sw4rm`:
 
 ```bash
-# If your app runs in the cluster, target the ClusterIP services
-export SW4RM_ROUTER_ADDR=router.sw4rm.svc.cluster.local:50051
-export SW4RM_REGISTRY_ADDR=registry.sw4rm.svc.cluster.local:50052
+export SW4RM_ROUTER_ADDR=sw4rm-sw4rm-reference-services-router.sw4rm.svc.cluster.local:50051
+export SW4RM_REGISTRY_ADDR=sw4rm-sw4rm-reference-services-registry.sw4rm.svc.cluster.local:50052
 ```
 
-Health checks:
+## 4.3.7 Settings
 
-
-- If your images expose gRPC health, prefer gRPC health probes over tcpSocket.
-- Otherwise, use tcpSocket or HTTP-based probes where available.
-
-TLS/mTLS in Kubernetes (outline; non-normative — for example only):
-
-
-- Create a `Secret` containing certs/keys; mount read-only into Pods.
-- Configure services to use TLS flags/env. The protocol does not mandate specific env names; example below shows one possible convention.
-- Distribute CA bundle to clients; set `secure=True` when creating channels and provide credentials if needed.
-
-Example TLS/mTLS env convention:
-
-```yaml
-env:
-  - name: SW4RM_TLS_ENABLED
-    value: "true"
-  - name: SW4RM_TLS_MODE
-    value: "mtls"   # tls|mtls
-  - name: SW4RM_TLS_CERT_FILE
-    value: "/etc/sw4rm/tls/tls.crt"
-  - name: SW4RM_TLS_KEY_FILE
-    value: "/etc/sw4rm/tls/tls.key"
-  - name: SW4RM_TLS_CA_FILE
-    value: "/etc/sw4rm/tls/ca.crt"
-volumeMounts:
-  - name: tls
-    mountPath: /etc/sw4rm/tls
-    readOnly: true
-volumes:
-  - name: tls
-    secret:
-      secretName: router-tls
-```
-
-Client-side (Python SDK) would set `secure=True` when creating the channel and load CA/cert/key as needed.
-
-## 4.3.7 Build Your Own Images (Kubernetes)
-
-For dev clusters without published images, build and push images to a local registry, then reference them in the manifests:
+The Python SDK reads these from the environment:
 
 ```bash
-# From the repository root
-for service in router registry scheduler; do
-  docker build -t "localhost:5000/sw4rm-$service:dev" \
-    -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
-  docker push "localhost:5000/sw4rm-$service:dev"
-done
-```
-
-## 4.3.8 Environment Configuration Cheatsheet
-
-Common environment variables used by the Python SDK and examples:
-
-```bash
-# Endpoints
 export SW4RM_ROUTER_ADDR=localhost:50051
 export SW4RM_REGISTRY_ADDR=localhost:50052
-
-# Agent identity (used by sdks/py_sdk/sw4rm/config.py)
 export AGENT_ID=agent-1
 export AGENT_NAME="Agent"
-
-# Example: set higher log verbosity for your app (if applicable)
-export LOG_LEVEL=DEBUG
 ```
 
-## 4.3.9 Rollout and Operations Checklist
+The services read these, among others. The
+[service README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/py_sdk/reference-services/README.md#service-options)
+describes all of them.
 
+| Variable | Default | Meaning |
+|---|---|---|
+| `REGISTRY_PORT`, `ROUTER_PORT`, `SCHEDULER_PORT` | 50052, 50051, 50053 | Port of that service, and where the others look for it |
+| `REGISTRY_HOST`, `ROUTER_HOST` | `localhost` | Where the Scheduler finds the other two. Not an address to listen on |
+| `REFERENCE_SERVICE_DB_DIR` | `.reference_services_state` in the working directory | Directory of the SQLite files |
+| `REFERENCE_METRICS_ENABLED`, `REFERENCE_METRICS_PORT` | on, 9100-9102 | Prometheus metrics |
+| `REFERENCE_ROUTER_MAX_QUEUE_SIZE` | 100 | Messages waiting per agent |
+| `REFERENCE_ROUTER_MAX_STREAMS` | 200 | Open streams |
+| `SW4RM_DELIVERY_LEASE_SECONDS` | 30 | Time until an unacknowledged message is sent again |
 
-- Identity and transport: TLS/mTLS configured, cert rotation scheduled, authorization policies validated.
-- Persistence: backups tested end-to-end; retention and compaction policies defined.
-- Capacity planning: concurrency limits, queue depths, and connection pools tuned for peak load with headroom.
-- Observability: traces/metrics/logs wired; actionable alerts on SLOs and error budgets.
-- Resilience: retry, DLQ, and backoff policies verified; chaos tests performed; runbooks documented and discoverable.
-- Release hygiene: pinned image tags; reproducible environment; automated rollbacks and change audit.
-
-## 4.3.10 Troubleshooting Quick Wins
+## 4.3.8 Troubleshooting
 
 
 - Python SDK errors about missing protobuf stubs:
@@ -557,38 +337,6 @@ export LOG_LEVEL=DEBUG
   make protos
   ```
 - Connection refused/timeouts: verify ports, container logs, and that `SW4RM_*` env vars point to reachable addresses.
-- gRPC SSL/TLS failures: verify cert chain, hostname/SANs, and that clients trust your CA. For local dev, use plaintext.
-- Kubernetes readiness flaps: relax initial delays, check CPU throttling, and ensure probes match actual listening ports.
+- `https://` addresses fail: the services have no TLS.
+- A pod that never becomes ready: check that its volume claim is bound.
 - Compose + macOS: ensure Docker Desktop is running and file sharing is permitted for the volume mount path.
-
-## 4.3.11 Storage Backends (Pluggable)
-
-Implementers may choose storage backends per component using URI-style configuration. Examples (non-normative):
-
-- Router store: `SW4RM_ROUTER_STORE_URL`
-  - `file:///var/lib/sw4rm` (local dev; single-node)
-  - `postgres://user:pass@host:5432/dbname`
-  - `s3://bucket/prefix` (object store, large payloads)
-  - `nfs:///mnt/share/sw4rm` (shared POSIX)
-
-- Scheduler store/queue: `SW4RM_SCHEDULER_STORE_URL`
-  - `redis://host:6379/0`
-  - `postgres://...`
-
-Document which backends each implementation supports; the protocol remains storage-agnostic.
-
-## 4.3.12 Observability (Optional)
-
-OpenTelemetry exporters (recommended neutral default):
-
-```bash
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf  # or grpc
-export OTEL_SERVICE_NAME=sw4rm-router
-export OTEL_RESOURCE_ATTRIBUTES=env=dev,service.role=router
-```
-
-Prometheus metrics (optional; if your implementation exposes `/metrics`):
-
-- Scrape target example (Kubernetes ServiceMonitor or Pod annotations).
-- Keep disabled by default unless explicitly enabled.

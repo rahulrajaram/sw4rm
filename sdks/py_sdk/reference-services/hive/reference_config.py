@@ -3,15 +3,17 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
+import math
 import os
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
+
+from service_runtime import ServiceStartError
 
 try:
     import tomllib
@@ -67,20 +69,34 @@ class ReferenceServiceConfig:
     shutdown_grace_seconds: float
 
 
-def _coerce_int(value: Any, default: int, minimum: int = 0) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(number, minimum)
+def _resolve_number(
+    env_key: str,
+    file_key: str,
+    sections: Sequence[Mapping[str, Any]],
+    default: Any,
+    minimum: float,
+    maximum: float = math.inf,
+) -> Any:
+    """A setting from the environment, else from the first section that has it, else the default.
 
-
-def _coerce_float(value: Any, default: float, minimum: float = 0.0) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
+    A bad value stops the start: the service must not run with another one.
+    """
+    source, value = env_key, os.getenv(env_key, "").strip() or None
+    for section in sections:
+        if value is None and section.get(file_key) is not None:
+            source, value = f"{file_key!r} in REFERENCE_CONFIG_FILE", section[file_key]
+    if value is None:
         return default
-    return max(number, minimum)
+    kind = type(default)
+    try:
+        number = kind(value)
+        if number == float(value) and minimum <= number <= maximum and math.isfinite(number):
+            return number
+    except (TypeError, ValueError, OverflowError):
+        pass
+    limits = f"at least {minimum:g}" if maximum == math.inf else f"{minimum:g} to {maximum:g}"
+    what = "whole number" if kind is int else "number"
+    raise ServiceStartError(f"{source} must be a {what}, {limits}, not {value!r}")
 
 
 def _coerce_str(value: Any, default: str) -> str:
@@ -106,34 +122,17 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _load_config_file(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-
+    is_toml = path.suffix.lower() == ".toml"
+    if is_toml and tomllib is None:
+        raise ServiceStartError(f"REFERENCE_CONFIG_FILE {path}: TOML files need Python 3.11")
     try:
-        raw = path.read_bytes()
-    except OSError:
-        return {}
-
-    if path.suffix.lower() == ".toml":
-        if tomllib is None:
-            LOGGER.warning("Unable to parse TOML config because tomllib is unavailable")
-            return {}
-        try:
-            payload = tomllib.loads(raw.decode("utf-8"))
-            if isinstance(payload, Mapping):
-                return copy.deepcopy(dict(payload))
-            return {}
-        except Exception:
-            LOGGER.exception("Failed to parse TOML config file %s", path)
-            return {}
-
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-        if isinstance(payload, Mapping):
-            return copy.deepcopy(dict(payload))
-    except Exception:
-        LOGGER.exception("Failed to parse JSON config file %s", path)
-    return {}
+        text = path.read_bytes().decode("utf-8")
+        payload = tomllib.loads(text) if is_toml else json.loads(text)
+    except (OSError, ValueError, RecursionError) as error:
+        raise ServiceStartError(f"cannot read REFERENCE_CONFIG_FILE {path}: {error}") from error
+    if not isinstance(payload, dict):
+        raise ServiceStartError(f"REFERENCE_CONFIG_FILE {path} must contain an object")
+    return payload
 
 
 def _load_reference_payload(config_backend: str, file_path: str) -> dict[str, Any]:
@@ -183,15 +182,10 @@ def _resolve_port(
     service_data: Mapping[str, Any],
     shared: Mapping[str, Any],
 ) -> int:
-    env_key = f"{service_name.upper()}_PORT"
-    explicit = os.getenv(env_key)
-    if explicit is not None:
-        return _coerce_int(explicit, _DEFAULT_PORTS.get(service_name, 0), minimum=1)
-
-    value = service_data.get("port", shared.get("port"))
-    if isinstance(value, (int, float)):
-        return _coerce_int(value, _DEFAULT_PORTS.get(service_name, 0), minimum=1)
-    return _DEFAULT_PORTS.get(service_name, 0)
+    return _resolve_number(
+        f"{service_name.upper()}_PORT", "port", (service_data, shared),
+        _DEFAULT_PORTS[service_name], minimum=1, maximum=65535,
+    )
 
 
 def _resolve_host(service_name: str, service_data: Mapping[str, Any], shared: Mapping[str, Any], fallback: str) -> str:
@@ -225,14 +219,11 @@ def _resolve_db_path(service_name: str, file_data: Mapping[str, Any]) -> str:
 
 def _resolve_reload_interval(file_data: Mapping[str, Any]) -> float:
     shared = _shared_overrides(file_data)
-    env_value = os.getenv("REFERENCE_CONFIG_RELOAD_SECONDS")
-    if env_value is not None:
-        return _coerce_float(env_value, _DEFAULT_RELOAD_INTERVAL_SECONDS, minimum=0.0)
-
-    file_value = shared.get("config_reload_seconds", shared.get("reload_seconds"))
-    if file_value is not None:
-        return _coerce_float(file_value, _DEFAULT_RELOAD_INTERVAL_SECONDS, minimum=0.0)
-    return _DEFAULT_RELOAD_INTERVAL_SECONDS
+    file_key = "config_reload_seconds" if "config_reload_seconds" in shared else "reload_seconds"
+    return _resolve_number(
+        "REFERENCE_CONFIG_RELOAD_SECONDS", file_key, (shared,),
+        _DEFAULT_RELOAD_INTERVAL_SECONDS, minimum=0.0,
+    )
 
 
 def load_reference_service_config(service_name: str) -> ReferenceServiceConfig:
@@ -286,38 +277,22 @@ def load_reference_service_config(service_name: str) -> ReferenceServiceConfig:
         registry_db_path=_resolve_db_path("registry", file_data),
         router_db_path=_resolve_db_path("router", file_data),
         scheduler_db_path=_resolve_db_path("scheduler", file_data),
-        registry_heartbeat_timeout_seconds=_coerce_float(
-            os.getenv("REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS", service.get("heartbeat_timeout_seconds")),
-            _coerce_float(
-                shared.get("heartbeat_timeout_seconds"),
-                300.0,
-                minimum=0.1,
-            ),
-            minimum=0.1,
+        registry_heartbeat_timeout_seconds=_resolve_number(
+            "REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS", "heartbeat_timeout_seconds",
+            (service, shared), 300.0, minimum=0.1,
         ),
-        registry_cleanup_interval_seconds=_coerce_float(
-            os.getenv("REFERENCE_REGISTRY_CLEANUP_INTERVAL_SECONDS", service.get("cleanup_interval_seconds")),
-            _coerce_float(
-                shared.get("cleanup_interval_seconds"),
-                60.0,
-                minimum=0.1,
-            ),
-            minimum=0.1,
+        registry_cleanup_interval_seconds=_resolve_number(
+            "REFERENCE_REGISTRY_CLEANUP_INTERVAL_SECONDS", "cleanup_interval_seconds",
+            (service, shared), 60.0, minimum=0.1,
         ),
-        router_max_queue_size=_coerce_int(
-            os.getenv("REFERENCE_ROUTER_MAX_QUEUE_SIZE", service.get("max_queue_size")),
-            _coerce_int(shared.get("max_queue_size"), 100, minimum=1),
-            minimum=1,
+        router_max_queue_size=_resolve_number(
+            "REFERENCE_ROUTER_MAX_QUEUE_SIZE", "max_queue_size", (service, shared), 100, minimum=1,
         ),
-        router_max_streams=_coerce_int(
-            os.getenv("REFERENCE_ROUTER_MAX_STREAMS", service.get("max_streams")),
-            _coerce_int(shared.get("max_streams"), 200, minimum=1),
-            minimum=1,
+        router_max_streams=_resolve_number(
+            "REFERENCE_ROUTER_MAX_STREAMS", "max_streams", (service, shared), 200, minimum=1,
         ),
-        shutdown_grace_seconds=_coerce_float(
-            os.getenv("REFERENCE_SHUTDOWN_GRACE_SECONDS", shared.get("shutdown_grace_seconds")),
-            5.0,
-            minimum=0.0,
+        shutdown_grace_seconds=_resolve_number(
+            "REFERENCE_SHUTDOWN_GRACE_SECONDS", "shutdown_grace_seconds", (shared,), 5.0, minimum=0.0,
         ),
     )
 

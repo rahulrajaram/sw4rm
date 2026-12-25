@@ -3,6 +3,9 @@ defmodule Sw4rm.Voting do
   Voting aggregation strategies for multi-agent decision making.
 
   Behaviour for pluggable strategies plus four built-in implementations.
+
+  `MajorityVote` returns the winner and the distribution of the votes, not a score
+  from 0 to 10 as the Python SDK does.
   """
 
   defmodule Vote do

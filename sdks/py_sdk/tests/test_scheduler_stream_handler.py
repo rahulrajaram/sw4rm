@@ -73,6 +73,11 @@ def _report(role: str, stage: str, status: str = "ok"):
     return _message(svc._REPORT_CONTENT_TYPE, {"stage": stage, "status": status}, role)
 
 
+@pytest.fixture(autouse=True)
+def llm_allowed(monkeypatch):
+    monkeypatch.setenv("SW4RM_DEMO_ALLOW_LLM", "1")
+
+
 @pytest.fixture
 def run(monkeypatch):
     prompts: list[str] = []
@@ -154,6 +159,20 @@ def test_plan_command_works_like_a_seed(run, stage) -> None:
     result = run(_command(stage=stage, params={"prompt": "an app"}))
     assert result.prompts == ["an app"]
     assert _stages(result) == [("frontend", "generate"), ("backend", "generate")]
+
+
+@pytest.mark.parametrize("setting", [None, "", "0", "true"])
+def test_messages_start_no_llm_call_unless_the_operator_allows_it(run, monkeypatch, caplog, setting) -> None:
+    if setting is None:
+        monkeypatch.delenv("SW4RM_DEMO_ALLOW_LLM")
+    else:
+        monkeypatch.setenv("SW4RM_DEMO_ALLOW_LLM", setting)
+    result = run(
+        _seed({"seed": "x"}), _command(stage="plan", params={"prompt": "x"}), _command(stage="run")
+    )
+    assert result.prompts == [] and result.router.sent == []
+    assert result.router.acked == [1, 2, 3]
+    assert caplog.text.count("SW4RM_DEMO_ALLOW_LLM=1") == 3
 
 
 def test_plain_text_seed_is_used_as_is(run) -> None:
@@ -292,5 +311,5 @@ def test_run_prompt_examples_are_accepted_when_sent_back(run) -> None:
     result = run(_command(stage="run"), answer={"commands": commands})
     assert [params["cmd_argv"] for _, _, params in result.router.sent] == [
         ["python3", "backend/server.py"],
-        ["python3", "-m", "http.server", "5173", "--directory", "frontend"],
+        ["python3", "frontend/server.py"],
     ]

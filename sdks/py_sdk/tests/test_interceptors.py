@@ -1,9 +1,14 @@
+import socket
+import threading
 from concurrent import futures
 
 import grpc  # type: ignore
 import pytest
 from unittest.mock import patch
 from sw4rm import tracing
+from sw4rm.clients import RouterClient
+from sw4rm.config import AgentConfig
+from sw4rm.exceptions import RPCError
 from sw4rm.interceptors import (
     CorrelationIdClientInterceptor,
     TracingClientInterceptor,
@@ -119,5 +124,88 @@ def test_interceptors_work_on_a_real_channel(server_port, kind, prefix):
 
 @pytest.mark.parametrize("target, secure", [("https://localhost:9", False), ("http://localhost:9", True)])
 def test_a_prefix_that_contradicts_secure_is_an_error(target, secure):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="asks for (TLS|plaintext), but secure="):
         channel_with_interceptors(target, secure=secure)
+
+
+def test_default_user_agent_names_the_package_version():
+    from sw4rm import __version__
+
+    metadata = dict(CorrelationIdClientInterceptor()._metadata())
+    assert metadata["user-agent"] == f"sw4rm-protocol-sdk/{__version__}"
+
+
+class _SilentProxy:
+    """Forwards to a port until ``silent`` is set. Then it drops everything."""
+
+    def __init__(self, port):
+        self.silent = threading.Event()
+        self._port = port
+        self._sockets = [socket.create_server(("127.0.0.1", 0))]
+        self.address = "127.0.0.1:%d" % self._sockets[0].getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self._sockets[0].accept()
+            except OSError:
+                return
+            server = socket.create_connection(("127.0.0.1", self._port))
+            self._sockets += [client, server]
+            for ends in ((client, server), (server, client)):
+                threading.Thread(target=self._pump, args=ends, daemon=True).start()
+
+    def _pump(self, source, target):
+        try:
+            while data := source.recv(65536):
+                if not self.silent.is_set():
+                    target.sendall(data)
+        except OSError:
+            pass
+
+    def close(self):
+        for item in self._sockets:
+            item.close()
+
+
+def test_a_stream_on_a_dead_connection_fails(monkeypatch):
+    monkeypatch.setattr("sw4rm.interceptors._KEEPALIVE_TIMEOUT_MS", 1000)
+    stop = threading.Event()
+
+    def idle(request, context):
+        context.send_initial_metadata(())
+        stop.wait(60)
+        yield b""
+
+    server = grpc.server(futures.ThreadPoolExecutor(1))
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
+        "sw4rm.router.RouterService", {"StreamIncoming": grpc.unary_stream_rpc_method_handler(idle)}
+    ),))
+    proxy = _SilentProxy(server.add_insecure_port("127.0.0.1:0"))
+    server.start()
+    config = AgentConfig(stream_keepalive_s=1)
+    channel = channel_with_interceptors(
+        proxy.address, stream_keepalive_s=config.stream_keepalive_s
+    )
+    try:
+        stream = RouterClient(channel).stream_incoming("a")
+        stream.initial_metadata()
+        proxy.silent.set()
+        threading.Timer(30, stream.cancel).start()  # ends the test without the fix
+        with pytest.raises(RPCError) as caught:
+            next(stream)
+        assert caught.value.status_code == "UNAVAILABLE"
+    finally:
+        stop.set()
+        channel.close()
+        proxy.close()
+        server.stop(None)
+
+
+def test_the_default_keepalive_respects_the_limit_of_grpc_servers(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(grpc, "insecure_channel", lambda target, options: seen.update(options))
+    channel_with_interceptors("localhost:9")
+    assert seen["grpc.keepalive_time_ms"] == AgentConfig().stream_keepalive_s * 1000 == 310_000
+    assert seen["grpc.keepalive_timeout_ms"] == seen["grpc.http2.ping_timeout_ms"] == 20_000

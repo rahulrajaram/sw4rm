@@ -7,6 +7,23 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tracing::{info, warn};
 
+/// Set to `1` in an agent's own environment to let messages start LLM calls.
+pub const ALLOW_LLM_ENV: &str = "SW4RM_DEMO_ALLOW_LLM";
+
+/// Whether the operator lets messages start LLM calls. Any producer can send a command,
+/// and each call may cost money and writes files.
+pub fn llm_allowed() -> bool {
+    std::env::var(ALLOW_LLM_ENV).is_ok_and(|value| value == "1")
+}
+
+/// Why nothing happened when [`llm_allowed`] is false.
+pub fn llm_disabled() -> Value {
+    serde_json::json!({
+        "error": "llm_disabled",
+        "detail": format!("set {ALLOW_LLM_ENV}=1 to let messages start LLM calls"),
+    })
+}
+
 fn extract_first_json_object(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(s) {
         if v.is_object() {

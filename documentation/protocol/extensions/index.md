@@ -16,6 +16,7 @@ The core specification (`spec.md`) is a static document: only the version number
 |---|---|---|
 | 0.5.0 | [v0.5.0.md](./v0.5.0.md) | 2026-01-04 |
 | 0.6.0 | [v0.6.0.md](./v0.6.0.md) | 2026-02-15 |
+| 0.7.0 | [v0.7.0.md](./v0.7.0.md) | not released yet |
 
 ## Draft Proposal and Version-Bump Policy
 
@@ -26,7 +27,7 @@ The repository distinguishes between tracked extension proposal drafts and shipp
 - `documentation/protocol/spec.md` and `protos/` remain version-gated normative surfaces.
 - `documentation/protocol/extensions/index.md` is catalog and policy documentation; updating it does not change the protocol.
 
-The pre-commit hook is stricter than these categories. It runs `scripts/release_contract.py --staged`, which compares the branch with its base. If anything under `documentation/protocol/`, `protos/`, or `sdks/` changed, including a draft or this index, the version must be higher than the base version. One bump covers all the changes on a branch.
+The pre-commit hook checks this. It runs `scripts/release_contract.py --staged`, which compares the branch with its base. If anything under `documentation/protocol/`, `protos/`, or `sdks/` changed, except the drafts and this index, and the current version already has a release tag, the version must be higher than the base version. One bump covers all the changes on a branch.
 
 ## Extension Index
 
@@ -75,17 +76,18 @@ Implementations may claim conformance to specific extensions:
 - **Core + SW4-001..SW4-004**: Production-ready with inter-swarm composition
 - **Core + SW4-001..SW4-005**: Inter-swarm composition + spillover routing (wire compatibility + helper behavior where implemented)
 
-## Implementation Status (2026-03-24)
+## Implementation Status
 
-| SDK | Status | Notes |
-|---|---|---|
-| Python | Complete | SW4-004/SW4-005 wire fields, caller redirect helper, gateway redirect-emitter helper, cancellation helper behavior, full conformance suites, and shared vector adapters. |
-| JS/TS | Complete | SW4-004/SW4-005 wire fields, caller redirect helper, gateway redirect-emitter helper, cancellation helper behavior, full conformance coverage, and shared vector adapters. |
-| Rust | Complete | SW4-004/SW4-005 wire fields, caller redirect helper, gateway redirect-emitter helper, cancellation helper behavior, full conformance coverage, and shared vector adapters. |
-| Common Lisp | Complete | SW4-004/SW4-005 wire fields, caller redirect helper, gateway redirect-emitter helper, cancellation helper behavior, full conformance coverage, and shared vector adapters. |
-| Elixir | Complete | SW4-004/SW4-005 wire fields, caller redirect helper, gateway redirect-emitter helper, cancellation helper behavior, and conformance coverage aligned to the public profile. |
+SW4-004 and SW4-005 are still drafts. The fields and enum values that they add
+are in the canonical protos, and all five SDKs (Python, JavaScript/TypeScript,
+Rust, Common Lisp and Elixir) implement helpers for them: following a redirect,
+emitting one from a gateway, and cancelling a delegation. The reference services
+do not act on them: the reference handoff service does not implement
+`CancelDelegation`, and no reference gateway sends redirects.
 
-This table is the canonical public cross-SDK implementation status; supporting evidence is maintained in `artifacts/verification/`.
+The fields that other drafts propose, such as those of SW4-001 and SW4-007, are not in the
+protos. SW4-015 describes the A2A gateway; see
+[implementation coverage](../implementation.md) for what the gateway supports.
 
 ## Extension Lifecycle
 
@@ -137,6 +139,3 @@ Tracked extension drafts and shipped extension release files are intentionally s
 [Related specs and extensions]
 ```
 
----
-
-*Last updated: 2026-03-28*

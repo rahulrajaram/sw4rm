@@ -21,15 +21,20 @@ defmodule Sw4rm.MixProject do
 
   def application do
     [
-      extra_applications: [:logger, :crypto],
+      # :inets and :ssl carry the LLM requests.
+      extra_applications: [:logger, :crypto, :inets, :ssl],
       mod: {Sw4rm.Application, []}
     ]
   end
 
   defp deps do
     [
-      {:grpc, "~> 0.11"},
-      {:protobuf, "~> 0.14"},
+      {:grpc, "~> 1.1"},
+      # The HTTP/2 connections. The other adapter of grpc needs gun 2.7, which
+      # drops the connection when a cancelled call still receives data.
+      {:mint, "~> 1.12"},
+      # 0.17.0 has CVE-2026-104635.
+      {:protobuf, "~> 0.17 and >= 0.17.1"},
       {:jason, "~> 1.4"},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false}
     ]
@@ -44,6 +49,7 @@ defmodule Sw4rm.MixProject do
   defp package do
     [
       licenses: ["Apache-2.0"],
+      files: ~w(lib mix.exs README.md LICENSE .formatter.exs),
       links: %{
         "GitHub" => "https://github.com/rahulrajaram/sw4rm",
         "Protocol Docs" => "https://github.com/rahulrajaram/sw4rm/tree/master/documentation"

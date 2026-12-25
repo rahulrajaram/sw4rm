@@ -24,14 +24,14 @@
 //! | `LLM_CLIENT_TYPE` | `"mock"` | Client type: `"groq"`, `"anthropic"`, or `"mock"` |
 //! | `LLM_DEFAULT_MODEL` | (provider default) | Override the default model for any provider |
 
-use super::client::{LlmClient, LlmError, LlmResult};
+use super::client::{env_setting, LlmClient, LlmError, LlmResult};
 
 /// Create an LLM client based on explicit type or environment configuration.
 ///
 /// Resolves the client type from:
 /// 1. The `client_type` parameter (highest priority)
 /// 2. The `LLM_CLIENT_TYPE` environment variable
-/// 3. Default: `"mock"`
+/// 3. Default: `"mock"`, with a warning the first time
 ///
 /// Resolves the model from:
 /// 1. The `model` parameter (highest priority)
@@ -72,7 +72,7 @@ use super::client::{LlmClient, LlmError, LlmResult};
 /// let client = create_llm_client(Some("groq"), None).unwrap();
 ///
 /// // Create an Anthropic client with model override
-/// let client = create_llm_client(Some("anthropic"), Some("claude-opus-4-20250514")).unwrap();
+/// let client = create_llm_client(Some("anthropic"), Some("claude-opus-5-6")).unwrap();
 /// ```
 pub fn create_llm_client(
     client_type: Option<&str>,
@@ -80,12 +80,21 @@ pub fn create_llm_client(
 ) -> LlmResult<Box<dyn LlmClient>> {
     let resolved_type = client_type
         .map(String::from)
-        .or_else(|| std::env::var("LLM_CLIENT_TYPE").ok())
-        .unwrap_or_else(|| "mock".to_string());
+        .or_else(|| env_setting("LLM_CLIENT_TYPE"))
+        .unwrap_or_else(|| {
+            static WARNING: std::sync::Once = std::sync::Once::new();
+            WARNING.call_once(|| {
+                tracing::warn!(
+                    "No LLM provider is configured: using the mock client, which calls no \
+                     model. Set LLM_CLIENT_TYPE to groq, anthropic or mock."
+                )
+            });
+            "mock".to_string()
+        });
 
     let resolved_model = model
         .map(String::from)
-        .or_else(|| std::env::var("LLM_DEFAULT_MODEL").ok());
+        .or_else(|| env_setting("LLM_DEFAULT_MODEL"));
 
     let resolved_model_ref = resolved_model.as_deref();
 

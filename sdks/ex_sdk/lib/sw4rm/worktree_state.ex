@@ -4,6 +4,9 @@ defmodule Sw4rm.WorktreeState do
 
   GenServer managing 5-state worktree binding FSM:
   unbound -> bound_home -> switch_pending -> bound_non_home, bind_failed
+
+  This is local bookkeeping. It does not create, check out or lock a Git worktree,
+  and it contacts no service. `Sw4rm.Clients.Worktree` calls the WorktreeService.
   """
   use GenServer
 
@@ -27,7 +30,12 @@ defmodule Sw4rm.WorktreeState do
 
   # -- Client API --
 
-  @doc "Start the worktree state machine. Options: `:switch_ttl` (default 3600s)."
+  @doc """
+  Start the worktree state machine.
+
+  Options: `:switch_ttl`, the seconds after which an approved switch ends and the
+  state is `:bound_home` again (default 3600). With 0 it does not end.
+  """
   def start_link(opts \\ []) do
     name = Keyword.get(opts, :name)
     GenServer.start_link(__MODULE__, opts, name: name)
@@ -83,6 +91,7 @@ defmodule Sw4rm.WorktreeState do
        current_binding: nil,
        pending_switch: nil,
        switch_ttl: switch_ttl,
+       switch_ref: nil,
        history: []
      }}
   end
@@ -151,15 +160,29 @@ defmodule Sw4rm.WorktreeState do
             binding = %{
               pending
               | bound_at: now,
-                expires_at: now + s.switch_ttl
+                expires_at: if(s.switch_ttl > 0, do: now + s.switch_ttl)
             }
 
-            {:reply, {:ok, :bound_non_home}, %{s | current_binding: binding, pending_switch: nil}}
+            ref = make_ref()
+
+            # Erlang has no longer timers than this, 49 days.
+            if s.switch_ttl > 0 and s.switch_ttl <= 4_294_967,
+              do: Process.send_after(self(), {:switch_expired, ref}, trunc(s.switch_ttl * 1000))
+
+            {:reply, {:ok, :bound_non_home},
+             %{s | current_binding: binding, pending_switch: nil, switch_ref: ref}}
 
           {:error, _} = err ->
             {:reply, err, s}
         end
     end
+  end
+
+  # The matrix also allows :unbound -> :bound_home, but only for a bind.
+  def handle_call(request, _from, s)
+      when (request == :reject_switch and s.state != :switch_pending) or
+             (request == :revert_to_home and s.state != :bound_non_home) do
+    {:reply, {:error, invalid_transition(s, :bound_home)}, s}
   end
 
   def handle_call(:reject_switch, _from, s) do
@@ -187,6 +210,14 @@ defmodule Sw4rm.WorktreeState do
   def handle_call(:get_pending_switch, _from, s), do: {:reply, s.pending_switch, s}
   def handle_call(:history, _from, s), do: {:reply, s.history, s}
 
+  @impl true
+  def handle_info({:switch_expired, ref}, %{state: :bound_non_home, switch_ref: ref} = s) do
+    {:ok, s} = do_transition(s, :bound_home)
+    {:noreply, %{s | current_binding: s.home_binding}}
+  end
+
+  def handle_info(_message, s), do: {:noreply, s}
+
   # -- Helpers --
 
   defp do_transition(s, to_state) do
@@ -201,12 +232,15 @@ defmodule Sw4rm.WorktreeState do
 
       {:ok, %{s | state: to_state, history: [entry | s.history]}}
     else
-      {:error,
-       Sw4rm.Error.Worktree.exception(
-         message: "Invalid worktree transition from #{s.state} to #{to_state}",
-         worktree_id: (s.current_binding && s.current_binding.worktree_id) || "",
-         state: s.state
-       )}
+      {:error, invalid_transition(s, to_state)}
     end
+  end
+
+  defp invalid_transition(s, to_state) do
+    Sw4rm.Error.Worktree.exception(
+      message: "Invalid worktree transition from #{s.state} to #{to_state}",
+      worktree_id: (s.current_binding && s.current_binding.worktree_id) || "",
+      state: s.state
+    )
   end
 end

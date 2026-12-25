@@ -174,13 +174,12 @@
 
    Signals:
      STATE-TRANSITION-ERROR: If transition is invalid"
-  (check-type to-state agent-state)
   (with-slots (current-state transition-history max-history) sm
     (let ((from-state current-state)
           (timestamp (get-universal-time)))
 
       ;; Validate transition
-      (unless (valid-transition-p from-state to-state)
+      (unless (member to-state (valid-transitions from-state))
         (error 'state-transition-error
                :from-state from-state
                :to-state to-state

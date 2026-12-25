@@ -108,6 +108,7 @@ mod activity_buffer_tests {
         buffer.flush().unwrap();
 
         // Create new buffer to test persistence using same file path
+        drop(buffer);
         let persistence2 = Box::new(JsonFilePersistence::new(temp_file.path()));
         let buffer2 = PersistentActivityBuffer::new(10, Some(persistence2)).unwrap();
 
@@ -213,7 +214,7 @@ mod acks_tests {
         .unwrap();
 
         let payload: serde_json::Value = success_ack.json_payload().unwrap();
-        assert_eq!(payload["ack_stage"], constants::ack_stage::FULFILLED);
+        assert_eq!(payload["ack_stage"], constants::ack_stage::ACK_STAGE_UNSPECIFIED);
         assert_eq!(
             payload["error_code"],
             constants::error_code::ERROR_CODE_UNSPECIFIED
@@ -323,8 +324,9 @@ mod worktree_tests {
 
     #[test]
     fn test_persistent_worktree_state() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let persistence = Box::new(JsonWorktreePersistence::new(temp_file.path()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worktree.json");
+        let persistence = Box::new(JsonWorktreePersistence::new(path));
         let policy = Box::new(DefaultWorktreePolicy::new());
 
         let mut state = PersistentWorktreeState::new(Some(persistence), Some(policy)).unwrap();
@@ -471,8 +473,8 @@ mod types_tests {
 #[cfg(test)]
 mod delegation_tests {
     use serde::Deserialize;
-    use std::collections::HashMap;
     use std::cell::Cell;
+    use std::collections::HashMap;
     use std::rc::Rc;
     use sw4rm_sdk::clients::handoff::{
         BudgetEnvelope, HandoffRequest, HandoffResponse, HandoffStatus, SwarmDelegationPolicy,
@@ -603,9 +605,9 @@ mod delegation_tests {
                             metadata: std::collections::HashMap::new(),
                         });
                     }
-                    let target = redirect_map
-                        .get(&request.to_agent)
-                        .unwrap_or_else(|| panic!("vector '{}' missing redirect target", vector.id));
+                    let target = redirect_map.get(&request.to_agent).unwrap_or_else(|| {
+                        panic!("vector '{}' missing redirect target", vector.id)
+                    });
                     Ok(redirect_response(request, target))
                 },
                 move || now_ms,
@@ -622,8 +624,7 @@ mod delegation_tests {
             let expected_code = rejection_code_from_name(&vector.expected.rejection_code);
             if expected_code == 0 {
                 assert!(
-                    response.rejection_code.is_none()
-                        || response.rejection_code == Some(0),
+                    response.rejection_code.is_none() || response.rejection_code == Some(0),
                     "vector '{}' rejection code mismatch: got {:?}, expected 0/none",
                     vector.id,
                     response.rejection_code
@@ -644,7 +645,9 @@ mod delegation_tests {
             if let Some(reason_contains) = &vector.expected.reason_contains {
                 let reason = response.rejection_reason.clone().unwrap_or_default();
                 assert!(
-                    reason.to_lowercase().contains(&reason_contains.to_lowercase()),
+                    reason
+                        .to_lowercase()
+                        .contains(&reason_contains.to_lowercase()),
                     "vector '{}' expected rejection reason to contain '{}', got '{}'",
                     vector.id,
                     reason_contains,
@@ -884,7 +887,10 @@ mod delegation_tests {
         .unwrap();
 
         assert!(!response.accepted);
-        assert_eq!(response.rejection_code, Some(constants::error_code::ACK_TIMEOUT));
+        assert_eq!(
+            response.rejection_code,
+            Some(constants::error_code::ACK_TIMEOUT)
+        );
         assert!(response
             .rejection_reason
             .unwrap_or_default()

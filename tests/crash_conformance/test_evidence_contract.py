@@ -41,7 +41,7 @@ from conformance_contract import (  # noqa: E402
     summarize,
 )
 from harness import CrashHarness, read_child_line  # noqa: E402
-from test_crash_scenarios import _assert_recorded  # noqa: E402
+from test_crash_scenarios import _assert_passed  # noqa: E402
 
 
 def _completed(name: str, returncode: int, *markers: str) -> subprocess.CompletedProcess:
@@ -197,12 +197,58 @@ def test_unexpected_scenario_exception_is_error_row_and_main_fails(
 
 def test_nonzero_child_with_forged_fail_marker_is_rejected() -> None:
     with pytest.raises(AssertionError, match="harness exited 1"):
-        _assert_recorded("S1", _completed("S1", 1, "RESULT:S1:fail"))
+        _assert_passed("S1", _completed("S1", 1, "RESULT:S1:fail"))
 
 
-@pytest.mark.parametrize("status", ["pass", "fail"])
-def test_zero_exit_recorded_outcomes_are_accepted(status: str) -> None:
-    _assert_recorded("S1", _completed("S1", 0, f"RESULT:S1:{status}"))
+def test_only_a_pass_verdict_is_accepted() -> None:
+    _assert_passed("S1", _completed("S1", 0, "RESULT:S1:pass"))
+    with pytest.raises(AssertionError, match="did not hold"):
+        _assert_passed("S1", _completed("S1", 0, "RESULT:S1:fail"))
+
+
+def test_a_router_that_loses_its_messages_fails_the_suite() -> None:
+    """The real S2a scenario, with a router whose database is gone after the crash."""
+    code = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(HERE)!r})
+        import run_one
+
+        class LosesTheDatabase(run_one.CrashHarness):
+            def kill9(self, service):
+                super().kill9(service)
+                for path in self.workdir.glob("router.sqlite3*"):
+                    path.unlink()
+
+        run_one.CrashHarness = LosesTheDatabase
+        sys.argv = ["run_one.py", "S2a"]
+        run_one.main()
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=240, check=False,
+    )
+    assert "RESULT:S2a:fail" in completed.stdout, completed.stdout + completed.stderr
+    with pytest.raises(AssertionError, match="did not hold"):
+        _assert_passed("S2a", completed)
+
+
+def test_the_runner_records_a_failed_invariant_and_exits_with_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import run_scenarios
+
+    def scenario(verdict: str):
+        return lambda _harness: (verdict, f"measured {verdict}")
+
+    for failing, code in (("S3", 1), (None, 0)):
+        monkeypatch.setattr(run_scenarios, "SCENARIOS", tuple(
+            (name, f"invariant for {name}", scenario("fail" if name == failing else "pass"))
+            for name in REQUIRED_SCENARIOS))
+        scorecard = tmp_path / "scorecard.json"
+        monkeypatch.setattr(sys, "argv", ["run_scenarios.py", "--scorecard", str(scorecard)])
+        assert run_scenarios.main() == code
+        assert json.loads(scorecard.read_text())["summary"]["fail"] == code
 
 
 @pytest.mark.parametrize(
@@ -218,7 +264,7 @@ def test_contradictory_duplicate_or_wrong_markers_are_rejected(
     name: str, markers: tuple[str, ...]
 ) -> None:
     with pytest.raises(AssertionError):
-        _assert_recorded(name, _completed(name, 0, *markers))
+        _assert_passed(name, _completed(name, 0, *markers))
 
 
 def _result(name: str, status: str = "pass") -> dict[str, object]:

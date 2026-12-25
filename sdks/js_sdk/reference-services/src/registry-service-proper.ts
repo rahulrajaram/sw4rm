@@ -1,19 +1,11 @@
 #!/usr/bin/env tsx
 
+// Reference registry. Agents stay registered until they deregister (spec 14).
+
 import * as grpc from '@grpc/grpc-js';
-import { onShutdown } from './shutdown.ts';
-import { readFileSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { addHealthService, isMain, loadService, numberFromEnv, quoted, runService } from './service.ts';
 
-// Load the registry proto definitions
-import protoLoader from '@grpc/proto-loader';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-const registryProtoPath = join(__dirname, '../../../../protos/registry.proto');
-const commonProtoPath = join(__dirname, '../../../../protos/common.proto');
+const SERVICE = 'sw4rm.registry.RegistryService';
 
 interface AgentInfo {
   agent_id: string;
@@ -31,31 +23,9 @@ interface AgentInfo {
 
 class RegistryServiceImpl {
   private agents = new Map<string, AgentInfo>();
-  private heartbeatTimeout = 5 * 60 * 1000; // 5 minutes
 
   constructor() {
-    // Start heartbeat cleanup
-    setInterval(() => {
-      this.cleanupExpiredAgents();
-    }, 60000); // Check every minute
-
     console.log('Registry service initialized');
-  }
-
-  private cleanupExpiredAgents(): void {
-    const currentTime = Date.now();
-    const expiredAgents: string[] = [];
-
-    for (const [agentId, agentInfo] of this.agents.entries()) {
-      if (currentTime - agentInfo.last_heartbeat > this.heartbeatTimeout) {
-        expiredAgents.push(agentId);
-      }
-    }
-
-    for (const agentId of expiredAgents) {
-      this.agents.delete(agentId);
-      console.log(`Removed expired agent: ${agentId}`);
-    }
   }
 
   // gRPC service methods
@@ -66,7 +36,7 @@ class RegistryServiceImpl {
     if (!agent || !agent.agent_id) {
       callback({
         code: grpc.status.INVALID_ARGUMENT,
-        message: 'Agent descriptor and agent_id required'
+        details: 'Agent descriptor and agent_id required'
       });
       return;
     }
@@ -75,7 +45,7 @@ class RegistryServiceImpl {
     const currentTime = Date.now();
 
     if (this.agents.has(agentId)) {
-      console.warn(`Agent ${agentId} already registered, updating`);
+      console.warn(`Agent ${quoted(agentId)} already registered, updating`);
     }
 
     const agentInfo: AgentInfo = {
@@ -88,11 +58,11 @@ class RegistryServiceImpl {
       reasoning_connectors: agent.reasoning_connectors || [],
       registered_at: currentTime,
       last_heartbeat: currentTime,
-      health: {}
+      health: {},
     };
 
     this.agents.set(agentId, agentInfo);
-    console.log(`Registered agent: ${agentId} (${agent.name || 'Unnamed'})`);
+    console.log(`Registered agent: ${quoted(agentId)} (${quoted(agent.name || 'Unnamed')})`);
 
     callback(null, {
       accepted: true,
@@ -105,7 +75,7 @@ class RegistryServiceImpl {
     const agentId = request.agent_id;
 
     if (!this.agents.has(agentId)) {
-      console.warn(`Heartbeat from unregistered agent: ${agentId}`);
+      console.warn(`Heartbeat from unregistered agent: ${quoted(agentId)}`);
       callback(null, { ok: false });
       return;
     }
@@ -115,7 +85,7 @@ class RegistryServiceImpl {
     agentInfo.state = request.state;
     agentInfo.health = request.health || {};
 
-    console.debug(`Heartbeat from ${agentId}, state: ${request.state}`);
+    console.debug(`Heartbeat from ${quoted(agentId)}, state: ${request.state}`);
     callback(null, { ok: true });
   }
 
@@ -125,72 +95,31 @@ class RegistryServiceImpl {
 
     if (this.agents.has(agentId)) {
       this.agents.delete(agentId);
-      console.log(`Deregistered agent: ${agentId}, reason: ${request.reason || 'No reason'}`);
+      console.log(`Deregistered agent: ${quoted(agentId)}, reason: ${quoted(request.reason || 'No reason')}`);
       callback(null, { ok: true });
     } else {
-      console.warn(`Attempted to deregister unknown agent: ${agentId}`);
+      console.warn(`Attempted to deregister unknown agent: ${quoted(agentId)}`);
       callback(null, { ok: false });
     }
   }
 
-  getRegisteredAgents(): AgentInfo[] {
-    return Array.from(this.agents.values());
+  stop(): void {
+    console.log(`Final state: ${this.agents.size} registered agents`);
+    for (const agent of this.agents.values()) console.log(`  - ${quoted(agent.agent_id)}: ${quoted(agent.name)}`);
   }
 }
 
-async function serve(): Promise<void> {
-  console.log('🚀 Starting SW4RM Registry Service (JavaScript)');
-  console.log('===============================================');
-
+if (isMain(import.meta.url)) {
+  const registry = new RegistryServiceImpl();
   const server = new grpc.Server();
-  const registryService = new RegistryServiceImpl();
-
-  try {
-    // Load the proto definition
-    const packageDefinition = protoLoader.loadSync([registryProtoPath, commonProtoPath], {
-      keepCase: true,
-      longs: String,
-      enums: String,
-      defaults: true,
-      oneofs: true
-    });
-    
-    const proto = grpc.loadPackageDefinition(packageDefinition) as any;
-    
-    // Add the registry service
-    server.addService(proto.sw4rm.registry.RegistryService.service, {
-      RegisterAgent: registryService.registerAgent.bind(registryService),
-      Heartbeat: registryService.heartbeat.bind(registryService),
-      DeregisterAgent: registryService.deregisterAgent.bind(registryService)
-    });
-  } catch (error) {
-    console.warn('Could not load registry proto, using mock implementation');
-  }
-
-  const port = parseInt(process.env.REGISTRY_PORT || '50052', 10);
-  const addr = `0.0.0.0:${port}`;
-  
-  server.bindAsync(addr, grpc.ServerCredentials.createInsecure(), (err, port) => {
-    if (err) {
-      console.error('Failed to bind server:', err);
-      return;
-    }
-    
-    console.log(`📋 Registry service started on ${addr}`);
-    server.start();
+  server.addService(loadService('registry.proto', SERVICE), {
+    RegisterAgent: registry.registerAgent.bind(registry),
+    Heartbeat: registry.heartbeat.bind(registry),
+    DeregisterAgent: registry.deregisterAgent.bind(registry),
   });
-
-  // Handle graceful shutdown
-  onShutdown(() => {
-    const agents = registryService.getRegisteredAgents();
-    console.log(`Final state: ${agents.length} registered agents`);
-    agents.forEach(agent => {
-      console.log(`  - ${agent.agent_id}: ${agent.name}`);
-    });
-    server.forceShutdown();
+  addHealthService(server, [SERVICE]);
+  runService({
+    server, name: 'Registry', port: numberFromEnv('REGISTRY_PORT', 50052, 0, 65535), portSetting: 'REGISTRY_PORT',
+    stop: () => registry.stop(),
   });
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  serve().catch(console.error);
 }

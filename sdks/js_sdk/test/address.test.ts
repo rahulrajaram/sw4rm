@@ -65,6 +65,15 @@ describe('service addresses', () => {
     for (const address of Object.values(defaultEndpoints())) expect(address).toMatch(/^localhost:\d+$/);
   });
 
+  it.each(['', 'localhost', ':50051', 'localhost:0', 'localhost:99999', 'localhost:port', 'a b:1', '::1:50051'])(
+    'refuses the address %j and says what it expects', (address) => {
+      expect(() => new RegistryClient({ address })).toThrow(/expected host:port/);
+    });
+
+  it.each(['[::1]:50051', 'dns:///example.test:443', 'unix:/run/sw4rm.sock'])('accepts %s', (address) => {
+    expect(() => new RegistryClient({ address })).not.toThrow();
+  });
+
   it.each(['https://', 'HTTPS://'])('refuses %s instead of connecting without TLS', (prefix) => {
     const address = `${prefix}127.0.0.1:${port}`;
     vi.stubEnv('SW4RM_REGISTRY_ADDR', address);

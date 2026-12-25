@@ -1,9 +1,19 @@
 # 2.1 Installation
 
-Published packages remain **0.6.0**; the **0.7.0 development contract** requires
-using this checkout consistently for SDKs and reference servers. See
-[release status and migration](../release-status.md). Package installation does
-not upgrade running reference servers.
+The SDKs are on the public registries:
+
+```bash
+pip install sw4rm-sdk
+npm install @sw4rm/js-sdk
+cargo add sw4rm-sdk
+```
+
+For Elixir, add `{:sw4rm_sdk, "~> 0.7.0"}` to `deps` in `mix.exs`. Common Lisp is
+loaded from a source checkout.
+
+The packages contain only the libraries. The reference servers run from a source
+checkout, and installing a package does not upgrade them. Use the same version for
+both; see [release status and migration](../release-status.md).
 
 Install only the toolchains you need. The repo checkout is the source of truth for local example runs and proto generation.
 
@@ -11,11 +21,18 @@ Install only the toolchains you need. The repo checkout is the source of truth f
 
 | SDK | Minimum | Install |
 |---|---|---|
-| Python | Package metadata: 3.9+; repository verification: 3.11+ | Editable install from the repo root |
-| Rust | stable | Cargo install or local cargo run |
+| Python | 3.9+ for the package. 3.11 or later for the services and the A2A gateway. The package is tested with 3.9, 3.12 and 3.14, the services with 3.12 and 3.14, the gateway with 3.12 | Editable install from the repo root |
+| Rust | 1.89 | Cargo install or local cargo run |
 | JavaScript/TypeScript | Node.js 20+ | npm install in `sdks/js_sdk` |
-| Common Lisp | SBCL 2.3+ or CCL 1.12+ | Load the ASDF system from `sdks/cl_sdk` |
+| Common Lisp | Tested with SBCL 2.2.9 | Load the ASDF system from `sdks/cl_sdk` |
 | Elixir | Elixir 1.16+ | Work from the local `sdks/ex_sdk` checkout with `mix` |
+
+## Supported Platforms
+
+Everything is developed and tested on Linux x86-64. The Python and JavaScript
+packages contain no native code of their own and may work elsewhere, but nobody has
+tested macOS, Windows or ARM. On Windows, use WSL 2. The start and stop scripts of
+the reference services need Bash.
 
 ## Repo Setup
 
@@ -40,6 +57,9 @@ cd sdks/rust_sdk
 cargo run --example echo_agent
 ```
 
+This example runs by itself. An agent that uses `AgentRuntime` needs the Registry, the
+Router and the Scheduler to be running, or it does not start.
+
 ## JavaScript / TypeScript
 
 ```bash
@@ -50,15 +70,22 @@ npx tsx examples/echoAgent.ts --agent-id echo-1
 
 ## Common Lisp
 
+Install [Quicklisp](https://www.quicklisp.org/) first; it fetches the dependencies.
+The first load builds native bindings, which needs `gcc` and `libffi-dev`. Network calls
+also need the libgrpc runtime library.
+
 ```bash
 cd sdks/cl_sdk
-sbcl --load examples/echo-agent.lisp
+sbcl --load ~/quicklisp/setup.lisp \
+     --eval '(push (truename ".") asdf:*central-registry*)' \
+     --eval '(load "examples/echo-agent.lisp")'
 ```
 
 ## Elixir
 
 ```bash
 cd sdks/ex_sdk
+mix deps.get
 mix run examples/basic_agent.exs
 mix run examples/handoff.exs
 ```

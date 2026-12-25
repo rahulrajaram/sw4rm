@@ -86,41 +86,29 @@ class WorkflowEngine:
     def _validate_dag(self) -> None:
         """Validate the workflow DAG structure.
 
-        Checks for cycles using depth-first search with cycle detection.
+        Checks for cycles using depth-first search. It keeps its own stack, because
+        a long chain of nodes would exceed Python's recursion limit.
 
         Raises:
             CycleDetectedError: If a cycle is detected
         """
-        # Use DFS to detect cycles
-        visited = set()
-        rec_stack = set()
-        path = []
-
-        def visit(node_id: str) -> None:
-            if node_id in rec_stack:
-                # Cycle detected - find the cycle path
-                cycle_start = path.index(node_id)
-                cycle_path = path[cycle_start:] + [node_id]
-                raise CycleDetectedError(cycle_path)
-
-            if node_id in visited:
-                return
-
-            visited.add(node_id)
-            rec_stack.add(node_id)
-            path.append(node_id)
-
-            node = self.workflow.nodes[node_id]
-            for dep in node.depends_on:
-                visit(dep)
-
-            path.pop()
-            rec_stack.remove(node_id)
-
-        # Visit all nodes to ensure we catch disconnected components
-        for node_id in self.workflow.nodes:
-            if node_id not in visited:
-                visit(node_id)
+        nodes = self.workflow.nodes
+        finished: set[str] = set()
+        for start in nodes:
+            if start in finished:
+                continue
+            path = {start: iter(nodes[start].depends_on)}  # in order, with what is left
+            while path:
+                node_id = next(reversed(path))
+                dep = next(path[node_id], None)
+                if dep is None:
+                    finished.add(node_id)
+                    del path[node_id]
+                elif dep in path:
+                    names = list(path)
+                    raise CycleDetectedError(names[names.index(dep):] + [dep])
+                elif dep not in finished:
+                    path[dep] = iter(nodes[dep].depends_on)
 
     def topological_sort(self) -> list[str]:
         """Compute topological ordering of workflow nodes.
@@ -294,8 +282,12 @@ class WorkflowEngine:
     ) -> WorkflowState:
         """Execute the workflow from start to completion.
 
-        Executes nodes in topological order, supporting parallel execution of
-        independent nodes. Optionally supports checkpointing for long-running workflows.
+        Executes the nodes one after another in topological order. The engine does
+        not look at trigger types. It is up to you to start the workflow.
+
+        If a node fails, its exception ends the run and the state is lost. To
+        continue later, run ``resume_from_checkpoint(WorkflowState(workflow_id))``
+        instead: that updates your state object as it goes.
 
         Args:
             initial_data: Initial data to populate workflow state shared_data
@@ -335,10 +327,12 @@ class WorkflowEngine:
         """Resume workflow execution from a checkpoint.
 
         Continues execution from a previously checkpointed state,
-        skipping completed nodes.
+        skipping completed nodes. Nodes that failed, or were running when the
+        process ended, run again.
 
         Args:
-            state: Previously checkpointed workflow state
+            state: Previously checkpointed workflow state. It is updated in place,
+                so it holds the progress also if a node fails.
 
         Returns:
             Updated WorkflowState with execution results
@@ -357,6 +351,8 @@ class WorkflowEngine:
 
             # Ensure node state exists
             if not node_state:
+                state.node_states[node_id] = NodeState(node_id=node_id)
+            elif node_state.status in (NodeStatus.FAILED, NodeStatus.RUNNING):
                 state.node_states[node_id] = NodeState(node_id=node_id)
 
             # Execute node if ready

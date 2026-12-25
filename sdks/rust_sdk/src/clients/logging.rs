@@ -1,25 +1,29 @@
 use crate::proto::sw4rm::logging::logging_service_client::LoggingServiceClient;
 use crate::proto::sw4rm::logging::{IngestResponse, LogEvent as ProtoLogEvent};
-use crate::{Error, Result};
+use std::time::Duration;
+use crate::transport::{self, Connection, DEFAULT_DEADLINE};
+use crate::Result;
 use prost_types;
-use tonic::transport::{Channel, Endpoint};
 
 /// Client for interacting with the SW4RM Logging service
 #[derive(Debug, Clone)]
 pub struct LoggingClient {
-    client: LoggingServiceClient<Channel>,
+    client: LoggingServiceClient<Connection>,
 }
 
 impl LoggingClient {
-    /// Create a new logging client
+    /// Connect to the logging service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`](crate::Error::Timeout).
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("logging", endpoint, timeout).await?;
         Ok(Self {
-            client: LoggingServiceClient::new(channel),
+            client: LoggingServiceClient::new(connection),
         })
     }
 

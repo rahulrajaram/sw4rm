@@ -29,7 +29,7 @@
 //! | Variable | Default | Description |
 //! |----------|---------|-------------|
 //! | `ANTHROPIC_API_KEY` | - | API key |
-//! | `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-4-20250514` | Default model |
+//! | `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-5-6` | Default model |
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -39,9 +39,10 @@ use reqwest::Client;
 use serde_json::json;
 use tokio_stream::Stream;
 
-use super::client::{LlmClient, LlmError, LlmResponse, LlmResult};
-use super::groq::{estimate_tokens, map_http_status, map_reqwest_error, resolve_api_key};
+use super::client::{env_setting, LlmClient, LlmError, LlmResponse, LlmResult};
+use super::groq::{estimate_tokens, http_client, map_http_status, map_reqwest_error, resolve_api_key};
 use super::rate_limiter;
+use super::sse::{self, Event};
 
 /// Base URL for the Anthropic Messages API.
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -50,7 +51,7 @@ const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Default model when no override is provided.
-const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
+const DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 
 /// LLM client for the Anthropic Claude API.
 ///
@@ -62,28 +63,37 @@ const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
 ///
 /// ```rust,no_run
 /// use sw4rm_sdk::llm::AnthropicClient;
-/// use sw4rm_sdk::llm::LlmClient;
+/// use sw4rm_sdk::llm::{LlmClient};
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let client = AnthropicClient::new(None, None, None)?;
 /// let response = client.query(
 ///     "What is the meaning of life?",
 ///     Some("You are a thoughtful philosopher."),
-///     4096,
-///     1.0,
+///     16_000,
+///     f64::NAN,
 ///     None,
 /// ).await?;
 /// println!("{}", response.content);
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AnthropicClient {
     api_key: String,
     default_model: String,
     http_client: Client,
-    #[allow(dead_code)]
-    timeout_secs: u64,
+    pub(super) url: String,
+}
+
+/// The API key is left out.
+impl std::fmt::Debug for AnthropicClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnthropicClient")
+            .field("default_model", &self.default_model)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AnthropicClient {
@@ -94,7 +104,7 @@ impl AnthropicClient {
     /// * `api_key` - Explicit API key. Falls back to `ANTHROPIC_API_KEY` env var,
     ///   then `~/.anthropic` file.
     /// * `default_model` - Default model name. Falls back to
-    ///   `ANTHROPIC_DEFAULT_MODEL` env var, then `"claude-sonnet-4-20250514"`.
+    ///   `ANTHROPIC_DEFAULT_MODEL` env var, then `"claude-sonnet-5-6"`.
     /// * `timeout_secs` - HTTP request timeout in seconds. Defaults to 300.
     ///
     /// # Errors
@@ -107,16 +117,13 @@ impl AnthropicClient {
     ) -> LlmResult<Self> {
         let resolved_model = default_model
             .map(String::from)
-            .or_else(|| std::env::var("ANTHROPIC_DEFAULT_MODEL").ok())
+            .or_else(|| env_setting("ANTHROPIC_DEFAULT_MODEL"))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
         let resolved_key = resolve_api_key(api_key, "ANTHROPIC_API_KEY", ".anthropic")?;
 
         let timeout = timeout_secs.unwrap_or(300);
-        let http_client = Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout))
-            .build()
-            .map_err(|e| LlmError::Http(format!("Failed to create HTTP client: {}", e)))?;
+        let http_client = http_client(timeout)?;
 
         tracing::info!(model = %resolved_model, "Initialized Anthropic LLM client");
 
@@ -124,7 +131,7 @@ impl AnthropicClient {
             api_key: resolved_key,
             default_model: resolved_model,
             http_client,
-            timeout_secs: timeout,
+            url: ANTHROPIC_API_URL.to_string(),
         })
     }
 
@@ -142,8 +149,10 @@ impl AnthropicClient {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
-            "temperature": temperature,
         });
+        if !temperature.is_nan() {
+            body["temperature"] = json!(temperature);
+        }
 
         if let Some(sys) = system_prompt {
             body["system"] = json!(sys);
@@ -187,7 +196,7 @@ impl LlmClient for AnthropicClient {
             false,
         );
 
-        let request = self.add_headers(self.http_client.post(ANTHROPIC_API_URL));
+        let request = self.add_headers(self.http_client.post(&self.url));
 
         let response = request
             .json(&body)
@@ -199,15 +208,7 @@ impl LlmClient for AnthropicClient {
 
         if !status.is_success() {
             let body_text = response.text().await.unwrap_or_default();
-            // Check for billing/credit errors in the body
-            let lower = body_text.to_lowercase();
-            if lower.contains("credit balance") || lower.contains("billing") {
-                return Err(LlmError::Authentication(format!(
-                    "Anthropic billing error: {}",
-                    body_text
-                )));
-            }
-            return Err(map_http_status(status.as_u16(), &body_text, "Anthropic"));
+            return Err(status_error(status.as_u16(), &body_text));
         }
 
         rate_limiter::record_success();
@@ -227,7 +228,7 @@ impl LlmClient for AnthropicClient {
         temperature: f64,
         model_override: Option<&str>,
     ) -> LlmResult<Pin<Box<dyn Stream<Item = LlmResult<String>> + Send>>> {
-        let use_model = model_override.unwrap_or(&self.default_model).to_string();
+        let use_model = model_override.unwrap_or(&self.default_model);
         let estimated = estimate_tokens(prompt, system_prompt);
         rate_limiter::acquire(estimated).await?;
 
@@ -236,11 +237,11 @@ impl LlmClient for AnthropicClient {
             system_prompt,
             max_tokens,
             temperature,
-            &use_model,
+            use_model,
             true,
         );
 
-        let request = self.add_headers(self.http_client.post(ANTHROPIC_API_URL));
+        let request = self.add_headers(self.http_client.post(&self.url));
 
         let response = request
             .json(&body)
@@ -251,14 +252,22 @@ impl LlmClient for AnthropicClient {
         let status = response.status();
         if !status.is_success() {
             let body_text = response.text().await.unwrap_or_default();
-            return Err(map_http_status(status.as_u16(), &body_text, "Anthropic"));
+            return Err(status_error(status.as_u16(), &body_text));
         }
 
         let byte_stream = response.bytes_stream();
-        let stream = anthropic_sse_stream(byte_stream);
+        let stream = sse::text_stream(byte_stream, "Anthropic", read_event);
 
         Ok(Box::pin(stream))
     }
+}
+
+fn status_error(status: u16, body: &str) -> LlmError {
+    let lower = body.to_lowercase();
+    if lower.contains("credit balance") || lower.contains("billing") {
+        return LlmError::Authentication(format!("Anthropic billing error: {body}"));
+    }
+    map_http_status(status, body, "Anthropic")
 }
 
 /// Parse an Anthropic Messages API response JSON.
@@ -271,13 +280,19 @@ fn parse_anthropic_response(
     // Extract text from content blocks
     let mut text_parts = Vec::new();
     if let Some(content) = resp.get("content").and_then(|v| v.as_array()) {
-        for block in content {
+        // A thinking model sends its thoughts as blocks of another type.
+        for block in content.iter().filter(|block| block["type"] == "text") {
             if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
                 text_parts.push(text.to_string());
             }
         }
     }
     let content = text_parts.join("").trim().to_string();
+
+    let stop_reason = resp.get("stop_reason").and_then(|v| v.as_str());
+    if content.is_empty() && stop_reason.is_some_and(sse::is_token_limit) {
+        return Err(sse::no_text("Anthropic"));
+    }
 
     let model = resp
         .get("model")
@@ -304,89 +319,37 @@ fn parse_anthropic_response(
         content,
         model,
         usage,
-        metadata: HashMap::new(),
+        metadata: stop_reason
+            .map(|reason| ("stop_reason".to_string(), json!(reason)))
+            .into_iter()
+            .collect(),
     })
 }
 
-/// Create a stream that extracts text deltas from an Anthropic SSE byte stream.
+/// Interpret one event of an Anthropic stream.
 ///
-/// Anthropic streaming uses SSE with event types. Content text deltas arrive
-/// as `event: content_block_delta` with `data: {"type": "content_block_delta",
-/// "delta": {"type": "text_delta", "text": "..."}}`.
-fn anthropic_sse_stream(
-    byte_stream: impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
-) -> impl Stream<Item = LlmResult<String>> + Send {
-    use futures::StreamExt;
-
-    futures::stream::unfold(
-        (Box::pin(byte_stream), String::new()),
-        |(mut stream, mut buf)| async move {
-            loop {
-                // Try to extract a complete line from the buffer
-                if let Some(newline_pos) = buf.find('\n') {
-                    let line = buf[..newline_pos].trim().to_string();
-                    buf = buf[newline_pos + 1..].to_string();
-
-                    if line.starts_with("data: ") {
-                        let data = &line[6..];
-
-                        // Check for stream end
-                        if data.contains("\"type\":\"message_stop\"")
-                            || data.contains("\"type\": \"message_stop\"")
-                        {
-                            rate_limiter::record_success();
-                            return None;
-                        }
-
-                        match serde_json::from_str::<serde_json::Value>(data) {
-                            Ok(json) => {
-                                // Extract text delta from content_block_delta events
-                                if json.get("type").and_then(|v| v.as_str())
-                                    == Some("content_block_delta")
-                                {
-                                    if let Some(text) = json
-                                        .pointer("/delta/text")
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        if !text.is_empty() {
-                                            return Some((
-                                                Ok(text.to_string()),
-                                                (stream, buf),
-                                            ));
-                                        }
-                                    }
-                                }
-                                // Other event types (message_start, content_block_start, etc.)
-                                continue;
-                            }
-                            Err(e) => {
-                                tracing::debug!(line = %data, error = %e, "Anthropic SSE parse skip");
-                                continue;
-                            }
-                        }
-                    }
-                    // Not a data line (could be event: line or empty), skip
-                    continue;
-                }
-
-                // Need more data from the byte stream
-                match stream.next().await {
-                    Some(Ok(bytes)) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        continue;
-                    }
-                    Some(Err(e)) => {
-                        return Some((
-                            Err(LlmError::Http(format!("Stream error: {}", e))),
-                            (stream, buf),
-                        ));
-                    }
-                    None => {
-                        rate_limiter::record_success();
-                        return None;
-                    }
-                }
-            }
+/// Only `text_delta` is part of the answer: a thinking model also sends its
+/// thoughts as deltas.
+fn read_event(data: &str) -> Event {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+        return Event::Failed(LlmError::Serialization(
+            "Anthropic sent an event that is not JSON".to_string(),
+        ));
+    };
+    let text = |pointer: &str| json.pointer(pointer).and_then(|v| v.as_str());
+    match text("/type") {
+        Some("content_block_delta") if text("/delta/type") == Some("text_delta") => {
+            Event::Text(text("/delta/text").unwrap_or_default().to_string())
+        }
+        Some("message_delta") => match text("/delta/stop_reason") {
+            Some(reason) => Event::Stopped(reason.to_string()),
+            None => Event::Other,
         },
-    )
+        Some("message_stop") => Event::End,
+        Some("error") => Event::Failed(LlmError::Api(format!(
+            "Anthropic stream error: {}",
+            json["error"]
+        ))),
+        _ => Event::Other,
+    }
 }

@@ -8,22 +8,19 @@
 
 ;;;; Client Class
 
+(defun %negotiation-room-unimplemented (operation)
+  (error 'rpc-error
+         :message (format nil "~A is not implemented by negotiation-room-client. Use ~
+protocol-client with the RPCs of sw4rm.negotiation_room.NegotiationRoomService" operation)
+         :status-code "UNIMPLEMENTED" :details "no network call was made"))
+
 (defclass negotiation-room-client (base-client)
   ()
   (:documentation "Client for managing negotiation room operations.
 
-The negotiation room client manages the lifecycle of artifact proposals
-through the multi-agent review process:
-
-Workflow:
-  1. Producer submits an artifact proposal
-  2. Critics evaluate and submit votes
-  3. Coordinator retrieves votes and makes decision
-  4. Decision is stored and made available
-
-This is a local client (not gRPC-based) that uses in-memory or file-based
-storage for proposals, votes, and decisions. For distributed deployments,
-use a shared storage backend.
+Not implemented: every operation signals RPC-ERROR with UNIMPLEMENTED. Use
+PROTOCOL-CLIENT with the RPCs of sw4rm.negotiation_room.NegotiationRoomService,
+or, within one process, IN-MEMORY-NEGOTIATION-ROOM-STORE.
 
 Note: This differs from the NegotiationService (negotiation.lisp) which
 handles general multi-agent negotiations. The negotiation room is specifically
@@ -56,9 +53,7 @@ Example:
 (defmethod create-room ((client negotiation-room-client) room-id
                         &key description metadata)
   ;; Stub: Local implementation would use in-memory or file-based storage
-  (error 'rpc-error
-         :message "CreateRoom not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "CreateRoom"))
 
 (defgeneric submit-artifact (client artifact-proposal)
   (:documentation "Submit an artifact proposal for multi-agent review.
@@ -95,9 +90,7 @@ Example:
 
 (defmethod submit-artifact ((client negotiation-room-client) artifact-proposal)
   ;; Stub: Local implementation would save to storage backend
-  (error 'rpc-error
-         :message "SubmitArtifact not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "SubmitArtifact"))
 
 (defgeneric add-critique (client vote)
   (:documentation "Submit a critic's vote for an artifact.
@@ -138,9 +131,7 @@ Example:
 
 (defmethod add-critique ((client negotiation-room-client) vote)
   ;; Stub: Local implementation would validate and store vote
-  (error 'rpc-error
-         :message "AddCritique not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "AddCritique"))
 
 (defgeneric score-artifact (client artifact-id)
   (:documentation "Retrieve all votes for a specific artifact.
@@ -166,9 +157,7 @@ Example:
 
 (defmethod score-artifact ((client negotiation-room-client) artifact-id)
   ;; Stub: Local implementation would retrieve votes from storage
-  (error 'rpc-error
-         :message "ScoreArtifact not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "ScoreArtifact"))
 
 (defgeneric get-room-status (client room-id)
   (:documentation "Get the status and statistics of a negotiation room.
@@ -198,9 +187,7 @@ Example:
 
 (defmethod get-room-status ((client negotiation-room-client) room-id)
   ;; Stub: Local implementation would aggregate statistics from storage
-  (error 'rpc-error
-         :message "GetRoomStatus not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "GetRoomStatus"))
 
 ;;;; Additional Helper Methods
 
@@ -228,9 +215,7 @@ Example:
 
 (defmethod get-decision ((client negotiation-room-client) artifact-id)
   ;; Stub: Local implementation would retrieve decision from storage
-  (error 'rpc-error
-         :message "GetDecision not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "GetDecision"))
 
 (defgeneric wait-for-decision (client artifact-id &key timeout-s poll-interval-s)
   (:documentation "Wait for a decision to be made on an artifact.
@@ -259,6 +244,4 @@ Example:
 (defmethod wait-for-decision ((client negotiation-room-client) artifact-id
                               &key (timeout-s 30.0) (poll-interval-s 0.1))
   ;; Stub: Local implementation would poll storage for decision
-  (error 'rpc-error
-         :message "WaitForDecision not implemented - requires storage backend integration"
-         :status-code "UNIMPLEMENTED" :details "Stub implementation"))
+  (%negotiation-room-unimplemented "WaitForDecision"))

@@ -38,6 +38,7 @@ import {
   AckStage,
   ACKLifecycleManager,
   ActivityBuffer,
+  createResilientIncomingStream,
 } from '../src/index.js';
 import type { AgentDescriptor } from '../src/clients/registry.js';
 import type { EnvelopeWire, StreamItem } from '../src/clients/router.js';
@@ -81,6 +82,16 @@ function parseCliArgs(): CliArgs {
     worktreeAddr: values.worktree as string,
     dataDir: values['data-dir'] as string,
   };
+}
+
+/** Whether a JSON payload names another agent in `to`: the router sends every message to every agent. */
+function isForAnother(payload: Uint8Array | undefined, agentId: string): boolean {
+  try {
+    const { to } = JSON.parse(Buffer.from(payload ?? []).toString());
+    return typeof to === 'string' && to !== agentId;
+  } catch {
+    return false; // Not JSON, so it names nobody.
+  }
 }
 
 /**
@@ -258,14 +269,10 @@ class AdvancedAgent {
       correlation_id: envelope.correlation_id,
     });
 
-    try {
-      const result = await this.router.sendMessage(responseEnvelope);
-      console.log(`[Data] Echo sent: accepted=${result.accepted}`);
-      return 'data_processed';
-    } catch (err) {
-      console.error('[Data] Echo failed:', err);
-      return 'data_echo_failed';
-    }
+    const result = await this.router.sendMessage(responseEnvelope);
+    console.log(`[Data] Echo sent: accepted=${result.accepted}`);
+    if (!result.accepted) throw new Error(`echo refused: ${result.reason}`);
+    return 'data_processed';
   }
 
   /**
@@ -454,15 +461,16 @@ class AdvancedAgent {
       console.log(`[Register] Accepted: ${result.accepted}, Reason: ${result.reason ?? 'none'}`);
       return result.accepted;
     } catch (err) {
-      console.error('[Register] Failed:', err);
+      console.error(`[Register] No registry: ${(err as Error).message}`);
+      console.error('[Register] Start the services first; see reference-services/README.md');
       return false;
     }
   }
 
   /**
-   * Process a single incoming message.
+   * Process a single incoming message. Returns false if its handler failed.
    */
-  private async processMessage(envelope: EnvelopeWire): Promise<void> {
+  private async processMessage(envelope: EnvelopeWire): Promise<boolean> {
     const messageId = envelope.message_id;
     const messageType = envelope.message_type;
 
@@ -476,7 +484,7 @@ class AdvancedAgent {
     if (!handler) {
       console.log(`[Process] No handler for type ${messageType}`);
       this.ackManager.mark(messageId, AckStage.REJECTED, 'no_handler');
-      return;
+      return true;
     }
 
     // Execute handler
@@ -485,9 +493,11 @@ class AdvancedAgent {
       const result = await handler(envelope);
       this.ackManager.mark(messageId, AckStage.FULFILLED, result);
       console.log(`[Process] Completed: ${result}`);
+      return true;
     } catch (err) {
       console.error('[Process] Handler failed:', err);
       this.ackManager.mark(messageId, AckStage.FAILED, String(err));
+      return false;
     }
   }
 
@@ -497,19 +507,18 @@ class AdvancedAgent {
   async run(): Promise<void> {
     console.log(`[Run] Starting message loop for ${this.agentId}`);
 
-    const stream = this.router.streamIncoming(this.agentId);
+    const stream = createResilientIncomingStream(this.router, this.agentId);
 
     stream.on('data', async (item: StreamItem) => {
       if (this.stopRequested) return;
-      await this.processMessage(item.msg);
+      // Without an acknowledgement the router delivers the message again.
+      if (!isForAnother(item.msg.payload, this.agentId) && !(await this.processMessage(item.msg))) return;
+      await this.router.ackStreamItem(this.agentId, item)
+        .catch((err) => console.error(`[Run] Will be delivered again: ${err.message}`));
     });
 
-    stream.on('error', (err: Error) => {
-      console.error('[Run] Stream error:', err.message);
-    });
-
-    stream.on('end', () => {
-      console.log('[Run] Stream ended');
+    stream.on('reconnecting', (_delay: number, err?: Error) => {
+      console.error(`[Run] Reconnecting: ${err?.message ?? 'stream ended'}`);
     });
 
     // Keep running
@@ -586,7 +595,7 @@ async function main(): Promise<number> {
 }
 
 // Entry point
-main().catch((err) => {
+main().then((code) => process.exit(code)).catch((err) => {
   console.error('[Fatal] Unhandled error:', err);
   process.exit(1);
 });

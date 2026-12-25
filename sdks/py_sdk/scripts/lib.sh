@@ -14,78 +14,52 @@ detect_compose() {
   export COMPOSE_CMD
 }
 
-# Check if a port is free
+# Check that nothing listens on a TCP port
 check_port_free() {
   local port="$1"
   if command -v lsof &>/dev/null; then
-    ! lsof -i :"$port" &>/dev/null
+    ! lsof -nP -iTCP:"$port" -sTCP:LISTEN &>/dev/null
   elif command -v ss &>/dev/null; then
-    ! ss -tuln | grep -q ":$port "
+    ! ss -tln | grep -q ":$port "
   elif command -v netstat &>/dev/null; then
-    ! netstat -tuln | grep -q ":$port "
+    ! netstat -tln | grep -q ":$port "
   else
     # Assume free if we can't check
     return 0
   fi
 }
 
-# Succeed if process $1 is running and its command line matches one of the
-# patterns that follow. A stale pidfile can name a PID that now belongs to
-# something else.
-pid_matches() {
-  local pid="$1" command pattern
-  shift
-  command="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 1
-  for pattern in "$@"; do
-    [[ "$command" =~ $pattern ]] && return 0
-  done
-  return 1
+# When a process started. A PID may later be given to another process, but not
+# with the same start time.
+process_start_time() {
+  LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null
 }
 
-# Kill local service processes: first via the given PIDFILES (TERM, then KILL
-# if still alive), then via pattern-matched process kills for stale or missing
-# pidfiles. A PID from a pidfile is signalled only while its command line matches
-# one of the patterns. Arguments before `--` are pidfiles; arguments after are `pkill -f`
-# patterns. Never fails the caller under `set -e` when no process matches.
-kill_from_pidfiles_then_patterns() {
-  local -a pidfiles=() patterns=()
-  local arg seen_separator=0
-  for arg in "$@"; do
-    if [[ "$arg" == "--" ]]; then
-      seen_separator=1
-    elif [[ "$seen_separator" == 0 ]]; then
-      pidfiles+=("$arg")
-    else
-      patterns+=("$arg")
-    fi
-  done
+# Record a process in a pidfile, for stop_from_pidfile
+write_pidfile() {
+  printf '%s\n%s\n' "$1" "$(process_start_time "$1")" > "$2"
+}
 
-  local pidfile pid
-  for pidfile in "${pidfiles[@]}"; do
-    if [[ -f "$pidfile" ]]; then
-      pid="$(cat "$pidfile" 2>/dev/null)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && pid_matches "$pid" "${patterns[@]}"; then
-        kill "$pid" 2>/dev/null || true
-        for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-          pid_matches "$pid" "${patterns[@]}" || break
-          sleep 0.2
-        done
-        # Still our service after the TERM grace window: force kill.
-        if pid_matches "$pid" "${patterns[@]}"; then
-          kill -9 "$pid" 2>/dev/null || true
-        fi
-      fi
-      rm -f "$pidfile"
-    fi
+# Stop the process that a pidfile names, by force if it is still there after
+# 10 s, and remove the file. Fails if there was nothing to stop, or if the process
+# is still there; the file then stays. Processes that no pidfile names are never
+# touched.
+stop_from_pidfile() {
+  local pidfile="$1" pid started
+  [[ -f "$pidfile" ]] || return 1
+  { read -r pid; read -r started; } < "$pidfile" || true
+  is_recorded() {  # A zombie has ended, even if nothing reaps it.
+    [[ -n "$started" && "$(process_start_time "$pid")" == "$started" ]] \
+      && [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" != Z* ]]
+  }
+  [[ "$pid" =~ ^[0-9]+$ ]] && is_recorded || { rm -f "$pidfile"; return 1; }
+  kill "$pid" 2>/dev/null || true
+  local _attempt
+  for _attempt in {1..60}; do
+    is_recorded || { rm -f "$pidfile"; return 0; }
+    [[ "$_attempt" -le 50 ]] || kill -9 "$pid" 2>/dev/null || true
+    sleep 0.2
   done
-
-  local pattern
-  for pattern in "${patterns[@]}"; do
-    pkill -f "$pattern" 2>/dev/null || true
-  done
-  sleep 0.2
-  for pattern in "${patterns[@]}"; do
-    pkill -9 -f "$pattern" 2>/dev/null || true
-  done
-  return 0
+  echo "Error: process $pid of $pidfile is still running" >&2
+  return 1
 }

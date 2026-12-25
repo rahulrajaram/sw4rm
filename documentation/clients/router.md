@@ -6,8 +6,8 @@ The Router client talks to `sw4rm.router.RouterService`. Use it to:
 - Stream incoming deliveries for a receiving agent.
 - Acknowledge completed deliveries to release the pending row.
 
-The 0.7.0 development contract adds consumer acknowledgements to sending and
-streaming. Published 0.6.0 clients require migration before using this
+Version 0.7.0 added consumer acknowledgements to sending and
+streaming. 0.6.0 clients require migration before using this
 delivery behavior.
 
 ## 6.2.1. Wire operations
@@ -46,7 +46,12 @@ port `50051`.
 
 An acknowledgement has two outcomes: delivered, or permanent failure. Both
 release the row. A transient processing failure should leave the item unacked.
-The Python reference router redelivers on reconnect or lease expiry.
+The reference routers redeliver on reconnect or lease expiry.
+
+The lease is 30 seconds (`SW4RM_DELIVERY_LEASE_SECONDS` on the router), and an agent
+cannot extend it. If your work can take longer, store the message durably,
+acknowledge it, and then do the work. Otherwise the message arrives again while you
+are still working on it.
 
 `recorded=false` means no eligible in-flight row was released: the sequence may
 be unknown, already acknowledged, expired to pending, or owned by another agent.
@@ -83,7 +88,7 @@ complete Python example.
 
 ### Usage example
 
-```python
+```python title="Fragment: needs handle_message"
 import grpc
 from sw4rm.clients import RouterClient
 
@@ -99,7 +104,7 @@ for item in router.stream_incoming("worker-1"):
         continue
 ```
 
-```typescript
+```typescript title="Illustrative: only the Python samples are run in CI"
 import { RouterClient } from '@sw4rm/js-sdk';
 
 const router = new RouterClient({ address: 'localhost:50051' });
@@ -113,7 +118,7 @@ stream.on('data', async (item) => {
 });
 ```
 
-```rust
+```rust title="Illustrative: only the Python samples are run in CI"
 use sw4rm_sdk::clients::RouterClient;
 use tokio_stream::StreamExt;
 
@@ -140,8 +145,8 @@ operation was approved. Application `Ack` envelopes and their lifecycle are a
 separate mechanism.
 
 The Python reference router retains pending state in SQLite; it is a
-single-process implementation. Rust and JavaScript reference/demo servers do
-not implement this complete recovery path. See
+single-process implementation. The JavaScript and Rust ones redeliver in
+the same way, but keep their messages in memory and lose them when they stop. See
 [implementation coverage](../protocol/implementation.md) and
 [upgrade instructions](../release-status.md).
 

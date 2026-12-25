@@ -283,10 +283,35 @@
     :type (or null function)
     :initform nil
     :documentation "Custom logger function (timestamp level message)"))
-  (:documentation "Interceptor that logs requests and responses."))
+  (:documentation "Interceptor that logs requests and responses.
+                   It logs the values of the identifying fields and the names
+                   of the others, because the content may be private."))
 
 (defmethod interceptor-name ((interceptor logging-interceptor))
   "logging")
+
+(defparameter *loggable-fields*
+  '(:message-id :correlation-id :idempotency-token :producer-id :agent-id
+    :sequence-number :retry-count :message-type :content-type :content-length
+    :delivery-seq :ack-for-message-id :ack-stage :error-code :accepted :recorded)
+  "Fields that LOGGING-INTERCEPTOR logs with their values.")
+
+(defun %loggable (data)
+  "Return DATA, a plist, alist or hash table, without values that may be private."
+  (flet ((field (key value)
+           (list key (if (and (member key *loggable-fields* :test #'string-equal)
+                              (typep value '(or number string symbol)))
+                         value
+                         "..."))))
+    (cond ((hash-table-p data)
+           (loop for key being the hash-keys of data using (hash-value value)
+                 append (field key value)))
+          ((and (consp data) (every #'consp data))
+           (loop for (key . value) in data append (field key value)))
+          ((and (consp data) (null (cdr (last data))) (evenp (length data)))
+           (loop for (key value) on data by #'cddr append (field key value)))
+          ((null data) nil)
+          (t (type-of data)))))
 
 (defun default-log-function (timestamp level message)
   "Default logging function that prints to *standard-output*.
@@ -320,7 +345,7 @@
   (when (log-requests interceptor)
     (log-message interceptor
                 (log-level interceptor)
-                (format nil "Request: ~A" request)))
+                (format nil "Request: ~A" (%loggable request))))
   request)
 
 (defmethod on-response ((interceptor logging-interceptor) response context)
@@ -336,7 +361,7 @@
   (when (log-responses interceptor)
     (log-message interceptor
                 (log-level interceptor)
-                (format nil "Response: ~A" response)))
+                (format nil "Response: ~A" (%loggable response))))
   response)
 
 ;;; Header Interceptor

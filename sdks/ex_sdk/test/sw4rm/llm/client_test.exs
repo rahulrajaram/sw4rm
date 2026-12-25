@@ -7,8 +7,8 @@ defmodule Sw4rm.LLM.ClientTest do
     test "returns defaults when given empty list" do
       result = Client.extract_opts([])
       assert result.system_prompt == nil
-      assert result.max_tokens == 4096
-      assert result.temperature == 1.0
+      assert result.max_tokens == 16_000
+      assert result.temperature == nil
       assert result.model == nil
     end
 

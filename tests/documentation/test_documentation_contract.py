@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -244,3 +245,72 @@ def test_checked_call_without_an_sdk_definition_fails(tmp_path: Path) -> None:
     (repo / "sdks/py_sdk/sw4rm/envelope.py").write_text("", encoding="utf-8")
     (repo / "documentation/first-agent.md").write_text("```python\nbuild_envelope()\n```\n", encoding="utf-8")
     assert any("cannot find" in issue.message for issue in checker.check_documentation(repo))
+
+
+def test_links_to_this_repository_on_github_must_exist(tmp_path):
+    (tmp_path / "LICENSE").write_text("text")
+    base = "https://github.com/rahulrajaram/sw4rm/blob/master/"
+    (tmp_path / "README.md").write_text(f"[ok]({base}LICENSE)\n[dead]({base}GONE.md#part)\n")
+    assert [issue.line for issue in checker.check_local_links(tmp_path)] == [2]
+
+
+def test_the_readme_is_also_the_pypi_page_so_its_links_are_absolute():
+    targets = re.findall(r"\]\(([^)]+)\)", (ROOT / "README.md").read_text())
+    assert targets and [target for target in targets if not target.startswith("https://")] == []
+
+
+@pytest.mark.parametrize("line", ["Published packages are 0.6.0.", "0.7.0, currently unpublished", "The development target",
+                                  "pip install sw4rm-sdk==0.6.0", "npm install @sw4rm/js-sdk@0.6.0"])
+def test_wording_that_a_release_makes_wrong_is_refused(tmp_path, line):
+    (tmp_path / "README.md").write_text(f"Fine: pip install sw4rm-sdk\n{line}\n")
+    assert [issue.line for issue in checker.check_version_wording(tmp_path)] == [2]
+
+
+def test_dead_links_in_the_built_site_are_found(tmp_path):
+    (tmp_path / "quickstart").mkdir()
+    (tmp_path / "quickstart/index.html").write_text('<a href="..">up</a>')
+    (tmp_path / "index.html").write_text(
+        '<a href="quickstart/">ok</a><a href="https://example.com/x">external</a>\n<a href="quickstart/index/">dead</a>')
+    assert [(issue.line, issue.kind) for issue in checker.check_site(tmp_path)] == [(2, "site")]
+
+
+def test_the_deployment_guide_only_names_settings_that_code_reads():
+    guide = (ROOT / "documentation/examples/deployment.md").read_text()
+    named = set(re.findall(r"^export (\w+)=|^Environment=(\w+)=|- name: ([A-Z][A-Z0-9_]+)$", guide, re.MULTILINE))
+    named = {name for groups in named for name in groups if name} | set(
+        re.findall(r"`((?:REFERENCE|SW4RM|ROUTER|REGISTRY|SCHEDULER|A2A|COORDINATION|OTEL)_[A-Z0-9_]+)`", guide))
+    sources = [path for folder in ("sdks/py_sdk/sw4rm", "sdks/py_sdk/reference-services", "a2a_gateway")
+               for path in (ROOT / folder).rglob("*.py") if "protos" not in path.parts and "tests" not in path.parts]
+    code = "\n".join(path.read_text() for path in sources)
+    # The services build these three from their own name.
+    built = {f"{service}_PORT" for service in ("REGISTRY", "ROUTER", "SCHEDULER")}
+    assert built <= named and 'f"{service_name.upper()}_PORT"' in code
+    assert sorted(name for name in named - built if name not in code) == []
+
+
+def test_elixir_modules_named_in_the_documentation_exist():
+    defined = set()
+    for path in (ROOT / "sdks/ex_sdk/lib").rglob("*.ex"):
+        defined |= set(re.findall(r"^\s*defmodule ([\w.]+)", path.read_text(), re.MULTILINE))
+    named = {name for path in (ROOT / "documentation").rglob("*.md") if "extensions" not in path.parts
+             for name in re.findall(r"\bSw4rm(?:\.[A-Z]\w*)+", path.read_text())}
+    assert "Sw4rm.Clients.Router" in named
+    # `Sw4rm.Clients.*` names a group of modules.
+    assert sorted(name for name in named - defined
+                  if not any(module.startswith(f"{name}.") for module in defined)) == []
+
+
+def test_the_operational_contract_names_the_python_client_without_a_deadline():
+    contract = (ROOT / "sdks/docs/OPERATIONAL_CONTRACTS.md").read_text()
+    without = {
+        path.stem
+        for path in (ROOT / "sdks/py_sdk/sw4rm/clients").glob("*.py")
+        if "timeout: float | None = None) -> None" in path.read_text()
+    }
+    assert without == {"hitl"}
+    assert "`HitlClient` waits for the person without a limit" in contract
+
+
+def test_the_operational_contract_does_not_offer_tls():
+    contract = (ROOT / "sdks/docs/OPERATIONAL_CONTRACTS.md").read_text()
+    assert not re.search(r"ssl_channel_credentials|createSsl|ClientTlsConfig|MUST use TLS|from_shared\(\"https", contract)

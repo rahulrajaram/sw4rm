@@ -24,7 +24,9 @@ RUN out=sdks/py_sdk/sw4rm/protos && mkdir -p "$out" \
 
 WORKDIR /app/sdks/py_sdk/reference-services/hive
 
-ENV REFERENCE_SERVICE_DB_DIR=/var/lib/sw4rm
+# In a container, listen for the other containers too. What is reachable from
+# outside is decided by the ports that are published.
+ENV REFERENCE_SERVICE_DB_DIR=/var/lib/sw4rm REFERENCE_BIND_HOST=0.0.0.0
 USER sw4rm
 
 EXPOSE 50052

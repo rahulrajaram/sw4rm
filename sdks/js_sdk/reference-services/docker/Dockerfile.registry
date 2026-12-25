@@ -21,6 +21,7 @@ USER node
 
 EXPOSE 50052
 
-# The services shut down on SIGINT only. Run node itself so the signal reaches it.
-STOPSIGNAL SIGINT
+# Others must reach the service from outside the container.
+ENV REFERENCE_BIND_HOST=0.0.0.0
+# Run node itself, so that the stop signal reaches it.
 CMD ["node", "--import", "tsx", "src/registry-service-proper.ts"]

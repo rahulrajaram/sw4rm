@@ -72,6 +72,34 @@ defmodule Sw4rm.NegotiationRoomTest do
       assert NegotiationRoom.get_decision(room, "art-1") == :approved
     end
 
+    test "a decision never changes and needs a proposal", %{room: room} do
+      assert {:error, :not_found} = NegotiationRoom.decide(room, "art-1", :approved)
+      NegotiationRoom.submit_proposal(room, %Proposal{artifact_id: "art-1", producer_id: "a1"})
+      assert :ok = NegotiationRoom.decide(room, "art-1", :approved)
+      assert {:error, :already_exists} = NegotiationRoom.decide(room, "art-1", :rejected)
+      assert NegotiationRoom.get_decision(room, "art-1") == :approved
+
+      late = %Critique{critic_id: "c1", score: 1}
+      assert {:ok, :late_vote} = NegotiationRoom.add_critique(room, "art-1", late)
+      assert NegotiationRoom.get_votes(room, "art-1") == []
+    end
+
+    test "scores and confidences out of range are refused", %{room: room} do
+      NegotiationRoom.submit_proposal(room, %Proposal{artifact_id: "art-1", producer_id: "a1"})
+
+      for {field, value} <-
+            [score: -1, score: 10.1, score: 85, score: :nan] ++
+              [confidence: -0.1, confidence: 1.2, confidence: "1"] do
+        critique = struct!(%Critique{critic_id: "c", score: 5}, [{field, value}])
+        field = to_string(field)
+
+        assert {:error, %Sw4rm.Error.Validation{field: ^field}} =
+                 NegotiationRoom.add_critique(room, "art-1", critique)
+      end
+
+      assert NegotiationRoom.get_votes(room, "art-1") == []
+    end
+
     test "list_proposals returns all", %{room: room} do
       NegotiationRoom.submit_proposal(room, %Proposal{artifact_id: "a1", producer_id: "p1"})
       NegotiationRoom.submit_proposal(room, %Proposal{artifact_id: "a2", producer_id: "p2"})
@@ -106,6 +134,54 @@ defmodule Sw4rm.NegotiationRoomTest do
       assert decision.collection_timeout_reached == true
       assert decision.votes_received == 1
       assert decision.votes_expected == 2
+    end
+
+    defp outcome(votes, policy) do
+      {:ok, room} = NegotiationRoom.start_link(room_id: "r#{System.unique_integer()}")
+
+      {:ok, _} =
+        NegotiationRoom.submit_proposal(room, %Proposal{
+          artifact_id: "a",
+          producer_id: "p",
+          requested_critics: ["c1", "c2", "c3", "c4"],
+          vote_collection_timeout_s: 60,
+          quorum_policy: policy
+        })
+
+      for {{score, confidence, passed}, n} <- Enum.with_index(votes, 1) do
+        critique = %Critique{critic_id: "c#{n}", score: score, confidence: confidence}
+        :ok = NegotiationRoom.add_critique(room, "a", %{critique | passed: passed})
+      end
+
+      force_collection_timeout(room, "a").outcome
+    end
+
+    test "closing the window approves only what the votes approve" do
+      yes = {9, 0.9, true}
+      no = {1, 0.9, false}
+
+      for {votes, action, expected} <- [
+            {[yes, yes, yes, yes], :fail_closed, :approved},
+            {[yes, yes, yes, {8, nil, true}], :fail_closed, :approved},
+            {[no, no], :fail_closed, :revision_requested},
+            {[yes, {8, 0.9, false}], :fail_closed, :revision_requested},
+            {[yes, no], :fail_closed, :escalated_to_hitl},
+            {[yes, {9, 0.2, true}], :fail_closed, :escalated_to_hitl},
+            {[yes], :fail_closed, :escalated_to_hitl},
+            {[], :fail_closed, :escalated_to_hitl},
+            {[], :fail_with_available, :escalated_to_hitl},
+            {[], :fail_with_abstain, :escalated_to_hitl},
+            {[yes], :fail_with_available, :approved_with_available},
+            {[no], :fail_with_available, :revision_requested},
+            {[yes], :fail_with_abstain, :revision_requested},
+            {[no], :fail_with_abstain, :revision_requested}
+          ] do
+        policy = %{rule: {:minimum_fraction, 0.5}, on_failure: action}
+        assert {votes, action, outcome(votes, policy)} == {votes, action, expected}
+      end
+
+      assert outcome([], %{rule: {:minimum_votes, 0}, on_failure: :fail_closed}) ==
+               :escalated_to_hitl
     end
 
     test "an invalid quorum policy is refused when submitted" do
@@ -209,8 +285,8 @@ defmodule Sw4rm.NegotiationRoomTest do
 
   describe "Store" do
     setup do
-      {:ok, store} = Store.start_link()
-      %{store: store}
+      # Its name is fixed, so the next test must not start before it has stopped.
+      %{store: start_supervised!(Store)}
     end
 
     test "create_room starts a new room", %{store: store} do

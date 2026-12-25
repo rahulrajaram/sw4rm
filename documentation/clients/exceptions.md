@@ -32,6 +32,11 @@ SecretError (base)
 └── SecretValidationError
 ```
 
+The SDK itself raises `StateTransitionError`, `BufferFullError`, `RPCError`,
+`TimeoutError`, and the workflow and secret errors. The other core exceptions are for
+your own code. `NegotiationRoomClient` raises Python's built-in `TimeoutError`, not the
+one described here.
+
 ## Core Exceptions
 
 ### SW4RMError
@@ -40,7 +45,7 @@ Base exception for all SW4RM errors. All SDK-specific exceptions inherit from th
 
 **Source:** `sw4rm/exceptions.py`
 
-```python
+```python title="Illustrative: from the SDK source"
 class SW4RMError(Exception):
     """Base exception for all SW4RM errors.
 
@@ -66,7 +71,7 @@ class SW4RMError(Exception):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs agent, envelope, log_error"
 from sw4rm.exceptions import SW4RMError
 
 try:
@@ -79,9 +84,12 @@ except SW4RMError as e:
 
 ### RPCError
 
-Exception for gRPC communication failures.
+The Python clients raise this when a call to a service fails. The error is a
+`grpc.RpcError` too, so existing handlers and `code()` go on working. One case has no
+gRPC error behind it: `ToolClient.call_stream` raises a plain `RPCError`, with
+`status_code` `"UNKNOWN"` and no `code()`, if the stream ends without its final frame.
 
-```python
+```python title="Illustrative: from the SDK source"
 class RPCError(SW4RMError):
     """Exception for gRPC communication failures.
 
@@ -118,27 +126,22 @@ class RPCError(SW4RMError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs envelope, router"
 from sw4rm.exceptions import RPCError
 
 try:
-    router.send_message(envelope)
-except RPCError as e:
-    if e.status_code == "UNAVAILABLE":
-        # Retry with backoff
-        retry_with_backoff(lambda: router.send_message(envelope))
-    elif e.status_code == "DEADLINE_EXCEEDED":
-        # Increase timeout
-        router.send_message(envelope, timeout_ms=60000)
-    else:
-        raise
+    answer = router.send_message(envelope)
+    if not answer.accepted:
+        print("The router refused the message:", answer.reason)
+except RPCError as error:
+    print(error.status_code, error.details)
 ```
 
 ### ValidationError
 
 Exception for input validation failures.
 
-```python
+```python title="Illustrative: from the SDK source"
 class ValidationError(SW4RMError):
     """Exception for input validation failures.
 
@@ -188,7 +191,7 @@ def validate_envelope(envelope: dict) -> None:
 
 Exception for invalid agent state transitions.
 
-```python
+```python title="Illustrative: from the SDK source"
 class StateTransitionError(SW4RMError):
     """Exception for invalid agent state transitions.
 
@@ -218,7 +221,7 @@ class StateTransitionError(SW4RMError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs agent"
 from sw4rm.exceptions import StateTransitionError
 
 try:
@@ -238,7 +241,7 @@ Raised when the activity buffer is at capacity. Per spec §10.1,
 implementations MUST NOT silently drop entries when limits are reached; the
 buffer rejects new registrations with `error_code=BUFFER_FULL`.
 
-```python
+```python title="Illustrative: from the SDK source"
 class BufferFullError(SW4RMError):
     """Exception raised when the activity buffer is at capacity.
 
@@ -267,7 +270,7 @@ class BufferFullError(SW4RMError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs buffer, envelope"
 from sw4rm.exceptions import BufferFullError
 
 try:
@@ -285,7 +288,7 @@ if there is none.
 
 Exception for policy enforcement failures.
 
-```python
+```python title="Illustrative: from the SDK source"
 class PolicyViolationError(SW4RMError):
     """Exception for policy enforcement failures.
 
@@ -312,7 +315,7 @@ class PolicyViolationError(SW4RMError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs agent_id, scheduler, task"
 from sw4rm.exceptions import PolicyViolationError
 
 try:
@@ -324,9 +327,11 @@ except PolicyViolationError as e:
 
 ### TimeoutError
 
-Exception for operation timeouts.
+Exception for operation timeouts. A call to a service that reaches its deadline raises
+it, and that error is an `RPCError` as well: catch `TimeoutError` first. The server may
+still have done the work.
 
-```python
+```python title="Illustrative: from the SDK source"
 class TimeoutError(SW4RMError):
     """Exception for operation timeouts.
 
@@ -355,11 +360,11 @@ class TimeoutError(SW4RMError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs call, tool_client"
 from sw4rm.exceptions import TimeoutError
 
 try:
-    result = tool_client.call(tool_name, args, timeout_ms=30000)
+    result = tool_client.call({**call, "policy": {"timeout": {"seconds": 30}}})
 except TimeoutError as e:
     print(f"Operation {e.operation} timed out after {e.timeout_ms}ms")
     # Consider increasing timeout or falling back
@@ -369,7 +374,7 @@ except TimeoutError as e:
 
 Exception for preemption-related failures.
 
-```python
+```python title="Illustrative: from the SDK source"
 class PreemptionError(SW4RMError):
     """Exception for preemption-related failures.
 
@@ -398,7 +403,7 @@ class PreemptionError(SW4RMError):
 
 Exception for worktree binding and management failures.
 
-```python
+```python title="Illustrative: from the SDK source"
 class WorktreeError(SW4RMError):
     """Exception for worktree binding and management failures.
 
@@ -420,7 +425,7 @@ class WorktreeError(SW4RMError):
 
 Exception for negotiation protocol failures.
 
-```python
+```python title="Illustrative: from the SDK source"
 class NegotiationError(SW4RMError):
     """Exception for negotiation protocol failures.
 
@@ -456,7 +461,7 @@ class WorkflowEngineError(Exception):
 
 Raised when a cycle is detected in the workflow DAG.
 
-```python
+```python title="Illustrative: from the SDK source"
 class CycleDetectedError(WorkflowEngineError):
     """Raised when a cycle is detected in the workflow DAG.
 
@@ -473,7 +478,7 @@ class CycleDetectedError(WorkflowEngineError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs workflow_def"
 from sw4rm.workflow.engine import WorkflowEngine, CycleDetectedError
 
 try:
@@ -487,7 +492,7 @@ except CycleDetectedError as e:
 
 Raised when workflow validation fails.
 
-```python
+```python title="Illustrative: from the SDK source"
 class WorkflowValidationError(WorkflowEngineError):
     """Raised when workflow validation fails."""
     pass
@@ -511,7 +516,7 @@ class SecretError(Exception):
 
 Raised when a secret is not found.
 
-```python
+```python title="Illustrative: from the SDK source"
 class SecretNotFound(SecretError):
     """Raised when a secret is not found.
 
@@ -525,7 +530,7 @@ class SecretNotFound(SecretError):
 
 **Usage:**
 
-```python
+```python title="Fragment: needs secrets"
 from sw4rm.secrets.errors import SecretNotFound
 
 try:
@@ -570,7 +575,7 @@ Error codes are defined in `sw4rm/constants.py`:
 
 ### Catch All SW4RM Errors
 
-```python
+```python title="Fragment: needs envelope, logger, process_message, send_error_ack"
 from sw4rm.exceptions import SW4RMError
 
 try:
@@ -582,11 +587,11 @@ except SW4RMError as e:
 
 ### Catch Specific Errors
 
-```python
+```python title="Fragment: needs logger, schedule_retry"
 from sw4rm.exceptions import (
+    RPCError,
     SW4RMError,
     ValidationError,
-    RPCError,
     TimeoutError,
     StateTransitionError,
 )
@@ -597,15 +602,15 @@ def handle_message(agent, message):
     except ValidationError as e:
         logger.warning(f"Validation failed: {e.field} - {e.constraint}")
         return {"error": "invalid_input", "field": e.field}
-    except RPCError as e:
-        logger.error(f"RPC failed: {e.status_code}")
-        if e.status_code in ("UNAVAILABLE", "DEADLINE_EXCEEDED"):
-            schedule_retry(message)
-        else:
-            return {"error": "service_error"}
     except TimeoutError as e:
         logger.warning(f"Timeout: {e.operation} after {e.timeout_ms}ms")
         return {"error": "timeout"}
+    except RPCError as e:
+        logger.error(f"RPC failed: {e.status_code}")
+        if e.status_code == "UNAVAILABLE":
+            schedule_retry(message)
+        else:
+            return {"error": "service_error"}
     except StateTransitionError as e:
         logger.error(f"Invalid state: {e.current_state} -> {e.requested_state}")
         return {"error": "invalid_state"}
@@ -616,7 +621,7 @@ def handle_message(agent, message):
 
 ### Serialize for Logging
 
-```python
+```python title="Fragment: needs logger, risky_operation"
 import json
 from sw4rm.exceptions import SW4RMError
 

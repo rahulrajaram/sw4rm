@@ -400,7 +400,7 @@ class LLMClient {
   private model: string;
   private logger: Logger;
 
-  constructor(model: string = 'claude-sonnet-4-20250514') {
+  constructor(model: string = 'claude-sonnet-5-6') {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
       throw new Error('ANTHROPIC_API_KEY environment variable is required');
@@ -416,13 +416,13 @@ class LLMClient {
    *
    * @param prompt - The user prompt
    * @param systemPrompt - Optional system prompt
-   * @param maxTokens - Maximum tokens in response (default 1024)
+   * @param maxTokens - Maximum tokens in response (default 16000)
    * @returns LLM response with content and metadata
    */
   async query(
     prompt: string,
     systemPrompt?: string,
-    maxTokens: number = 1024
+    maxTokens: number = 16000
   ): Promise<LLMResponse> {
     this.logger.debug(`Querying LLM: ${prompt.slice(0, 100)}...`);
 
@@ -450,13 +450,13 @@ class LLMClient {
    *
    * @param prompt - The user prompt
    * @param systemPrompt - Optional system prompt
-   * @param maxTokens - Maximum tokens in response (default 1024)
+   * @param maxTokens - Maximum tokens in response (default 16000)
    * @yields String chunks as they stream from the LLM
    */
   async *streamQuery(
     prompt: string,
     systemPrompt?: string,
-    maxTokens: number = 1024
+    maxTokens: number = 16000
   ): AsyncGenerator<string, void, unknown> {
     this.logger.debug(`Streaming LLM query: ${prompt.slice(0, 100)}...`);
 
@@ -483,7 +483,7 @@ class LLMClient {
  */
 function createLLMClient(model: string = 'sonnet'): LLMClient {
   const modelMap: Record<string, string> = {
-    'sonnet': 'claude-sonnet-4-20250514',
+    'sonnet': 'claude-sonnet-5-6',
     'haiku': 'claude-3-haiku-20240307',
     'opus': 'claude-3-opus-20240229',
   };

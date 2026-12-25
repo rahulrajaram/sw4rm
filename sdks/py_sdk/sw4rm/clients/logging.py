@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class LoggingClient:
     """Client for the SW4RM Logging Service.
@@ -15,15 +17,9 @@ class LoggingClient:
         _stub: Generated gRPC stub for LoggingService
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         self._channel = channel
-        try:
-            from sw4rm.protos import logging_pb2, logging_pb2_grpc  # type: ignore
-            self._pb2 = logging_pb2
-            self._stub = logging_pb2_grpc.LoggingServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "logging", "LoggingService", timeout)
 
     def ingest(self, event: Any) -> Any:
         """Ingest a log event into the logging service.
@@ -44,6 +40,4 @@ class LoggingClient:
 
     def _require(self) -> None:
         if not self._stub:
-            raise RuntimeError(
-                "Protobuf stubs not generated for logging. Run protoc to generate sw4rm/protos/*_pb2.py"
-            )
+            raise RuntimeError(STUBS_MISSING)

@@ -1,5 +1,11 @@
 # 6.15. Tool Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Tool Client talks to the `sw4rm.tool.ToolService` service. Use it to:
 
 - Execute external tools with unary or streaming responses.
@@ -26,6 +32,21 @@ The service exposes three RPCs:
 | `privilege_level` | string | Privilege level label (for example, `default`). |
 | `budget_cpu_ms` | uint64 | CPU time budget in milliseconds. |
 | `budget_wall_ms` | uint64 | Wall-clock budget in milliseconds. |
+
+The clients apply only a part of the policy themselves. Your tool server has to
+enforce the rest.
+
+| SDK | What the client applies |
+|---|---|
+| Python | The shorter of `timeout` and `budget_wall_ms` ends the call. It never retries |
+| Rust | `timeout` ends `call_tool`, but not a stream. It never retries |
+| JavaScript/TypeScript | `timeout` ends each attempt. `max_retries` allows more attempts. With `worktree_required`, a call without a bound worktree is an error |
+| Elixir | Nothing. Pass `:timeout` and `:retry` to the function |
+| Common Lisp | Nothing. Pass `:timeout-ms`; the client's `:retry-max-attempts` counts |
+
+When a call times out, the tool may still have done its work. In Python, Rust
+and JavaScript, a stream that ends without a `final` frame is an error, because the result
+is incomplete.
 
 ### ToolCall fields
 
@@ -117,7 +138,7 @@ The service exposes three RPCs:
 ## 6.15.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a Tool server, which you supply"
     import json
     import grpc
     from sw4rm.clients import ToolClient
@@ -153,7 +174,7 @@ The service exposes three RPCs:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { ToolClient } from '@sw4rm/js-sdk';
 
     const client = new ToolClient({ address: 'TOOL_HOST:50056' });
@@ -192,7 +213,7 @@ The service exposes three RPCs:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use std::time::Duration;
     use sw4rm_sdk::clients::tool::{ExecutionPolicyConfig, ToolCallParams, ToolClient};
 

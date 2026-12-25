@@ -69,7 +69,7 @@ def serialize_context(context: HandoffContext) -> bytes:
     """
     try:
         data = context.to_dict()
-        json_str = json.dumps(data, separators=(',', ':'))
+        json_str = json.dumps(data, separators=(',', ':'), allow_nan=False)
         return json_str.encode('utf-8')
     except (TypeError, ValueError) as e:
         raise ValueError(f"Failed to serialize HandoffContext: {e}") from e
@@ -82,14 +82,21 @@ def deserialize_context(data: bytes) -> HandoffContext:
         data: JSON-encoded bytes representation of a context
 
     Returns:
-        HandoffContext instance
+        HandoffContext instance. Keys that it has no field for are ignored.
 
     Raises:
-        ValueError: If the data cannot be deserialized
+        ValueError: If the data is not UTF-8 or JSON, or a field is missing or
+            has the wrong type
     """
     try:
-        json_str = data.decode('utf-8')
-        context_dict = json.loads(json_str)
-        return HandoffContext.from_dict(context_dict)
-    except (json.JSONDecodeError, UnicodeDecodeError, KeyError) as e:
+        values = json.loads(data.decode('utf-8'))
+    except ValueError as e:
         raise ValueError(f"Failed to deserialize HandoffContext: {e}") from e
+    if not isinstance(values, dict):
+        raise ValueError("Failed to deserialize HandoffContext: it is not a JSON object")
+    for name, kind in (("conversation_history", list), ("tool_state", dict), ("metadata", dict)):
+        if not isinstance(values.get(name), kind):
+            raise ValueError(
+                f"Failed to deserialize HandoffContext: {name} is missing or not a {kind.__name__}"
+            )
+    return HandoffContext.from_dict(values)

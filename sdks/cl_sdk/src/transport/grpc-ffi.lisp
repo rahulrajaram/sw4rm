@@ -47,7 +47,7 @@ was rejected before anything reached the network."))
   "Signal rpc-error if libgrpc was not loaded."
   (unless *grpc-available*
     (error 'rpc-error
-           :message "libgrpc.so not loaded — install grpc >= 1.50"
+           :message "libgrpc is not loaded. Install the gRPC C core 1.50 or newer (Debian: apt-get install libgrpc29) and restart Lisp"
            :status-code "UNAVAILABLE"
            :details "CFFI library load failed")))
 
@@ -182,8 +182,9 @@ was rejected before anything reached the network."))
 
 (cffi:defcfun ("grpc_ssl_credentials_create" %grpc-ssl-credentials-create)
     :pointer
-  (pem-root-certs :string)
+  (pem-root-certs :pointer)
   (pem-key-cert-pair :pointer)
+  (verify-options :pointer)
   (reserved :pointer))
 
 (cffi:defcfun ("grpc_channel_credentials_release" %grpc-channel-credentials-release)
@@ -217,63 +218,58 @@ was rejected before anything reached the network."))
   (not (null (ignore-errors (cffi:foreign-symbol-pointer "grpc_channel_create")))))
 
 (defun grpc-channel-tls-root-certs (tls)
-  "Normalize TLS input into PEM text suitable for grpc_ssl_credentials_create.
+  "Return the root certificates that the client option TLS names, as PEM text.
 
-If TLS is T, NIL is returned to use system default roots.
-If TLS is a pathname or path string, file contents are read.
-Otherwise, TLS must be a PEM string."
-  (cond
-    ((eq tls t) nil)
-    ((null tls) nil)
-    ((pathnamep tls)
-     (with-open-file (stream tls :direction :input :external-format :utf-8)
-       (let ((contents (make-string (file-length stream))))
-         (read-sequence contents stream)
-         contents)))
-    ((and (stringp tls)
-          (> (length tls) 0)
-          (probe-file tls))
-     (with-open-file (stream tls :direction :input :external-format :utf-8)
-       (let ((contents (make-string (file-length stream))))
-         (read-sequence contents stream)
-         contents)))
-    ((stringp tls) tls)
-    (t (error "Invalid :tls value for make-grpc-channel: ~S" tls))))
+T gives NIL: use the default roots of libgrpc. A pathname, or a string without a
+PEM header, names a file. Signals VALIDATION-ERROR for anything else."
+  (flet ((refuse (constraint)
+           (error 'validation-error :message "Invalid TLS option"
+                                    :field "tls" :constraint constraint)))
+    (cond
+      ((eq tls t) nil)
+      ((and (stringp tls) (search "-----BEGIN CERTIFICATE-----" tls)) tls)
+      ((or (pathnamep tls) (and (stringp tls) (plusp (length tls))))
+       (let ((text (handler-case (uiop:read-file-string tls :external-format :utf-8)
+                     (error () (refuse (format nil "cannot read the certificate file ~A" tls))))))
+         (unless (search "-----BEGIN CERTIFICATE-----" text)
+           (refuse (format nil "~A holds no PEM certificate" tls)))
+         text))
+      (t (refuse "must be T, a file, or PEM certificates")))))
 
 (defun grpc-channel-create (target &key tls)
   "Create a gRPC channel to TARGET.
 
-When TLS is NIL, creates an insecure channel.
-When TLS is truthy, creates a secure channel using the supplied root certificate
-string, returning CHANNEL and CREDENTIALS as two values.
+When TLS is NIL, creates an insecure channel. Otherwise creates a secure channel,
+see GRPC-CHANNEL-TLS-ROOT-CERTS, and returns CHANNEL and CREDENTIALS as two values.
 "
   (ensure-grpc-available)
   (unless (= (cffi:foreign-type-size :pointer) 8)
     (error "The native gRPC bindings currently require a 64-bit platform."))
   (unless (grpc-channel-create-supported-p)
     (error "The loaded libgrpc has no grpc_channel_create. Install grpc >= 1.50."))
-  (if (not tls)
-      (let ((credentials (%grpc-insecure-credentials-create)))
-        (when (cffi:null-pointer-p credentials)
-          (error "Insecure channel creation failed: credentials creation returned NULL"))
-        (unwind-protect
-             (let ((channel (%grpc-channel-create target credentials (cffi:null-pointer))))
-               (if (cffi:null-pointer-p channel)
-                   (error "Insecure channel creation failed: channel creation returned NULL")
-                   (values channel nil)))
+  (let* ((null (cffi:null-pointer))
+         (credentials
+           (if tls
+               (let ((roots (grpc-channel-tls-root-certs tls)))
+                 (if roots
+                     (cffi:with-foreign-string (pem roots)
+                       (%grpc-ssl-credentials-create pem null null null))
+                     (%grpc-ssl-credentials-create null null null null)))
+               (%grpc-insecure-credentials-create)))
+         (channel nil))
+    (flet ((fail (what)
+             (error 'rpc-error :message (format nil "libgrpc cannot create ~A" what)
+                               :status-code "INTERNAL" :details target)))
+      (when (cffi:null-pointer-p credentials)
+        (fail "credentials"))
+      (unwind-protect
+           (let ((new (%grpc-channel-create target credentials null)))
+             (when (cffi:null-pointer-p new)
+               (fail "a channel"))
+             (setf channel new))
+        (unless (and channel tls)
           (%grpc-channel-credentials-release credentials)))
-      (let ((root-certs (grpc-channel-tls-root-certs tls))
-            (credentials nil))
-        (setf credentials (%grpc-ssl-credentials-create root-certs (cffi:null-pointer)
-                                                       (cffi:null-pointer)))
-        (when (or (null credentials) (cffi:null-pointer-p credentials))
-          (error "TLS channel creation failed: credentials creation returned NULL"))
-        (let ((channel (%grpc-channel-create target credentials (cffi:null-pointer))))
-          (if (or (null channel) (cffi:null-pointer-p channel))
-              (progn
-                (%grpc-channel-credentials-release credentials)
-                (error "TLS channel creation failed: channel creation returned NULL"))
-              (values channel credentials))))))
+      (values channel (and tls credentials)))))
 
 (defun grpc-channel-destroy (channel)
   "Destroy a gRPC channel."
@@ -474,16 +470,48 @@ string, returning CHANNEL and CREDENTIALS as two values.
     (loop for pointer in pointers for offset from +grpc-op-data-offset+ by 8 do
       (setf (cffi:mem-ref op :pointer offset) pointer))))
 
+(defmacro %without-interrupts (&body body)
+  "Run BODY without interrupts. One inside libgrpc, such as the end of the process
+or a debugger break, would leave its locks held and abort the process."
+  #+sbcl `(sb-sys:without-interrupts ,@body)
+  #-sbcl `(progn ,@body))
+
+(defun %next-grpc-event (cq received)
+  "Wait for the next event of CQ. Interrupts can run every 100 milliseconds.
+Call RECEIVED before one can run after the event was taken from the queue."
+  (loop
+    (let ((event (%without-interrupts
+                   (let ((event (%grpc-cq-next cq (gpr-deadline-from-ms 100)
+                                               (cffi:null-pointer))))
+                     (unless (= (getf event 'type) +grpc-queue-timeout+)
+                       (funcall received))
+                     event))))
+      (unless (= (getf event 'type) +grpc-queue-timeout+)
+        (return event)))))
+
 (defun %run-grpc-batch (call cq ops count)
   "Wait for this call's batch on its dedicated queue; return completion success."
-  (let ((status (%grpc-call-start-batch call ops count (cffi:null-pointer) (cffi:null-pointer))))
-    (unless (zerop status)
-      (error 'grpc-call-error :call-function 'grpc_call_start_batch :call-status status)))
-  (let ((event (%grpc-cq-next cq (gpr-inf-future) (cffi:null-pointer))))
-    (unless (= (getf event 'type) +grpc-op-complete+)
-      (error 'grpc-call-error :call-function 'grpc_completion_queue_next
-             :call-status (getf event 'type)))
-    (not (zerop (getf event 'success)))))
+  (let ((pending nil))
+    (unwind-protect
+         (progn
+           (%without-interrupts
+             (let ((status (%grpc-call-start-batch call ops count (cffi:null-pointer)
+                                                   (cffi:null-pointer))))
+               (unless (zerop status)
+                 (error 'grpc-call-error :call-function 'grpc_call_start_batch
+                                         :call-status status))
+               (setf pending t)))
+           (let ((event (%next-grpc-event cq (lambda () (setf pending nil)))))
+             (unless (= (getf event 'type) +grpc-op-complete+)
+               (error 'grpc-call-error :call-function 'grpc_completion_queue_next
+                                       :call-status (getf event 'type)))
+             (not (zerop (getf event 'success)))))
+      (when pending
+        ;; libgrpc still writes to the memory of this batch. End the call first.
+        (%without-interrupts
+          (%grpc-call-cancel call (cffi:null-pointer))
+          (loop while (= (getf (%grpc-cq-next cq (gpr-inf-future) (cffi:null-pointer)) 'type)
+                         +grpc-queue-timeout+)))))))
 
 (defun %call-with-grpc-metadata (metadata function)
   "Keep metadata slices alive through the send batch. METADATA is an alist."
@@ -542,7 +570,7 @@ string, returning CHANNEL and CREDENTIALS as two values.
                    (%run-grpc-batch call cq ops 6)
                    (values (grpc-byte-buffer-to-bytes (cffi:mem-ref message :pointer))
                            (cffi:mem-ref status :int32)
-                           (babel:octets-to-string (grpc-slice-to-bytes details) :encoding :utf-8))))
+                           (babel:octets-to-string (grpc-slice-to-bytes details) :encoding :utf-8 :errorp nil))))
              (grpc-byte-buffer-destroy (cffi:mem-ref message :pointer))
              (%grpc-slice-unref (cffi:mem-ref details '(:struct grpc-slice)))
              (%grpc-metadata-array-destroy initial)

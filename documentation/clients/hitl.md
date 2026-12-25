@@ -1,10 +1,36 @@
 # 6.12. HITL Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The HITL Client talks to the `sw4rm.hitl.HitlService` service. Use it to:
 
 - Escalate decisions to human operators when policy or risk requires it.
 - Provide structured context and candidate actions for review.
 - Capture the human decision payload and rationale.
+
+## How long a decision may take
+
+| SDK | `Decide` waits by default | Change it with |
+|---|---|---|
+| Python | Without a limit | `HitlClient(channel, timeout=…)`, in seconds |
+| Rust | Without a limit | `HitlClient::with_timeout` |
+| JavaScript/TypeScript | 30 seconds | `deadlineMs` |
+| Elixir | 5 minutes | `:timeout`, in milliseconds, from 1 minute to 1 hour, or 0 for no limit |
+| Common Lisp | 30 seconds | `:timeout-seconds` in the invocation |
+
+Set a limit that suits your operators. **A timeout is not an approval,** and neither is any
+other error: go on only if `action` is `approve`.
+
+## Match a decision to its request
+
+`Decide` returns the decision as the answer to that call, so nothing can be mixed
+up. If you send `HITL_INVOCATION` messages instead, neither the invocation nor the
+decision has an ID. Give each invocation its own `correlation_id`, send the decision
+with the same one, and match on that: decisions may come back in any order.
 
 ## 6.12.1. Service Overview
 
@@ -50,9 +76,10 @@ The HITL service provides the decision side of that workflow.
 
 ### Python
 
-`HitlClient(channel: grpc.Channel)`
+`HitlClient(channel: grpc.Channel, timeout: float | None = None)`
 
 - `channel`: A gRPC channel connected to the HitlService endpoint.
+- `timeout`: Seconds to wait for the person. Without it there is no limit.
 
 ### JavaScript/TypeScript
 
@@ -89,13 +116,13 @@ The HITL service provides the decision side of that workflow.
 ## 6.12.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a HITL server, which you supply"
     import grpc
     import json
     from sw4rm.clients import HitlClient
 
     channel = grpc.insecure_channel("HITL_HOST:HITL_PORT")
-    client = HitlClient(channel)
+    client = HitlClient(channel, timeout=3600)
 
     invocation = {
         "reason_type": "SECURITY_APPROVAL",
@@ -113,7 +140,7 @@ The HITL service provides the decision side of that workflow.
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { HITLClient } from '@sw4rm/js-sdk';
 
     const client = new HITLClient({
@@ -137,7 +164,7 @@ The HITL service provides the decision side of that workflow.
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::HitlClient;
     use sw4rm_sdk::proto::sw4rm::common::HitlReasonType;
 
@@ -183,7 +210,8 @@ block indefinitely waiting for human input when no HITL component is available.
 
 When a negotiation timeout fires and requires HITL escalation (e.g., `DEBATE_DEADLOCK`),
 but the HITL component is unavailable, the Scheduler MUST handle the situation per
-spec §15.4:
+spec §15.4. **No SDK or reference service implements any of the policies below, and
+no setting selects one.** Your application has to do these steps itself.
 
 1. **Detect HITL unavailability**: The Scheduler MUST detect unavailability within a
    bounded time (RECOMMENDED: 5 seconds) through health checks, connection failures,

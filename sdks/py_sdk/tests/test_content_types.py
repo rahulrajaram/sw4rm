@@ -900,3 +900,10 @@ class TestSharedContextIntegration:
         # Update succeeds after unlock
         ctx = manager.update("resource-1", {"count": 1}, "1")
         assert ctx.version == "2"
+
+
+def test_media_types_ignore_case():
+    registry = ContentTypeRegistry()
+    registry.register("application/vnd.sw4rm.x+json;v=1", {"type": "object"})
+    assert registry.validate("Application/VND.sw4rm.X+JSON; v=1", b"[]") is False
+    assert registry.get_intent("APPLICATION/vnd.sw4rm.intent.query+json") == "intent.query"

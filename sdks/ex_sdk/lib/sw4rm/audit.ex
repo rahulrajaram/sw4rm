@@ -162,7 +162,7 @@ defmodule Sw4rm.Audit do
   end
 
   defp envelope_digest(envelope) do
-    fields = Map.drop(envelope, [:__struct__, :__unknown_fields__])
+    fields = Map.drop(envelope, [:__struct__, :__protobuf__, :__unknown_fields__])
 
     case Map.keys(fields) -- @known do
       [] -> :ok

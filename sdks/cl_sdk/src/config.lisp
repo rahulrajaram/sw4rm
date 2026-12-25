@@ -96,6 +96,20 @@ such as timeouts and retry policies."
 ;;;
 ;;; Functions for creating configuration with environment variable overrides.
 
+(defun %env (name)
+  "Return the environment variable NAME, or NIL if it is not set or empty."
+  (let ((value (uiop:getenv name)))
+    (when (and value (plusp (length (string-trim " " value))))
+      value)))
+
+(defun %env-integer (name default)
+  (let ((value (%env name)))
+    (if value
+        (or (ignore-errors (parse-integer value))
+            (error 'validation-error :message (format nil "~A is ~S" name value)
+                                     :field name :constraint "must be an integer"))
+        default)))
+
 (defun make-default-endpoints ()
   "Create endpoints configuration with environment variable overrides.
 
@@ -114,25 +128,25 @@ Environment variables (SW4RM_* prefix):
 Returns:
   ENDPOINTS structure with defaults overridden by environment variables."
   (make-endpoints
-   :router (or (uiop:getenv "SW4RM_ROUTER_ADDR")
+   :router (or (%env "SW4RM_ROUTER_ADDR")
                (format nil "http://~A:~D" *default-host* +default-router-port+))
-   :registry (or (uiop:getenv "SW4RM_REGISTRY_ADDR")
+   :registry (or (%env "SW4RM_REGISTRY_ADDR")
                  (format nil "http://~A:~D" *default-host* +default-registry-port+))
-   :scheduler (or (uiop:getenv "SW4RM_SCHEDULER_ADDR")
+   :scheduler (or (%env "SW4RM_SCHEDULER_ADDR")
                   (format nil "http://~A:~D" *default-host* +default-scheduler-port+))
-   :hitl (or (uiop:getenv "SW4RM_HITL_ADDR")
+   :hitl (or (%env "SW4RM_HITL_ADDR")
              (format nil "http://~A:~D" *default-host* +default-hitl-port+))
-   :worktree (or (uiop:getenv "SW4RM_WORKTREE_ADDR")
+   :worktree (or (%env "SW4RM_WORKTREE_ADDR")
                  (format nil "http://~A:~D" *default-host* +default-worktree-port+))
-   :tool (or (uiop:getenv "SW4RM_TOOL_ADDR")
+   :tool (or (%env "SW4RM_TOOL_ADDR")
              (format nil "http://~A:~D" *default-host* +default-tool-port+))
-   :connector (or (uiop:getenv "SW4RM_CONNECTOR_ADDR")
+   :connector (or (%env "SW4RM_CONNECTOR_ADDR")
                   (format nil "http://~A:~D" *default-host* +default-connector-port+))
-   :negotiation (or (uiop:getenv "SW4RM_NEGOTIATION_ADDR")
+   :negotiation (or (%env "SW4RM_NEGOTIATION_ADDR")
                     (format nil "http://~A:~D" *default-host* +default-negotiation-port+))
-   :reasoning (or (uiop:getenv "SW4RM_REASONING_ADDR")
+   :reasoning (or (%env "SW4RM_REASONING_ADDR")
                   (format nil "http://~A:~D" *default-host* +default-reasoning-port+))
-   :logging (or (uiop:getenv "SW4RM_LOGGING_ADDR")
+   :logging (or (%env "SW4RM_LOGGING_ADDR")
                 (format nil "http://~A:~D" *default-host* +default-logging-port+))))
 
 (defun load-config-from-env ()
@@ -155,30 +169,22 @@ Plus all SW4RM_*_ADDR variables for service endpoints (see MAKE-DEFAULT-ENDPOINT
 Returns:
   AGENT-CONFIG structure with values from environment or defaults."
   (make-agent-config
-   :agent-id (or (uiop:getenv "AGENT_ID") "agent-1")
-   :name (or (uiop:getenv "AGENT_NAME") "Agent")
-   :description (uiop:getenv "AGENT_DESCRIPTION")
-   :version (or (uiop:getenv "AGENT_VERSION") "0.1.0")
-   :capabilities (if-let ((raw (uiop:getenv "AGENT_CAPABILITIES")))
+   :agent-id (or (%env "AGENT_ID") "agent-1")
+   :name (or (%env "AGENT_NAME") "Agent")
+   :description (%env "AGENT_DESCRIPTION")
+   :version (or (%env "AGENT_VERSION") "0.1.0")
+   :capabilities (if-let ((raw (%env "AGENT_CAPABILITIES")))
                   (loop for part in (uiop:split-string raw :separator ",")
                         for trimmed = (string-trim '(#\Space #\Tab) part)
                         unless (string= trimmed "")
                         collect trimmed)
                   nil)
    :endpoints (make-default-endpoints)
-   :timeout-ms (if-let ((val (uiop:getenv "SW4RM_TIMEOUT_MS")))
-                 (parse-integer val :junk-allowed t)
-                 *default-timeout-ms*)
-   :retry-max-attempts (if-let ((val (uiop:getenv "SW4RM_RETRY_MAX_ATTEMPTS")))
-                         (parse-integer val :junk-allowed t)
-                         *default-retry-max-attempts*)
-   :heartbeat-interval-ms (if-let ((val (uiop:getenv "SW4RM_HEARTBEAT_INTERVAL_MS")))
-                            (parse-integer val :junk-allowed t)
-                            *default-heartbeat-interval-ms*)
-   :communication-class (if-let ((val (uiop:getenv "AGENT_COMMUNICATION_CLASS")))
-                          (parse-integer val :junk-allowed t)
-                          2)
-   :modalities-supported (if-let ((raw (uiop:getenv "AGENT_MODALITIES_SUPPORTED")))
+   :timeout-ms (%env-integer "SW4RM_TIMEOUT_MS" *default-timeout-ms*)
+   :retry-max-attempts (%env-integer "SW4RM_RETRY_MAX_ATTEMPTS" *default-retry-max-attempts*)
+   :heartbeat-interval-ms (%env-integer "SW4RM_HEARTBEAT_INTERVAL_MS" *default-heartbeat-interval-ms*)
+   :communication-class (%env-integer "AGENT_COMMUNICATION_CLASS" 2)
+   :modalities-supported (if-let ((raw (%env "AGENT_MODALITIES_SUPPORTED")))
                           (loop for part in (uiop:split-string raw :separator ",")
                                 for trimmed = (string-trim '(#\Space #\Tab) part)
                                 unless (string= trimmed "")

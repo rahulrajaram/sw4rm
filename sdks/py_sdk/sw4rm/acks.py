@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from typing import Optional, Dict, Any
 
 from .envelope import build_envelope
@@ -66,6 +67,12 @@ def map_exception_to_error_code(exc: Exception) -> int:
     This function is deprecated. Use error_mapping.DEFAULT_MAPPER directly
     or create a custom DictErrorCodeMapper for more control.
     """
+    warnings.warn(
+        "sw4rm.acks.map_exception_to_error_code is deprecated. "
+        "Use sw4rm.error_mapping.DEFAULT_MAPPER.map_exception.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     from .error_mapping import DEFAULT_MAPPER
     return DEFAULT_MAPPER.map_exception(exc)
 
@@ -77,9 +84,13 @@ def ack_for_send_result(
     accepted: bool,
     reason: str = "",
 ) -> Dict[str, Any]:
-    """Helper to build an ACK envelope from a Router.SendMessageResponse-like result."""
+    """Helper to build an ACK envelope from a Router.SendMessageResponse-like result.
+
+    Acceptance by the router says nothing about the receiver, so the stage is then
+    ACK_STAGE_UNSPECIFIED.
+    """
     if accepted:
-        stage = C.FULFILLED
+        stage = C.ACK_STAGE_UNSPECIFIED
         code = C.ERROR_CODE_UNSPECIFIED
     else:
         stage = C.REJECTED

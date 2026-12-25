@@ -20,11 +20,22 @@
   "Descriptive and confidence-weighted statistics for negotiation scores."
   mean min-score max-score std-dev weighted-mean vote-count)
 
+(defun %check-vote-number (value key)
+  "Return VALUE. negotiation_room.proto: a score is 0-10, a confidence 0-1."
+  (let ((limit (if (eq key :score) 10 1)))
+    (unless (and (realp value)
+                 #+sbcl (or (rationalp value) (not (sb-ext:float-nan-p value)))
+                 (<= 0 value limit))
+      (error 'validation-error :message (format nil "Invalid vote ~(~A~) ~S" key value)
+                               :field (string-downcase key)
+                               :constraint (format nil "must be a number from 0 to ~D" limit)))
+    value))
+
 (defun %scored-vote-value (vote key)
   (cond
     ((listp vote)
      (if (getf vote key)
-         (getf vote key)
+         (%check-vote-number (getf vote key) key)
          (error "Scored vote is missing ~S: ~S" key vote)))
     (t (error "Scored vote must be a plist: ~S" vote))))
 

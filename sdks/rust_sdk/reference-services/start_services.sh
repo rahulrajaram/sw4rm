@@ -25,65 +25,76 @@ EOF
 done
 
 if [[ "$MODE" == "docker" ]]; then
-  echo "🚀 Starting Rust reference services (Docker)"
+  echo "Starting Rust reference services (Docker)"
   # shellcheck disable=SC1091
   source ../scripts/lib.sh
   detect_compose || exit 1
   $COMPOSE_CMD -f docker/docker-compose.yml up --build -d
-  echo "✅ Started. Registry: 50052, Router: 50051, Scheduler: 50053"
+  echo "Started. Registry: 50052, Router: 50051, Scheduler: 50053"
   exit 0
 fi
 
-echo "🚀 Starting Rust reference services (Local)"
+echo "Starting Rust reference services (local)"
 
-# Configurable ports (for future support); defaults used by binaries
-REGISTRY_PORT="${REGISTRY_PORT:-50052}"
-ROUTER_PORT="${ROUTER_PORT:-50051}"
-SCHEDULER_PORT="${SCHEDULER_PORT:-50053}"
+export REGISTRY_PORT="${REGISTRY_PORT:-50052}"
+export ROUTER_PORT="${ROUTER_PORT:-50051}"
+export SCHEDULER_PORT="${SCHEDULER_PORT:-50053}"
+HOST="${REFERENCE_BIND_HOST:-127.0.0.1}"
 
-# Preflight: ensure ports are available
 # shellcheck disable=SC1091
 source ../scripts/lib.sh
 
-if ! check_port_free "$REGISTRY_PORT"; then
-  echo "❌ Port $REGISTRY_PORT busy. Set REGISTRY_PORT to override or stop the process using it."
-  exit 1
-fi
-if ! check_port_free "$ROUTER_PORT"; then
-  echo "❌ Port $ROUTER_PORT busy. Set ROUTER_PORT to override or stop the process using it."
-  exit 1
-fi
-if ! check_port_free "$SCHEDULER_PORT"; then
-  echo "❌ Port $SCHEDULER_PORT busy. Set SCHEDULER_PORT to override or stop the process using it."
-  exit 1
-fi
+for setting in REGISTRY_PORT ROUTER_PORT SCHEDULER_PORT; do
+  if port_is_open "${!setting}" "$HOST"; then
+    echo "Port ${!setting} is in use. Set $setting to use another one, or stop its process." >&2
+    exit 1
+  fi
+done
 
-# Build binaries
 cargo build --bins
+BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug"
 
-echo "🔧 Starting services in background... (REGISTRY_PORT=$REGISTRY_PORT, ROUTER_PORT=$ROUTER_PORT, SCHEDULER_PORT=$SCHEDULER_PORT)"
+stop_all() {
+  local name
+  for name in scheduler router registry; do
+    stop_from_pidfile ".$name.pid" "/$name-service$"
+  done
+}
+trap 'echo "Stopping the services"; stop_all; exit 0' INT TERM
 
-REGISTRY_PORT="$REGISTRY_PORT" ./target/debug/registry-service &
-REGISTRY_PID=$!
+# Start service NAME and wait until it listens on PORT.
+start() {
+  local name="$1" port="$2"
+  "$BIN/$name-service" &
+  echo $! > ".$name.pid"
+  if ! wait_for_service $! "$port" "$HOST"; then
+    echo "The $name service did not start on $HOST:$port. See its message above." >&2
+    stop_all
+    exit 1
+  fi
+}
 
-sleep 2
+start registry "$REGISTRY_PORT"
+start router "$ROUTER_PORT"
+start scheduler "$SCHEDULER_PORT"
 
-ROUTER_PORT="$ROUTER_PORT" ./target/debug/router-service &
-ROUTER_PID=$!
+echo "Started on $HOST: Registry $REGISTRY_PORT, Router $ROUTER_PORT, Scheduler $SCHEDULER_PORT"
+echo "To stop them, run ./stop_services.sh --local"
 
-sleep 2
-
-SCHEDULER_PORT="$SCHEDULER_PORT" ./target/debug/scheduler-service &
-SCHEDULER_PID=$!
-
-echo "$REGISTRY_PID" > .registry.pid
-echo "$ROUTER_PID" > .router.pid
-echo "$SCHEDULER_PID" > .scheduler.pid
-
-echo "✅ Started. Registry PID: $REGISTRY_PID, Router PID: $ROUTER_PID, Scheduler PID: $SCHEDULER_PID"
-echo "Press Ctrl+C to stop or run ./stop_services.sh --local"
-
-if [[ $NO_WAIT -eq 0 ]]; then
-  trap 'echo; echo "🛑 Stopping services..."; kill $REGISTRY_PID $ROUTER_PID $SCHEDULER_PID 2>/dev/null; rm -f .registry.pid .router.pid .scheduler.pid; echo "✅ Stopped"; exit 0' INT TERM
-  wait
-fi
+[[ $NO_WAIT -eq 1 ]] && exit 0
+while true; do
+  for name in registry router scheduler; do
+    if ! kill -0 "$(cat ".$name.pid" 2>/dev/null)" 2>/dev/null; then
+      # The stop script removes the file shortly after the process has ended.
+      sleep 1
+      if [[ ! -f ".$name.pid" ]]; then
+        echo "The services were stopped"
+        exit 0
+      fi
+      echo "The $name service has ended. Stopping the others." >&2
+      stop_all
+      exit 1
+    fi
+  done
+  sleep 1
+done

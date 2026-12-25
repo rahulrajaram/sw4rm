@@ -1,9 +1,9 @@
-# SDK parity in the 0.7.0 development target
+# SDK parity
 
 Parity means that an application can use any of the five SDKs to exchange every
 canonical SW4RM message and invoke every canonical RPC. The common coordination
-helpers also run the same behavioral fixtures. This is a development-tree
-contract; it does not describe the previously published 0.6.0 packages.
+helpers also run the same behavioral fixtures. It holds for
+version 0.7.0 and later.
 
 ## The supported wire interface
 
@@ -52,7 +52,7 @@ with grpc.insecure_channel("localhost:50051") as channel:
 
 ### JavaScript
 
-```javascript
+```javascript title="Illustrative: only the Python samples are run in CI"
 import { ProtocolClient } from '@sw4rm/js-sdk';
 
 const client = new ProtocolClient({ address: 'localhost:50051', deadlineMs: 3000 });
@@ -72,7 +72,7 @@ its safe integer range. Enum responses use the generated loader's string names.
 
 ### Rust
 
-```rust
+```rust title="Illustrative: only the Python samples are run in CI"
 use sw4rm_sdk::proto::sw4rm::router::router_service_client::RouterServiceClient;
 use sw4rm_sdk::proto::sw4rm::router::{DeliveryAckOutcome, DeliveryAckRequest};
 
@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Elixir
 
-```elixir
+```elixir title="Illustrative: only the Python samples are run in CI"
 {:ok, channel} = GRPC.Stub.connect("localhost:50051")
 
 request = %Sw4rm.Proto.Router.DeliveryAckRequest{
@@ -111,7 +111,7 @@ request = %Sw4rm.Proto.Router.DeliveryAckRequest{
 
 ### Common Lisp
 
-```lisp
+```lisp title="Illustrative: only the Python samples are run in CI"
 (let ((client (make-instance 'sw4rm-sdk:protocol-client
                              :address "localhost:50051" :timeout-ms 3000)))
   (unwind-protect

@@ -23,6 +23,11 @@
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
 
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
+
 (ql:quickload :sw4rm-sdk)
 
 (defpackage #:handoff-example
@@ -33,7 +38,7 @@
 ;;; ---------------------------------------------------------------------------
 ;;; In-Memory Handoff Store
 ;;; ---------------------------------------------------------------------------
-;;; Since the handoff-client uses gRPC stubs, we implement a local in-memory
+;;; This example has its own in-memory
 ;;; store to demonstrate the full handoff lifecycle. In production, this would
 ;;; be handled by the HandoffService.
 

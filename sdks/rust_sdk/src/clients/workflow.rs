@@ -204,6 +204,14 @@ impl WorkflowDefinition {
             ));
         }
 
+        // `nodes` maps node_id to node (spec 17.7).
+        if let Some((key, node)) = nodes.iter().find(|(key, node)| **key != node.node_id) {
+            return Err(Error::Config(format!(
+                "node {:?} is listed under the key {key:?}",
+                node.node_id
+            )));
+        }
+
         // Validate all dependency references exist
         let all_node_ids: HashSet<_> = nodes.keys().cloned().collect();
         for node in nodes.values() {
@@ -425,6 +433,9 @@ impl WorkflowStorage {
 /// let workflow_id = client.create_workflow(definition).unwrap();
 /// let instance = client.start_workflow(&workflow_id).unwrap();
 /// ```
+///
+/// It works inside this process and contacts no server. For the service, use the
+/// generated client `proto::sw4rm::workflow::workflow_service_client`.
 #[derive(Clone)]
 pub struct WorkflowClient {
     storage: Arc<RwLock<WorkflowStorage>>,
@@ -662,6 +673,26 @@ impl WorkflowClient {
         output: Option<String>,
         workflow_data: Option<String>,
     ) -> Result<WorkflowInstance> {
+        {
+            let storage = self
+                .storage
+                .read()
+                .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+            let instance = storage
+                .instances
+                .get(instance_id)
+                .ok_or_else(|| Error::Config(format!("Instance '{}' not found", instance_id)))?;
+            let completed = instance.get_completed_nodes();
+            let definition = storage.definitions.get(&instance.workflow_id);
+            let node = definition.and_then(|definition| definition.nodes.get(node_id));
+            let missing = node.and_then(|node| node.dependencies.difference(&completed).next());
+            if let Some(missing) = missing {
+                return Err(Error::Config(format!(
+                    "node {node_id:?} depends on {missing:?}, which is not completed"
+                )));
+            }
+        }
+
         // Mark the node as completed
         self.update_node_state(instance_id, node_id, NodeStatus::Completed, output, None)?;
 
@@ -734,51 +765,41 @@ impl WorkflowClient {
         Ok(storage.definitions.keys().cloned().collect())
     }
 
-    /// Validate that the workflow DAG has no cycles.
+    /// Validate that the workflow DAG has no cycles (spec 17.7).
+    ///
+    /// Removes the nodes without open dependencies until none is left. Workflows can be
+    /// deep, so it does not recurse.
     fn validate_dag(&self, definition: &WorkflowDefinition) -> Result<()> {
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-
-        for node_id in definition.nodes.keys() {
-            if !visited.contains(node_id)
-                && self.has_cycle(definition, node_id, &mut visited, &mut rec_stack)?
-            {
-                return Err(Error::Config(format!(
-                    "Cycle detected in workflow starting from node '{}'",
-                    node_id
-                )));
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut open: HashMap<&str, usize> = HashMap::new();
+        for (node_id, node) in &definition.nodes {
+            open.insert(node_id, node.dependencies.len());
+            for dependency in &node.dependencies {
+                dependents.entry(dependency).or_default().push(node_id);
             }
         }
-
-        Ok(())
-    }
-
-    /// DFS-based cycle detection.
-    #[allow(clippy::only_used_in_recursion)]
-    fn has_cycle(
-        &self,
-        definition: &WorkflowDefinition,
-        node_id: &str,
-        visited: &mut HashSet<String>,
-        rec_stack: &mut HashSet<String>,
-    ) -> Result<bool> {
-        visited.insert(node_id.to_string());
-        rec_stack.insert(node_id.to_string());
-
-        if let Some(node) = definition.nodes.get(node_id) {
-            for dep in &node.dependencies {
-                if !visited.contains(dep) {
-                    if self.has_cycle(definition, dep, visited, rec_stack)? {
-                        return Ok(true);
+        let mut free: Vec<&str> = open
+            .iter()
+            .filter(|(_, count)| **count == 0)
+            .map(|(node_id, _)| *node_id)
+            .collect();
+        while let Some(node_id) = free.pop() {
+            open.remove(node_id);
+            for dependent in dependents.remove(node_id).unwrap_or_default() {
+                if let Some(count) = open.get_mut(dependent) {
+                    *count -= 1;
+                    if *count == 0 {
+                        free.push(dependent);
                     }
-                } else if rec_stack.contains(dep) {
-                    return Ok(true);
                 }
             }
         }
-
-        rec_stack.remove(node_id);
-        Ok(false)
+        match open.keys().min() {
+            Some(node_id) => Err(Error::Config(format!(
+                "Cycle detected in workflow: node {node_id:?} is in a cycle or depends on one"
+            ))),
+            None => Ok(()),
+        }
     }
 }
 
@@ -893,6 +914,42 @@ mod tests {
         let definition = WorkflowDefinition::new("cyclic-workflow".to_string(), nodes).unwrap();
         let result = client.create_workflow(definition);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_very_deep_workflow_is_checked() {
+        let chain = |first_depends_on: Option<&str>| {
+            let nodes = (0..100_000).map(|i: u32| {
+                let node = WorkflowNode::new(i.to_string(), "agent".to_string()).unwrap();
+                let dependency = match i {
+                    0 => first_depends_on.map(String::from),
+                    _ => Some((i - 1).to_string()),
+                };
+                let node = dependency.into_iter().fold(node, WorkflowNode::with_dependency);
+                (i.to_string(), node)
+            });
+            WorkflowDefinition::new("w".to_string(), nodes.collect()).unwrap()
+        };
+        assert!(WorkflowClient::new().create_workflow(chain(None)).is_ok());
+        let cyclic = WorkflowClient::new().create_workflow(chain(Some("99999")));
+        assert!(cyclic.unwrap_err().to_string().contains("Cycle detected"));
+    }
+
+    #[test]
+    fn a_node_waits_for_its_dependencies() {
+        let client = WorkflowClient::new();
+        client.create_workflow(create_test_workflow()).unwrap();
+        let id = client.start_workflow("test-workflow").unwrap().instance_id;
+        assert!(client.resume_workflow(&id, "process", None, None).is_err());
+        client.resume_workflow(&id, "fetch", None, None).unwrap();
+        client.resume_workflow(&id, "process", None, None).unwrap();
+    }
+
+    #[test]
+    fn a_node_is_listed_under_its_own_id() {
+        let node = WorkflowNode::new("a".to_string(), "agent".to_string()).unwrap();
+        let nodes = HashMap::from([("b".to_string(), node)]);
+        assert!(WorkflowDefinition::new("w".to_string(), nodes).is_err());
     }
 
     #[test]

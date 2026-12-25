@@ -235,7 +235,8 @@ export interface PolicyStore {
   /**
    * Save a policy snapshot.
    *
-   * If the policy does not have a version, one will be generated.
+   * If the policy does not have a version, one will be generated. A version
+   * that the policy already has is refused.
    * The policy snapshot is immutable once saved.
    *
    * @param policy - The effective policy to save
@@ -333,6 +334,25 @@ function generatePolicyVersion(): string {
   const timestampMs = Date.now();
   const uniqueId = Math.random().toString(36).substring(2, 11);
   return `${timestampMs}_${uniqueId}`;
+}
+
+/** A copy of `policy` with an ID, a version and a time. */
+function completePolicy(policy: EffectivePolicy): EffectivePolicy {
+  return structuredClone({
+    ...policy,
+    policyId: policy.policyId || generatePolicyId(),
+    version: policy.version || generatePolicyVersion(),
+    createdAt: policy.createdAt || new Date().toISOString(),
+  });
+}
+
+/** Versions never change, so saving one again under the same name is refused. */
+function requireNewVersion(history: EffectivePolicy[], policy: EffectivePolicy): void {
+  if (history.some(({ version }) => version === policy.version)) {
+    throw new PolicyStoreError(
+      `Policy ${JSON.stringify(policy.policyId)} already has a version ${JSON.stringify(policy.version)}`,
+    );
+  }
 }
 
 /**
@@ -439,7 +459,7 @@ export class InMemoryPolicyStore implements PolicyStore {
       return null;
     }
     // Return the latest version (last in the array)
-    return versions[versions.length - 1];
+    return structuredClone(versions[versions.length - 1]);
   }
 
   /**
@@ -452,22 +472,11 @@ export class InMemoryPolicyStore implements PolicyStore {
    * @returns The policy ID
    */
   async savePolicy(policy: EffectivePolicy): Promise<string> {
-    const policyId = policy.policyId || generatePolicyId();
-    const version = policy.version || generatePolicyVersion();
-
-    const policyWithMeta: EffectivePolicy = {
-      ...policy,
-      policyId,
-      version,
-      createdAt: policy.createdAt || new Date().toISOString(),
-    };
-
-    // Get or create the version history array
-    const versions = this.policies.get(policyId) || [];
-    versions.push(policyWithMeta);
-    this.policies.set(policyId, versions);
-
-    return policyId;
+    const stored = completePolicy(policy);
+    const versions = this.policies.get(stored.policyId) ?? [];
+    requireNewVersion(versions, stored);
+    this.policies.set(stored.policyId, [...versions, stored]);
+    return stored.policyId;
   }
 
   /**
@@ -510,7 +519,7 @@ export class InMemoryPolicyStore implements PolicyStore {
       return [];
     }
     // Return a copy to prevent external mutation
-    return [...versions];
+    return structuredClone(versions);
   }
 
   /**
@@ -646,6 +655,13 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { isMissing, replaceFile } from '../internal/files.js';
 
+/** Replace what a file name cannot hold, so that `decodeURIComponent` reverses it. */
+function encodeId(policyId: string): string {
+  // eslint-disable-next-line no-control-regex
+  return policyId.replace(/[\0-\x1f%/\\:*?"<>|]/g, encodeURIComponent)
+    .replace(/\*/g, '%2A');
+}
+
 function isStoredPolicy(value: unknown): value is EffectivePolicy {
   return typeof (value as EffectivePolicy | null)?.policyId === 'string';
 }
@@ -654,13 +670,15 @@ function isStoredPolicy(value: unknown): value is EffectivePolicy {
  * JSON file-based implementation of PolicyStore.
  *
  * Stores policies as JSON files on disk with full version history support.
- * Each policy is stored in a separate file named `{sanitized_policy_id}.json`.
+ * Each policy is stored in a separate file named after its ID. Characters that
+ * a file name cannot hold are written as `%2F`.
  * Uses atomic writes (temp file + rename) to prevent corruption.
  *
  * Suitable for production use in single-node deployments.
  */
 export class JsonFilePolicyStore implements PolicyStore {
   private readonly directory: string;
+  private lastChange: Promise<unknown> = Promise.resolve();
   private profiles: Map<string, PolicyProfile> = new Map();
 
   /**
@@ -755,33 +773,35 @@ export class JsonFilePolicyStore implements PolicyStore {
     this.profiles.set('HIGH', highProfile);
   }
 
-  /**
-   * Sanitize a policy ID for use as a filename.
-   */
-  private sanitizeId(policyId: string): string {
-    return policyId.replace(/[/\\]/g, '_');
-  }
-
-  /**
-   * Get the file path for a policy.
-   */
+  /** The file for a policy. Different IDs never share one. */
   private getFilePath(policyId: string): string {
-    return path.join(this.directory, `${this.sanitizeId(policyId)}.json`);
+    const name = encodeId(policyId);
+    // Room for the endings of the file and of its temporary copy.
+    if (Buffer.byteLength(name) > 220) {
+      throw new PolicyStoreError(`Policy ID is too long for a file name: ${policyId.slice(0, 40)}...`);
+    }
+    return path.join(this.directory, `${name}.json`);
+  }
+
+  /** Where releases up to 0.7.0 kept this policy, if somewhere else. */
+  private oldFilePath(policyId: string): string | undefined {
+    if (/[\0]/.test(policyId)) return undefined;
+    const old = path.join(this.directory, `${policyId.replace(/[/\\]/g, '_')}.json`);
+    return old === this.getFilePath(policyId) ? undefined : old;
   }
 
   /**
-   * Load versions from a file. Only a missing file means there are none yet.
+   * Read all versions in a file. Only a missing file means there are none yet.
    *
    * @throws PolicyStoreError if the file is damaged: treating it as empty would
    * erase it on the next save.
    */
-  private async loadFromFile(policyId: string): Promise<EffectivePolicy[]> {
-    const filePath = this.getFilePath(policyId);
+  private async readVersions(filePath: string): Promise<EffectivePolicy[] | undefined> {
     let data: string;
     try {
       data = await fsp.readFile(filePath, 'utf-8');
     } catch (error) {
-      if (isMissing(error)) return [];
+      if (isMissing(error)) return undefined;
       throw error;
     }
     let parsed: unknown;
@@ -798,63 +818,80 @@ export class JsonFilePolicyStore implements PolicyStore {
     return versions;
   }
 
+  /** This policy's versions, and those of others in the same file. */
+  private async loadFromFile(
+    policyId: string,
+  ): Promise<{ own: EffectivePolicy[]; others: EffectivePolicy[] }> {
+    const versions = await this.readVersions(this.getFilePath(policyId));
+    // Older releases could store "a/b" and "a_b" in one file.
+    const others = versions?.filter((policy) => policy.policyId !== policyId) ?? [];
+    let own = versions?.filter((policy) => policy.policyId === policyId);
+    const old = this.oldFilePath(policyId);
+    if (own === undefined && old) {
+      own = (await this.readVersions(old))?.filter((policy) => policy.policyId === policyId);
+    }
+    return { own: own ?? [], others };
+  }
+
   /**
    * Save versions to a file atomically.
    */
-  private async saveToFile(policyId: string, versions: EffectivePolicy[]): Promise<void> {
+  private async saveToFile(filePath: string, versions: EffectivePolicy[]): Promise<void> {
     await this.initialize();
-    const filePath = this.getFilePath(policyId);
-    const data = JSON.stringify(versions, null, 2);
-    await replaceFile(filePath, data);
+    await replaceFile(filePath, JSON.stringify(versions, null, 2));
+  }
+
+  /** Run changes one after another, so that none is lost. */
+  private exclusively<T>(change: () => Promise<T>): Promise<T> {
+    const result = this.lastChange.then(change);
+    this.lastChange = result.catch(() => undefined);
+    return result;
   }
 
   async getPolicy(policyId: string): Promise<EffectivePolicy | null> {
-    const versions = await this.loadFromFile(policyId);
-    if (versions.length === 0) {
-      return null;
-    }
-    return versions[versions.length - 1];
+    const { own } = await this.loadFromFile(policyId);
+    return own.at(-1) ?? null;
   }
 
   async savePolicy(policy: EffectivePolicy): Promise<string> {
-    const policyId = policy.policyId || generatePolicyId();
-    const version = policy.version || generatePolicyVersion();
-
-    const policyWithMeta: EffectivePolicy = {
-      ...policy,
-      policyId,
-      version,
-      createdAt: policy.createdAt || new Date().toISOString(),
-    };
-
-    const versions = await this.loadFromFile(policyId);
-    versions.push(policyWithMeta);
-    await this.saveToFile(policyId, versions);
-
-    return policyId;
+    const stored = completePolicy(policy);
+    return this.exclusively(async () => {
+      const { own, others } = await this.loadFromFile(stored.policyId);
+      requireNewVersion(own, stored);
+      await this.saveToFile(this.getFilePath(stored.policyId), [...others, ...own, stored]);
+      return stored.policyId;
+    });
   }
 
   async listPolicies(prefix = ''): Promise<string[]> {
     await this.initialize();
-    const files = await fsp.readdir(this.directory);
-    return files
-      .filter((f) => f.endsWith('.json'))
-      .map((f) => f.slice(0, -5)) // Remove .json extension
-      .filter((id) => id.startsWith(prefix));
+    const files = (await fsp.readdir(this.directory)).filter((name) => name.endsWith('.json'));
+    const ids = new Set<string>();
+    for (const file of files) {
+      const versions = await this.readVersions(path.join(this.directory, file));
+      for (const { policyId } of versions ?? []) ids.add(policyId);
+    }
+    return [...ids].filter((id) => id.startsWith(prefix));
   }
 
   async deletePolicy(policyId: string): Promise<boolean> {
-    const filePath = this.getFilePath(policyId);
-    try {
-      await fsp.unlink(filePath);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.exclusively(async () => {
+      let found = false;
+      for (const file of [this.getFilePath(policyId), this.oldFilePath(policyId)]) {
+        const versions = file && await this.readVersions(file);
+        if (!file || !versions) continue;
+        const others = versions.filter((policy) => policy.policyId !== policyId);
+        if (others.length === versions.length) continue;
+        found = true;
+        if (others.length > 0) await this.saveToFile(file, others);
+        else await fsp.unlink(file);
+      }
+      return found;
+    });
   }
 
   async getHistory(policyId: string): Promise<EffectivePolicy[]> {
-    return this.loadFromFile(policyId);
+    return (await this.loadFromFile(policyId)).own;
   }
 
   async getProfile(name: string): Promise<PolicyProfile | null> {

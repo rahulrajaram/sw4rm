@@ -20,7 +20,7 @@ that matters, keep the records in storage that only allows appending.
 
 ## Make and check a proof
 
-```python
+```python title="Fragment: needs envelope, key"
 from sw4rm.audit import create_keyed_proof, verify_keyed_proof
 
 proof = create_keyed_proof(envelope, "agent-1", "send", key=key)

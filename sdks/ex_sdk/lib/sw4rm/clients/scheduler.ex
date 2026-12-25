@@ -4,8 +4,24 @@ defmodule Sw4rm.Clients.Scheduler do
     service: Sw4rm.Proto.Scheduler.SchedulerService,
     timeout_service: :scheduler
 
-  @doc "Submit a task to the scheduler."
-  def submit_task(request, opts \\ []) do
+  @doc """
+  Submit a task to the scheduler.
+
+  `priority` goes from -19, the highest, to 20, the lowest. Another value is
+  refused with `Sw4rm.Error.Validation`.
+  """
+  def submit_task(request, opts \\ [])
+
+  def submit_task(%{priority: priority}, _opts) when priority not in -19..20 do
+    {:error,
+     Sw4rm.Error.Validation.exception(
+       message: "priority must be from -19 (highest) to 20 (lowest), got: #{inspect(priority)}",
+       field: "priority",
+       constraint: "-19..20"
+     )}
+  end
+
+  def submit_task(request, opts) do
     endpoint = Keyword.get(opts, :endpoint, Sw4rm.Config.default_endpoints().scheduler)
     unary_call(endpoint, :submit_task, request, opts)
   end

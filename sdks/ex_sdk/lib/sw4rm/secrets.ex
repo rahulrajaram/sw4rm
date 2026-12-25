@@ -37,8 +37,12 @@ defmodule Sw4rm.Secrets.FileBackend do
   File-based secret backend storing secrets in a JSON file. GenServer for thread safety.
 
   The file is plaintext, so only its owner may have access. The backend does not
-  start if it cannot remove access for others. A change that cannot be saved
-  returns `{:error, reason}` and is not kept in memory either.
+  start if it cannot remove access for others, or if the file is damaged or
+  another version wrote it. A change that cannot be saved returns
+  `{:error, reason}` and is not kept in memory either.
+
+  Use a file from one process at a time. A change starts from what is in the file
+  now, but two changes in the same moment can lose one of them.
   """
   @behaviour Sw4rm.Secrets
   use GenServer
@@ -56,11 +60,17 @@ defmodule Sw4rm.Secrets.FileBackend do
   @impl Sw4rm.Secrets
   def get_secret(server, key), do: GenServer.call(server, {:get, key})
 
+  # A change waits as long as the disk takes. The value travels in a function,
+  # because the exit of a failed call shows the message.
   @impl Sw4rm.Secrets
-  def set_secret(server, key, value), do: GenServer.call(server, {:set, key, value})
+  def set_secret(server, key, value) do
+    if is_binary(key) and is_binary(value),
+      do: GenServer.call(server, {:set, key, fn -> value end}, :infinity),
+      else: {:error, :not_encodable}
+  end
 
   @impl Sw4rm.Secrets
-  def delete_secret(server, key), do: GenServer.call(server, {:delete, key})
+  def delete_secret(server, key), do: GenServer.call(server, {:delete, key}, :infinity)
 
   @impl Sw4rm.Secrets
   def list_secrets(server), do: GenServer.call(server, :list)
@@ -69,59 +79,66 @@ defmodule Sw4rm.Secrets.FileBackend do
 
   @impl true
   def init(file_path) do
-    case load_from_file(file_path) do
-      {:ok, cache} -> {:ok, %{file_path: file_path, cache: cache}}
+    case load_from_file(file_path, %{}) do
+      # In a function, because crash reports and stack traces show the state.
+      {:ok, cache} -> {:ok, %{file_path: file_path, cache: fn -> cache end}}
       {:error, reason} -> {:stop, {:unusable_secrets_file, file_path, reason}}
     end
   end
 
   @impl true
-  def handle_call({:get, key}, _from, s), do: {:reply, Map.get(s.cache, key), s}
+  def handle_call({:get, key}, _from, s), do: {:reply, Map.get(s.cache.(), key), s}
 
   def handle_call({:set, key, value}, _from, s) do
-    cache = Map.put(s.cache, key, value)
-    save(s, cache, :ok)
+    change(s, &Map.put(&1, key, value.()), :ok)
   end
 
   def handle_call({:delete, key}, _from, s) do
-    if Map.has_key?(s.cache, key) do
-      save(s, Map.delete(s.cache, key), true)
+    with {:ok, current} <- load_from_file(s.file_path, s.cache.()) do
+      if Map.has_key?(current, key),
+        do: change(s, &Map.delete(&1, key), true),
+        else: {:reply, false, %{s | cache: fn -> current end}}
     else
-      {:reply, false, s}
+      {:error, _reason} = error -> {:reply, error, s}
     end
   end
 
-  def handle_call(:list, _from, s), do: {:reply, Map.keys(s.cache), s}
+  def handle_call(:list, _from, s), do: {:reply, Map.keys(s.cache.()), s}
 
   # -- Helpers --
 
-  defp save(s, cache, reply) do
-    case save_to_file(s.file_path, cache) do
-      :ok -> {:reply, reply, %{s | cache: cache}}
+  defp change(s, fun, reply) do
+    with {:ok, current} <- load_from_file(s.file_path, s.cache.()),
+         cache = fun.(current),
+         :ok <- save_to_file(s.file_path, cache) do
+      {:reply, reply, %{s | cache: fn -> cache end}}
+    else
       {:error, _reason} = error -> {:reply, error, s}
     end
   end
 
   # A damaged file is an error: treating it as empty would erase it on the next
   # write.
-  defp load_from_file(path) do
+  defp load_from_file(path, if_missing) do
     with :ok <- make_private(path),
          {:ok, content} <- File.read(path) do
-      case Jason.decode(content) do
-        {:ok, data} when is_list(data) ->
-          {:ok,
-           Enum.into(data, %{}, fn entry ->
-             {Map.get(entry, "key", ""), Map.get(entry, "value", "")}
-           end)}
-
-        _ ->
-          {:error, :corrupted}
+      with {:ok, entries} when is_list(entries) <- Jason.decode(content),
+           true <- Enum.all?(entries, &entry?/1) do
+        {:ok, Map.new(entries, &{&1["key"], &1["value"]})}
+      else
+        _ -> {:error, :corrupted}
       end
     else
-      {:error, :enoent} -> {:ok, %{}}
+      {:error, :enoent} -> {:ok, if_missing}
       {:error, reason} -> {:error, reason}
     end
   end
+
+  # Anything else in an entry would be lost with the next change.
+  defp entry?(%{"key" => key, "value" => value} = entry),
+    do: is_binary(key) and is_binary(value) and map_size(entry) == 2
+
+  defp entry?(_other), do: false
 
   # A file that is already private is left alone, so it may be read-only.
   defp make_private(path) do

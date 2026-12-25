@@ -4,16 +4,16 @@ Minimal Router Service Implementation for SW4RM Protocol
 Provides basic message routing and streaming functionality.
 """
 
+import json
 import logging
 import os
 import signal
 import sys
 import threading
-import time
 import uuid
 from concurrent import futures
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import grpc
 from google.protobuf.message import DecodeError
@@ -25,7 +25,7 @@ try:
 except Exception:  # SDK not installed; use local generated stubs
     import router_pb2, router_pb2_grpc, common_pb2
 
-from state_store import RouterStateStore
+from state_store import LoggedMessage, RouterStateStore
 from reference_auth_middleware import build_auth_interceptors
 from reference_logging import configure_reference_service_logging
 from reference_config import (
@@ -38,6 +38,12 @@ from health_service import add_reference_health_service
 from graceful_shutdown import (
     ReferenceServiceShutdownCoordinator,
 )
+from service_runtime import SERVER_OPTIONS, listen, run
+
+# A gRPC client refuses larger items by default. Its stream then breaks, and
+# breaks again on every reconnection, so later messages never arrive.
+_MAX_ITEM_BYTES = 4 * 1024 * 1024
+_MAX_SEQ = 2**63 - 1
 
 
 _DEFAULT_DB_DIR = str(Path.cwd() / ".reference_services_state")
@@ -46,12 +52,56 @@ _DEFAULT_DB_DIR = str(Path.cwd() / ".reference_services_state")
 # Worker threads kept for calls other than StreamIncoming
 _UNARY_WORKERS = 10
 
+# The producer ID of the notices that the router itself sends
+ROUTER_ID = "router"
+
 
 def _default_db_path(env_var: str, filename: str) -> str:
     explicit = os.getenv(env_var)
     if explicit:
         return explicit
     return str(Path(_DEFAULT_DB_DIR) / filename)
+
+
+def _acknowledged_message_id(envelope) -> str:
+    """The message ID that an ACK envelope, in JSON or protobuf, is about."""
+    payload = envelope.payload
+    if "json" in envelope.content_type.lower() or payload.startswith(b"{"):
+        try:
+            ack = json.loads(payload)
+        except ValueError:  # also covers bad UTF-8
+            return ""
+        if not isinstance(ack, dict):
+            return ""
+        message_id = ack.get("ack_for_message_id") or ack.get("ackForMessageId")
+        return message_id if isinstance(message_id, str) else ""
+    try:
+        return common_pb2.Ack.FromString(payload).ack_for_message_id
+    except DecodeError:
+        return ""
+
+
+def _expiry_notice(message: LoggedMessage) -> common_pb2.Envelope:
+    """The FAILED ACK for a message that nobody received within its ttl_ms."""
+    payload = json.dumps(
+        {
+            "ack_for_message_id": message.message_id,
+            "ack_stage": int(common_pb2.FAILED),
+            "error_code": int(common_pb2.TTL_EXPIRED),
+            "note": "ttl_expired",
+        }
+    ).encode("utf-8")
+    notice = common_pb2.Envelope(
+        message_id=str(uuid.uuid4()),
+        producer_id=ROUTER_ID,
+        correlation_id=message.correlation_id,
+        message_type=common_pb2.ACKNOWLEDGEMENT,
+        content_type="application/json",
+        content_length=len(payload),
+        payload=payload,
+    )
+    notice.timestamp.GetCurrentTime()
+    return notice
 
 
 class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
@@ -98,7 +148,6 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         # clear it with the lock held.
         self._message_ready: Dict[str, threading.Event] = {}
         self.active_streams: Dict[str, List] = {}
-        self.message_log: List[Dict] = []
         self.lock = threading.RLock()
 
         # Consumer-ACK delivery contract (at-least-once with redelivery):
@@ -114,7 +163,7 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
 
         self._restore_state()
         self._start_lease_sweeper()
-        logging.info("Router service initialized")
+        logging.info(f"Router service initialized (state in {self.db_path})")
 
     def _start_lease_sweeper(self) -> None:
         """Background sweeper: redeliver in-flight rows whose ack lease expired."""
@@ -141,15 +190,22 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         """
         with self.lock:
             expired = self._state_store.expire_in_flight(self.delivery_lease_seconds)
+            dropped, _notified = self._state_store.expire_messages(
+                _expiry_notice, self.max_queue_size
+            )
             for agent_id in self._state_store.pending_counts():
                 self._ensure_agent_queue(agent_id)
                 self._message_ready[agent_id].set()
-        if expired:
-            logging.info(
-                f"Redelivering {expired} message(s): ack lease of "
-                f"{self.delivery_lease_seconds}s expired"
+        for copy in expired:
+            logging.warning(
+                f"Redelivering message {copy.message_id!r} (seq={copy.seq}) to {copy.agent_id!r}: "
+                f"not acknowledged within the lease of {self.delivery_lease_seconds}s"
             )
-        return expired
+        for copy in dropped:
+            logging.warning(
+                f"Dropped message {copy.message_id!r} (seq={copy.seq}) for {copy.agent_id!r}: ttl_expired"
+            )
+        return len(expired)
 
     def _apply_runtime_config(self, config: ReferenceServiceConfig) -> None:
         limit = self._fixed_max_queue_size
@@ -167,32 +223,29 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         for agent_id in self._state_store.list_agents():
             self._ensure_agent_queue(agent_id)
 
-        # message log is reconstructed from durable rows for status introspection
-        for entry in self._state_store.load_message_log():
-            envelope = common_pb2.Envelope()
-            try:
-                envelope.ParseFromString(entry.get("envelope_blob", b""))
-            except Exception:
-                continue
-            self.message_log.append(
-                {
-                    "message_id": entry.get("message_id", ""),
-                    "producer_id": entry.get("producer_id", ""),
-                    "message_type": int(getattr(envelope, "message_type", 0)),
-                    "content_type": entry.get("content_type", ""),
-                    "payload_size": entry.get("payload_size", 0),
-                    "timestamp": entry.get("timestamp", 0),
-                    "correlation_id": entry.get("correlation_id", ""),
-                    "sequence_number": entry.get("sequence_number", 0),
-                }
-            )
-
     def _ensure_agent_queue(self, agent_id: str) -> None:
         if agent_id not in self._message_ready:
             self._state_store.ensure_agent(agent_id)
             ready = threading.Event()
             ready.set()  # the store may already hold messages for it
             self._message_ready[agent_id] = ready
+
+    def _find_ack_recipient(self, envelope) -> Tuple[str, str]:
+        """The producer an ACK goes to, or "" and the reason why there is none."""
+        message_id = _acknowledged_message_id(envelope)
+        if not message_id:
+            return "", "VALIDATION_ERROR: the ACK payload has no ack_for_message_id"
+        message = self._state_store.find_message(message_id)
+        if message is None:
+            return "", f"NO_ROUTE: the ACK is for an unknown message ID {message_id!r}"
+        if message.message_type == common_pb2.ACKNOWLEDGEMENT:
+            return "", f"VALIDATION_ERROR: message {message_id!r} is itself an ACK"
+        if message.producer_id not in self._message_ready:
+            return "", (
+                f"NO_ROUTE: the producer {message.producer_id!r} of message "
+                f"{message_id!r} has never opened a stream"
+            )
+        return message.producer_id, ""
 
     def SendMessage(self, request, context):
         """Route a message to its destination."""
@@ -204,54 +257,53 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
 
         self._refresh_runtime_config()
         envelope = request.msg
-        message_id = envelope.message_id or str(uuid.uuid4())
         producer_id = envelope.producer_id
-        envelope.message_id = message_id
-        payload_size = len(envelope.payload)
+        if not producer_id:
+            return self._refuse(envelope, "VALIDATION_ERROR: producer_id is empty")
+        if not envelope.message_id:
+            envelope.message_id = str(uuid.uuid4())
+        message_id = envelope.message_id
+        if router_pb2.StreamItem(msg=envelope, seq=_MAX_SEQ).ByteSize() > _MAX_ITEM_BYTES:
+            return self._refuse(
+                envelope, f"OVERSIZE_PAYLOAD: the message is over {_MAX_ITEM_BYTES} bytes"
+            )
 
-        with self._shutdown_manager.track_request("SendMessage"):
-            with self.lock:
-                is_ack = envelope.message_type == common_pb2.MessageType.ACKNOWLEDGEMENT
-                recipients = [] if is_ack else [
-                    agent_id for agent_id in self._message_ready if agent_id != producer_id
-                ]
-                queued = self._state_store.accept_message(
-                    envelope, payload_size, recipients, self.max_queue_size
-                )
-                self.message_log.append(
-                    {
-                        "message_id": message_id,
-                        "producer_id": producer_id,
-                        "message_type": envelope.message_type,
-                        "content_type": envelope.content_type,
-                        "payload_size": payload_size,
-                        "timestamp": time.time(),
-                        "correlation_id": envelope.correlation_id,
-                        "sequence_number": envelope.sequence_number,
-                    }
-                )
+        with self._shutdown_manager.track_request("SendMessage"), self.lock:
+            if envelope.message_type == common_pb2.ACKNOWLEDGEMENT:
+                producer, reason = self._find_ack_recipient(envelope)
+                if not producer:
+                    return self._refuse(envelope, reason)
+                recipients = [producer]
+            else:
+                recipients = [agent_id for agent_id in self._message_ready if agent_id != producer_id]
+                if not recipients:
+                    return self._refuse(envelope, "NO_ROUTE: No recipients available")
 
-                if is_ack:
-                    logging.info(f"Received ACK message {message_id} from {producer_id}")
-                    return router_pb2.SendMessageResponse(accepted=True, reason="ACK message accepted")
+            queued = self._state_store.accept_message(
+                envelope, len(envelope.payload), recipients, self.max_queue_size
+            )
+            for agent_id in queued:
+                self._message_ready[agent_id].set()
 
-                for agent_id in queued:
-                    self._message_ready[agent_id].set()
-                for agent_id in recipients:
-                    if agent_id not in queued:
-                        logging.warning(f"Queue full for agent {agent_id}, dropping message")
+        full = [agent_id for agent_id in recipients if agent_id not in queued]
+        for agent_id in full:
+            logging.warning(f"Queue full for {agent_id!r}: message {message_id!r} not queued for it")
+        if not queued:
+            return self._refuse(
+                envelope, f"BUFFER_FULL: the queues of all {len(full)} recipients are full"
+            )
+        reason = f"Message queued for {len(queued)} recipients"
+        if full:
+            reason += f"; skipped {len(full)} recipients with full queues"
+        logging.info(f"Message {message_id!r} from {producer_id!r}: {reason}")
+        return router_pb2.SendMessageResponse(accepted=True, reason=reason)
 
-                if queued:
-                    logging.info(f"Message {message_id} delivered to {len(queued)} agents")
-                    return router_pb2.SendMessageResponse(
-                        accepted=True,
-                        reason=f"Message delivered to {len(queued)} recipients",
-                    )
-                logging.warning(f"No recipients found for message {message_id}")
-                return router_pb2.SendMessageResponse(
-                    accepted=False,
-                    reason="No recipients available",
-                )
+    @staticmethod
+    def _refuse(envelope, reason: str) -> router_pb2.SendMessageResponse:
+        logging.warning(
+            f"Refused message {envelope.message_id[:256]!r} from {envelope.producer_id[:256]!r}: {reason}"
+        )
+        return router_pb2.SendMessageResponse(accepted=False, reason=reason)
 
     def AckDelivery(self, request, context):
         """Consumer acknowledged delivery: release the pending row."""
@@ -290,12 +342,16 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                     return None
                 seq, blob = claimed
                 try:
-                    return router_pb2.StreamItem(
+                    item = router_pb2.StreamItem(
                         msg=common_pb2.Envelope.FromString(blob), seq=seq
                     )
+                    if item.ByteSize() <= _MAX_ITEM_BYTES:
+                        return item
+                    problem = "oversized"  # stored by a version that did not check
                 except DecodeError:
-                    logging.error(f"Discarding unreadable message seq={seq} for {agent_id}")
-                    self._state_store.discard_message(seq)
+                    problem = "unreadable"
+                logging.error(f"Discarding {problem} message seq={seq} for {agent_id}")
+                self._state_store.discard_message(seq)
 
     def _stream_queue(self, agent_id: str, context):
         """Yield messages until the consumer leaves or shutdown has drained them."""
@@ -322,6 +378,9 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         if self._shutdown_manager.is_draining:
             return
 
+        if not agent_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "agent_id is empty")
+
         logging.info(f"Starting message stream for agent: {agent_id}")
 
         with self._shutdown_manager.track_request("StreamIncoming"):
@@ -341,6 +400,8 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             try:
                 # Notice a departed consumer at once, to free its thread.
                 context.add_callback(self._message_ready[agent_id].set)
+                # Tells the client that messages are queued for it from now on.
+                context.send_initial_metadata(())
                 yield from self._stream_queue(agent_id, context)
             except Exception as e:
                 logging.error(f"Error streaming to {agent_id}: {e}")
@@ -356,78 +417,78 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             waiting = self._state_store.pending_counts()
             return {
                 "active_agents": list(self._message_ready),
-                "total_messages": len(self.message_log),
+                "total_messages": self._state_store.count_logged(),
                 "active_streams": {
-                    agent_id: len(streams)
-                    for agent_id, streams in self.active_streams.items()
+                    agent_id: len(streams) for agent_id, streams in self.active_streams.items()
                 },
-                "queue_sizes": {
-                    agent_id: waiting.get(agent_id, 0) for agent_id in self._message_ready
-                },
+                "queue_sizes": {agent_id: waiting.get(agent_id, 0) for agent_id in self._message_ready},
             }
 
     def get_recent_messages(self, limit=10):
-        """Get recent messages (for debugging)."""
-        with self.lock:
-            return self.message_log[-limit:]
+        """The newest accepted messages, oldest first (for debugging)."""
+        return [
+            {key: value for key, value in entry.items() if key != "envelope_blob"}
+            for entry in self._state_store.load_message_log(limit)
+        ]
+
+
+def _new_server(max_streams: int) -> grpc.Server:
+    """A server whose open streams always leave threads for the other calls."""
+    return grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_streams + _UNARY_WORKERS),
+        interceptors=list(build_auth_interceptors(service_name="router")),
+        options=SERVER_OPTIONS,
+    )
 
 
 def build_server(router_service: RouterServiceImpl) -> grpc.Server:
-    """A server whose open streams always leave threads for the other calls."""
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=router_service.max_streams + _UNARY_WORKERS),
-        interceptors=list(build_auth_interceptors(service_name="router")),
-    )
+    """A server for a router service that already exists."""
+    server = _new_server(router_service.max_streams)
     router_pb2_grpc.add_RouterServiceServicer_to_server(router_service, server)
     return server
 
 
 def serve():
     """Start the router service."""
-    config_watcher = start_reference_service_config_watcher("router")
-    config = config_watcher.config
-
     configure_reference_service_logging(
         service_name="router-service",
         level=os.getenv("REFERENCE_LOG_LEVEL", "INFO"),
     )
+    config_watcher = start_reference_service_config_watcher("router")
+    config = config_watcher.config
+
+    server = _new_server(config.router_max_streams)
+    # First, so that a second copy stops before it touches the queues.
+    listen(server, config.router_port, "ROUTER_PORT")
 
     router_service = RouterServiceImpl(
         config_watcher=config_watcher,
         db_path=config.router_db_path,
+        max_streams=config.router_max_streams,
         shutdown_manager=ReferenceServiceShutdownCoordinator(
             "router-service",
             grace_period_seconds=config.shutdown_grace_seconds,
         ),
     )
-    server = build_server(router_service)
+    router_pb2_grpc.add_RouterServiceServicer_to_server(router_service, server)
     try:
         router_service_name = router_pb2.DESCRIPTOR.services_by_name["RouterService"].full_name
     except Exception:
         router_service_name = "sw4rm.router.RouterService"
     add_reference_health_service(server, service_names=(router_service_name,))
 
-    # Listen on configurable port (default 50051)
-    port = int(config.router_port)
-    listen_addr = f'0.0.0.0:{port}'
-    bound_port = server.add_insecure_port(listen_addr)
-    if bound_port == 0:
-        raise RuntimeError(f"Failed to bind Router service to {listen_addr}. Is the port in use?")
-
-    # Start server
     server.start()
-    logging.info(f"Router service started on {listen_addr}")
+    logging.info("Router service started")
 
     # Handle graceful shutdown
     def signal_handler(signum, frame):
         logging.info(f"Received signal {signum}, shutting down...")
         try:
             logging.info(f"Final state: {router_service.get_status()}")
+            for msg in router_service.get_recent_messages(5):
+                logging.info(f"  Recent message: {msg['message_id']} from {msg['producer_id']}")
         except Exception:  # a busy database must not stop the shutdown
             logging.exception("Could not read the final router state")
-        recent_messages = router_service.get_recent_messages(5)
-        for msg in recent_messages:
-            logging.info(f"  Recent message: {msg['message_id']} from {msg['producer_id']}")
         router_service._shutdown_manager.stop_server(
             server,
             logger=logging.getLogger("router.service"),
@@ -453,4 +514,4 @@ def serve():
 
 
 if __name__ == '__main__':
-    serve()
+    sys.exit(run(serve))

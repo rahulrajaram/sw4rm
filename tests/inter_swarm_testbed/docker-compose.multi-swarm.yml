@@ -5,10 +5,12 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       REGISTRY_PORT: "56052"
     ports:
-      - "56052:56052"
+      - "127.0.0.1:56052:56052"
     healthcheck:
       test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:56052')).result(timeout=2)"]
       interval: 10s
@@ -22,10 +24,12 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.router
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       ROUTER_PORT: "56051"
     ports:
-      - "56051:56051"
+      - "127.0.0.1:56051:56051"
     healthcheck:
       test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:56051')).result(timeout=2)"]
       interval: 10s
@@ -39,14 +43,16 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.scheduler
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       SCHEDULER_PORT: "56053"
       ROUTER_HOST: swarm_a_router
       ROUTER_PORT: "56051"
       REGISTRY_HOST: swarm_a_registry
       REGISTRY_PORT: "56052"
     ports:
-      - "56053:56053"
+      - "127.0.0.1:56053:56053"
     depends_on:
       swarm_a_registry:
         condition: service_healthy
@@ -65,10 +71,12 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       REGISTRY_PORT: "57052"
     ports:
-      - "57052:57052"
+      - "127.0.0.1:57052:57052"
     healthcheck:
       test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:57052')).result(timeout=2)"]
       interval: 10s
@@ -82,10 +90,12 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.router
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       ROUTER_PORT: "57051"
     ports:
-      - "57051:57051"
+      - "127.0.0.1:57051:57051"
     healthcheck:
       test: ["CMD", "python", "-c", "import grpc; grpc.channel_ready_future(grpc.insecure_channel('localhost:57051')).result(timeout=2)"]
       interval: 10s
@@ -99,14 +109,16 @@ services:
     build:
       context: ../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.scheduler
+    restart: unless-stopped
     environment:
+      REFERENCE_BIND_HOST: "0.0.0.0"
       SCHEDULER_PORT: "57053"
       ROUTER_HOST: swarm_b_router
       ROUTER_PORT: "57051"
       REGISTRY_HOST: swarm_b_registry
       REGISTRY_PORT: "57052"
     ports:
-      - "57053:57053"
+      - "127.0.0.1:57053:57053"
     depends_on:
       swarm_b_registry:
         condition: service_healthy

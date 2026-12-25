@@ -30,6 +30,12 @@ def check(wheel: Path) -> None:
         missing = required - names
         if missing:
             raise ValueError(f'Wheel missing runtime files: {sorted(missing)}')
+        # Newer generators write a version check into the bindings, which then
+        # refuse the older grpcio and protobuf that pyproject.toml allows.
+        stub = archive.read('sw4rm/protos/router_pb2_grpc.py')
+        if b'GRPC_GENERATED_VERSION' in stub:
+            raise ValueError('The bindings need a newer grpcio than the package asks for. '
+                             'Build the wheel on Python 3.12 or older.')
     code = '''
 import importlib, pathlib, sys
 installed = pathlib.Path(sys.argv[1]).resolve()

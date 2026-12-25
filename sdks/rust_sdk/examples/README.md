@@ -4,9 +4,7 @@ This directory contains runnable examples for the Rust SDK. The local demos show
 
 ## Prerequisites
 
-- Rust 1.70+
-- `cargo` in your PATH
-- `protoc` only if you plan to regenerate protobufs
+- Rust 1.89 or newer
 
 ## Example Matrix
 

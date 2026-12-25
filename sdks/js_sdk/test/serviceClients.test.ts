@@ -16,9 +16,11 @@ import { HITLClient } from '../src/clients/hitl.js';
 import { LoggingClient } from '../src/clients/logging.js';
 import { NegotiationClient } from '../src/clients/negotiation.js';
 import { RegistryClient } from '../src/clients/registry.js';
+import { RouterClient } from '../src/clients/router.js';
 import { SchedulerClient } from '../src/clients/scheduler.js';
 import { ToolClient } from '../src/clients/tool.js';
 import { WorktreeClient } from '../src/clients/worktree.js';
+import type { ClientOptions } from '../src/internal/baseClient.js';
 import { ErrorCode, Sw4rmError } from '../src/internal/errorMapping.js';
 
 type Reply = Record<string, unknown> | { code: grpc.status; details: string };
@@ -30,13 +32,13 @@ const definitions = protoLoader.loadSync(
 );
 const services = [
   'activity.ActivityService', 'connector.ConnectorService', 'hitl.HitlService',
-  'logging.LoggingService', 'negotiation.NegotiationService', 'registry.RegistryService',
+  'logging.LoggingService', 'negotiation.NegotiationService', 'registry.RegistryService', 'router.RouterService',
   'scheduler.SchedulerService', 'tool.ToolService', 'worktree.WorktreeService',
 ];
 
 let server: grpc.Server;
 let address: string;
-let received: Array<{ rpc: string; request: any }> = [];
+let received: Array<{ rpc: string; request: any; metadata?: any }> = [];
 let replies: Reply[] = [];
 
 beforeAll(async () => {
@@ -53,9 +55,11 @@ beforeAll(async () => {
             call.end();
           }
         : (call: grpc.ServerUnaryCall<unknown, unknown>, done: grpc.sendUnaryData<unknown>) => {
-            received.push({ rpc, request: call.request });
+            received.push({ rpc, request: call.request, metadata: call.metadata });
             const reply = replies.shift() ?? {};
-            if ('details' in reply) done(reply as grpc.ServiceError);
+            if ('slow' in reply) return;
+            if ('after' in reply) setTimeout(() => done(reply as unknown as grpc.ServiceError), Number(reply.after));
+            else if ('details' in reply) done(reply as grpc.ServiceError);
             else done(null, reply);
           };
     }
@@ -187,7 +191,7 @@ describe('service clients over gRPC', () => {
     const actual = await invoke();
     if (result !== null && typeof result === 'object') expect(actual).toMatchObject(result);
     else expect(actual).toBe(result);
-    expect(received).toEqual([{ rpc, request: expect.objectContaining({}) }]);
+    expect(received).toMatchObject([{ rpc }]);
     expect(received[0].request).toMatchObject(request);
   });
 
@@ -208,15 +212,98 @@ describe('service clients over gRPC', () => {
 
   it('reports the mapped error once attempts run out', async () => {
     const missing = { code: grpc.status.NOT_FOUND, details: 'no such agent' };
-    replies = [missing, missing, missing, { ok: true }];
+    replies = [missing, { ok: true }];
     const error = await registry().heartbeat('a', 'RUNNING').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(Sw4rmError);
     expect(error).toMatchObject({ message: 'no such agent', code: ErrorCode.NO_ROUTE });
+    expect(received).toHaveLength(1); // Trying again would not help.
+  });
+
+  const busy = { code: grpc.status.UNAVAILABLE, details: 'restarting' };
+  const plain = () => ({ address, deadlineMs: 3000 });
+  const effects: [string, (options: ClientOptions) => Promise<unknown>][] = [
+    ['a question to a person', (opts) => new HITLClient(opts).decide(approval)],
+    ['a task', (opts) => new SchedulerClient(opts).submitTask(task)],
+    ['a shutdown', (opts) => new SchedulerClient(opts).shutdownAgent('a', 1)],
+    ['a heartbeat', (opts) => new RegistryClient(opts).heartbeat('a', 'RUNNING')],
+    ['a registration', (opts) => new RegistryClient(opts).deregisterAgent('a')],
+    ['a poll', (opts) => new SchedulerClient(opts).pollActivityBuffer('a')],
+    ['a delivery acknowledgement', (opts) => new RouterClient(opts).ackDelivery('a', 1, 'm')],
+  ];
+
+  // sdks/docs/OPERATIONAL_CONTRACTS.md, section 3.
+  it.each(effects)('does not repeat %s unless asked to', async (_name, run) => {
+    replies = [busy, busy, busy];
+    await expect(run(plain())).rejects.toBeInstanceOf(Sw4rmError);
+    expect(received).toHaveLength(1);
+    replies = [busy, {}];
+    await run(options());
     expect(received).toHaveLength(3);
+  });
+
+  it('repeats a tool call as often as its policy allows', async () => {
+    replies = [busy, busy, busy, busy];
+    await expect(tools().call(call)).rejects.toThrow('restarting');
+    expect(received).toHaveLength(1); // Although this client may retry other calls.
+    received = [];
+    await expect(tools().call({ ...call, policy: { max_retries: 1 } })).rejects.toThrow('restarting');
+    expect(received).toHaveLength(2);
+  });
+
+  it('limits a tool call by its policy per attempt, or else by the client for all attempts', async () => {
+    // The first attempt fails after 200 ms, the second never ends.
+    const late = { code: grpc.status.UNAVAILABLE, details: 'restarting', after: 200 };
+    const client = new ToolClient({
+      address, deadlineMs: 300, retry: { maxAttempts: 1, initialBackoffMs: 1, maxBackoffMs: 1, multiplier: 1 } });
+    replies = [late, { slow: true }];
+    const started = Date.now();
+    await expect(client.call({ ...call, policy: { max_retries: 1 } })).rejects.toThrow(/deadline/i);
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(received).toHaveLength(2);
+    replies = [{ ...late, after: 400 }, frame];
+    await expect(client.call({ ...call, policy: { max_retries: 1, timeout: { seconds: 5 } } }))
+      .resolves.toMatchObject(frame);
+  });
+
+  it('spends one deadline on all attempts', async () => {
+    const started = Date.now();
+    replies = Array(200).fill(busy);
+    const client = new RegistryClient({
+      address, deadlineMs: 1000, retry: { maxAttempts: 200, initialBackoffMs: 50, maxBackoffMs: 50, multiplier: 1 },
+    });
+    await expect(client.heartbeat('a', 'RUNNING')).rejects.toThrow(/restarting|deadline/i);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(received.length).toBeGreaterThan(1);
+  });
+
+  it.each([
+    ['a lost frame', [0, 2, 3], 'frame 2 after frame 0'],
+    ['a repeated frame', [0, 1, 1], 'frame 1 after frame 1'],
+    ['no final frame', [0, 1], 'without its final frame'],
+  ])('reports a tool stream with %s after its frames', async (_name, numbers, message) => {
+    replies = numbers.map((frame_no) => ({ ...frame, frame_no: String(frame_no), final: frame_no === 3 }));
+    const seen: string[] = [];
+    await expect((async () => {
+      for await (const item of tools().callStream(call)) seen.push(item.frame_no as string);
+    })()).rejects.toThrow(message);
+    expect(seen).toHaveLength(numbers.length);
+  });
+
+  it('applies the time limit in a tool policy', async () => {
+    replies = [{ slow: true }];
+    const started = Date.now();
+    await expect(tools().call({ ...call, policy: { timeout: { seconds: 0, nanos: 200_000_000 } } }))
+      .rejects.toThrow(/deadline/i);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 
 describe('checks made before calling the server', () => {
+  it.each(['SECURITY', '1'])('refuses the unknown reason %s for asking a person', async (reason_type) => {
+    await expect(new HITLClient(options()).decide({ ...approval, reason_type })).rejects.toThrow(/reason_type/);
+    expect(received).toEqual([]);
+  });
+
   it.each([-20, 21, NaN])('rejects task priority %s', async (priority) => {
     await expect(scheduler().submitTask({ ...task, priority })).rejects.toThrow(/-19\.\.20/);
     expect(received).toEqual([]);

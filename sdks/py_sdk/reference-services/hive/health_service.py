@@ -69,13 +69,16 @@ try:
 except Exception:
     _POOL.Add(_health_file_descriptor())
 
-_FACTORY = message_factory.MessageFactory(_POOL)
-HealthCheckRequest = _FACTORY.GetPrototype(
-    _POOL.FindMessageTypeByName("grpc.health.v1.HealthCheckRequest")
-)
-HealthCheckResponse = _FACTORY.GetPrototype(
-    _POOL.FindMessageTypeByName("grpc.health.v1.HealthCheckResponse")
-)
+
+def _message_class(name: str) -> type:
+    descriptor = _POOL.FindMessageTypeByName(name)
+    if hasattr(message_factory, "GetMessageClass"):
+        return message_factory.GetMessageClass(descriptor)
+    return message_factory.MessageFactory(_POOL).GetPrototype(descriptor)  # protobuf before 4.22
+
+
+HealthCheckRequest = _message_class("grpc.health.v1.HealthCheckRequest")
+HealthCheckResponse = _message_class("grpc.health.v1.HealthCheckResponse")
 
 _SERVING_STATUS = _POOL.FindEnumTypeByName(
     "grpc.health.v1.HealthCheckResponse.ServingStatus"

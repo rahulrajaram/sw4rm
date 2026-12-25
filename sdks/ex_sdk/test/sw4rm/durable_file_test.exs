@@ -69,6 +69,13 @@ defmodule Sw4rm.DurableFileTest do
     end
   end
 
+  # /dev/full takes no data, so this is what a full disk gives.
+  @tag skip: not File.exists?("/dev/full")
+  test "a full disk is an error" do
+    {:ok, io} = File.open("/dev/full", [:write, :binary])
+    assert DurableFile.write_content(io, "new") == {:error, :enospc}
+  end
+
   test "concurrent writers never mix their contents", %{dir: dir} do
     path = Path.join(dir, "state.json")
     contents = for n <- 1..20, do: String.duplicate(<<?a + n>>, 100_000 + n)

@@ -156,6 +156,14 @@ whole seconds with zero nanos."
   #-sbcl
   (list :seconds (- (get-universal-time) 2208988800) :nanos 0))
 
+(defvar *producer-sequences* (make-hash-table :test 'equal))
+(defvar *producer-sequences-lock* (bt:make-lock "sw4rm-producer-sequences"))
+
+(defun %next-producer-sequence (producer-id)
+  "Spec section 11: sequence_number is monotonic per producer stream."
+  (bt:with-lock-held (*producer-sequences-lock*)
+    (incf (gethash producer-id *producer-sequences* 0))))
+
 (defun make-envelope (&key
                       producer-id
                       message-type
@@ -185,7 +193,8 @@ Args:
   PARENT-CORRELATION-ID: Parent workflow correlation for delegated work
   TIMESTAMP: Google Timestamp plist (:seconds ... :nanos ...); defaults to now
   IDEMPOTENCY-TOKEN: Stable token for deduplication (optional)
-  SEQUENCE-NUMBER: Sequence number for ordering (default: 1)
+  SEQUENCE-NUMBER: Sequence number for ordering (default: the next number of
+    this producer in this process, from 1)
   RETRY-COUNT: Number of retry attempts (default: 0)
   REPO-ID: Repository identifier (optional)
   WORKTREE-ID: Worktree identifier (optional)
@@ -219,13 +228,13 @@ Example:
            :field "message-type"
            :constraint "must not be nil"))
 
-  (list :message-id (generate-uuid)
+  (list* :message-id (generate-uuid)
         :idempotency-token (or idempotency-token "")
         :producer-id producer-id
         :correlation-id (or correlation-id (generate-uuid))
         :parent-correlation-id (or parent-correlation-id "")
         :timestamp (or timestamp (%current-timestamp))
-        :sequence-number (or sequence-number 1)
+        :sequence-number (or sequence-number (%next-producer-sequence producer-id))
         :retry-count retry-count
         :message-type message-type
         :content-type content-type
@@ -235,10 +244,11 @@ Example:
         :hlc-timestamp (generate-hlc-timestamp)
         :ttl-ms (or ttl-ms 0)
         :state state
-        :effective-policy-id (or effective-policy-id "")
         :payload payload
-        :audit-proof (or audit-proof #())
-        :audit-policy-id (or audit-policy-id "")))
+        ;; These three have no field on the wire. PROTOCOL-CLIENT refuses them.
+        (append (when effective-policy-id (list :effective-policy-id effective-policy-id))
+                (when audit-proof (list :audit-proof audit-proof))
+                (when audit-policy-id (list :audit-policy-id audit-policy-id)))))
 
 ;;;; Envelope State Management
 ;;;

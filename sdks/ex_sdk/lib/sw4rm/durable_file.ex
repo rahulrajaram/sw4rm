@@ -8,9 +8,11 @@ defmodule Sw4rm.DurableFile do
   sync the directory.
 
   A `:mode` option sets the permissions. Without it the file keeps the ones it
-  had. They are set before any content is written, and failing to is an error.
+  had, and a new file is private to its owner. They are set before any content is
+  written, and failing to is an error.
   """
   def write(path, content, opts \\ []) do
+    content = IO.iodata_to_binary(content)
     dir = Path.dirname(path)
     # Longer than the target's name, so never equal to it.
     suffix = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
@@ -40,7 +42,7 @@ defmodule Sw4rm.DurableFile do
   defp target_mode(path, nil) do
     case File.stat(path) do
       {:ok, stat} -> {:ok, Bitwise.band(stat.mode, 0o7777)}
-      {:error, :enoent} -> {:ok, nil}
+      {:error, :enoent} -> {:ok, 0o600}
       {:error, _reason} = error -> error
     end
   end
@@ -51,7 +53,7 @@ defmodule Sw4rm.DurableFile do
   # opens it before then can read what is written later. A private file is
   # therefore created in a directory that nobody else can enter.
   defp replace(temp_path, path, content, mode)
-       when is_integer(mode) and Bitwise.band(mode, 0o077) == 0 do
+       when Bitwise.band(mode, 0o077) == 0 do
     with :ok <- File.mkdir(temp_path) do
       try do
         with :ok <- set_mode(temp_path, 0o700) do
@@ -80,14 +82,18 @@ defmodule Sw4rm.DurableFile do
 
   defp write_and_close(io, temp_path, content, mode) do
     result =
-      with :ok <- if(mode, do: set_mode(temp_path, mode), else: :ok),
-           :ok <- IO.binwrite(io, content) do
+      with :ok <- set_mode(temp_path, mode),
+           :ok <- write_content(io, content) do
         :file.sync(io)
       end
 
     closed = File.close(io)
     if result == :ok, do: closed, else: result
   end
+
+  # Unlike IO.binwrite/2, which raises when the disk is full.
+  @doc false
+  def write_content(io, content), do: :file.write(io, content)
 
   # Some filesystems accept a mode and ignore it.
   defp set_mode(path, mode) do

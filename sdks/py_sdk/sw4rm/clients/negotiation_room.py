@@ -269,6 +269,7 @@ class NegotiationRoomClient:
         """Wait for a decision to be made on an artifact.
 
         Polls for a decision until one is available or the timeout is reached.
+        It looks at least once, also with ``timeout_s=0``.
         This method is useful for producer agents waiting for the outcome
         of their artifact review.
 
@@ -295,14 +296,17 @@ class NegotiationRoomClient:
                 f"No proposal found for artifact_id '{artifact_id}'"
             )
 
-        start_time = time.time()
+        deadline = time.monotonic() + timeout_s
 
-        while time.time() - start_time < timeout_s:
+        while True:
             decision = self._store.get_decision(artifact_id)
             if decision is not None:
                 return decision
 
-            time.sleep(poll_interval_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval_s, remaining))
 
         raise TimeoutError(
             f"No decision made for artifact '{artifact_id}' within "

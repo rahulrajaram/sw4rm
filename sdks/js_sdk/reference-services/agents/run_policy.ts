@@ -3,7 +3,8 @@
 // The run stage used to execute message-derived strings through a shell
 // spawn with an unmediated fallback to the raw suggestion. This
 // module replaces that with:
-//   - an argv allowlist (no shell anywhere),
+//   - an argv allowlist (no shell anywhere): an interpreter and a file of the
+//     workspace, or one of the project's own npm scripts,
 //   - strict validation of every argument,
 //   - fail-closed behavior when LLM confirmation is unavailable or its output
 //     is unusable (the raw suggestion is never executed),
@@ -14,7 +15,8 @@
 // tokenizer plus the same allowlist — shell compounds like
 // "cd backend && python3 server.py" are rejected, never re-interpreted.
 
-import { closeSync, openSync } from 'node:fs';
+import { closeSync, openSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
 
 export const ALLOWED_INTERPRETERS: ReadonlySet<string> = new Set([
   'python3',
@@ -33,6 +35,13 @@ const MAX_ARG_LENGTH = 512;
 /** Set to `1` in an agent's environment to let it run commands. */
 export const ALLOW_RUN_VARIABLE = 'SW4RM_DEMO_ALLOW_RUN';
 
+/** Set to `1` in an agent's environment to let messages start LLM calls. */
+export const ALLOW_LLM_VARIABLE = 'SW4RM_DEMO_ALLOW_LLM';
+
+export function isLlmAllowed(): boolean {
+  return process.env[ALLOW_LLM_VARIABLE] === '1';
+}
+
 /** The parts of an argument that a program may read as a path. */
 function pathCandidates(arg: string): string[] {
   const candidates = arg.split('='); // --flag=value
@@ -40,10 +49,14 @@ function pathCandidates(arg: string): string[] {
   return candidates;
 }
 
-/** npm may only run the project's own scripts: `exec` and `x` run any package. */
-function isAllowedNpmCommand([command, script]: string[]): boolean {
-  if (command === 'run') return script !== undefined && !script.startsWith('-');
-  return command === 'start' || command === 'test';
+/**
+ * npm may only run the project's own scripts: `exec` and `x` run any package,
+ * and its options can name another project or shell. Options after `--` are for
+ * the script.
+ */
+function isAllowedNpmCommand([command, ...rest]: string[]): boolean {
+  if (command === 'run' && (rest[0] === undefined || rest.shift()!.startsWith('-'))) return false;
+  return ['run', 'start', 'test'].includes(command) && (rest.length === 0 || rest[0] === '--');
 }
 
 export type RunArgv = { ok: true; argv: string[] };
@@ -83,9 +96,27 @@ export function validateRunArgv(argv: unknown): RunResolution {
     };
   }
   if (interpreter === 'npm' && !isAllowedNpmCommand(argv.slice(1))) {
-    return { ok: false, error: 'npm is allowed only as "npm start", "npm test" or "npm run <script>"' };
+    return { ok: false, error: 'npm is allowed only as "npm start", "npm test" or "npm run <script>", with "--" before other arguments' };
+  }
+  // Options such as -c, -m or --require run code that is in no file here.
+  if (interpreter !== 'npm' && (argv[1] === undefined || argv[1].startsWith('-'))) {
+    return { ok: false, error: `${interpreter} must be followed by the file to run` };
   }
   return { ok: true, argv: argv as string[] };
+}
+
+/** Why the file that a valid command runs is not a file of the workspace, if so. */
+function workspaceProblem(argv: string[], baseDir: string): string | undefined {
+  // Without a package.json here, npm would use one of a parent directory.
+  const file = argv[0] === 'npm' ? 'package.json' : argv[1];
+  try {
+    const base = realpathSync(baseDir);
+    const real = realpathSync(path.join(base, file));
+    if (!real.startsWith(base + path.sep)) return `${JSON.stringify(file)} leads outside the workspace`;
+    return statSync(real).isFile() ? undefined : `${JSON.stringify(file)} is not a file`;
+  } catch {
+    return `${JSON.stringify(file)} is not in the workspace`;
+  }
 }
 
 export function parseRunCommand(raw: string): RunResolution {
@@ -179,6 +210,12 @@ export async function executeRunStage(
     // Confirm-then-run: the LLM reviews the suggestion and returns the argv.
     // Any failure is terminal — the raw suggestion is never executed.
     const suggested = params.cmd;
+    if (!isLlmAllowed()) {
+      return {
+        status: 'error',
+        info: { error: 'llm_disabled', detail: `set ${ALLOW_LLM_VARIABLE}=1 to let messages start LLM calls` },
+      };
+    }
     let resultObj: any;
     try {
       resultObj = await deps.runClaude(buildConfirmationPrompt(suggested));
@@ -196,6 +233,8 @@ export async function executeRunStage(
   }
 
   const argv = (resolution as RunArgv).argv;
+  const problem = workspaceProblem(argv, deps.baseDir);
+  if (problem) return { status: 'error', info: { error: problem, argv } };
   try {
     const log = openSync(deps.logPath, 'a');
     let child: ReturnType<RunStageDeps['spawnFn']>;
@@ -219,7 +258,8 @@ export function buildConfirmationPrompt(suggested: string): string {
   return (
     'You are the run orchestrator. A suggested command was provided. ' +
     'Return JSON ONLY as {"run_cmd": string}. Execution cwd is ./generated_app. ' +
-    'The command must be a single program with arguments (no shell compounds, no cd). ' +
+    'The command must be a single program with arguments (no shell compounds, no cd): ' +
+    'python3 or node and a file, or npm start, npm test or npm run <script>. ' +
     `Suggested: ${JSON.stringify(suggested)}`
   );
 }

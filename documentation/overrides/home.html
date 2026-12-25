@@ -14,10 +14,14 @@
       <a class="md-button md-button--primary" href="#why-sw4rm">Why SW4RM</a>
       <a class="md-button" href="#what-you-get">What you get</a>
       <a class="md-button" href="{{ 'overview/' | url }}">Full overview</a>
-      <a class="md-button" href="{{ 'quickstart/index/' | url }}">Quickstart</a>
+      <a class="md-button" href="{{ 'quickstart/' | url }}">Quickstart</a>
     </div>
   </div>
   </section>
+
+<section class="sw4rm-section md-typeset">
+  {{ page.content }}
+</section>
 
 <section id="why-sw4rm" class="sw4rm-section md-typeset">
   <h2>Why SW4RM exists</h2>
@@ -39,10 +43,10 @@
     <li><strong>Composable services</strong>: Registry, Router, Scheduler, Negotiation, Tooling (typed gRPC).</li>
     <li><strong>Durable progress</strong>: Activity Buffer and Worktree for shared, resumable state.</li>
     <li><strong>Governance</strong>: checks, approvals, and policies to define “done”.</li>
-    <li><strong>Portability</strong>: versioned protobufs and SDKs for Python, Rust, JavaScript, and Common Lisp.</li>
+    <li><strong>Portability</strong>: versioned protobufs and SDKs for Python, Rust, JavaScript/TypeScript, Elixir, and Common Lisp.</li>
   </ul>
   <div class="sw4rm-section__cta">
-    <a class="md-button" href="{{ 'protocol/index/' | url }}">Explore the protocol</a>
+    <a class="md-button" href="{{ 'protocol/' | url }}">Explore the protocol</a>
   </div>
   </section>
 
@@ -77,7 +81,7 @@
 
 <section class="sw4rm-section sw4rm-section--final md-typeset">
   <div class="sw4rm-section__cta" style="text-align:center; margin-top: 0.5rem;">
-    <a class="md-button md-button--primary" href="{{ 'protocol/index/' | url }}">Dive into the Protocol Specification</a>
+    <a class="md-button md-button--primary" href="{{ 'protocol/' | url }}">Dive into the Protocol Specification</a>
   </div>
   </section>
 

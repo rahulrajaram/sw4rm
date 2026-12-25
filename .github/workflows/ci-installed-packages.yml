@@ -1,0 +1,20 @@
+name: Installed Packages CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  installed-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [py, npm, rs, ex, cl]
+    uses: ./.github/workflows/verify-sdk.yml
+    with:
+      sdk: ${{ matrix.sdk }}
+      tests: false

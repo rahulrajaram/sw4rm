@@ -19,7 +19,7 @@ import {
   MessageType,
 } from '../../../../sdks/js_sdk/src/index.ts';
 import { createClaudeRunner } from './claude_cli.ts';
-import { executeRunStage } from './run_policy.ts';
+import { ALLOW_LLM_VARIABLE, executeRunStage, isLlmAllowed } from './run_policy.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
 
 if __name__ == '__main__':
-    HTTPServer(('0.0.0.0', 8000), Handler).serve_forever()
+    HTTPServer(('127.0.0.1', 8000), Handler).serve_forever()
 `;
   fs.writeFileSync(path.join(GEN_ROOT, 'server.py'), serverPy, 'utf8');
   fs.writeFileSync(path.join(GEN_ROOT, 'PROMPT.txt'), fallbackPrompt ?? '', 'utf8');
@@ -141,12 +141,25 @@ async function main() {
     registry.heartbeat(agentId, 'AGENT_STATE_UNSPECIFIED', { role: 'backend' }).catch(() => {});
   }, 30_000);
 
+  const sendReport = async (report: object, correlationId: string) => {
+    const env = buildEnvelope({
+      producer_id: agentId,
+      message_type: MessageType.NOTIFICATION,
+      content_type: 'application/vnd.sw4rm.agent.report+json;v=1',
+      payload: Buffer.from(JSON.stringify(report), 'utf8'),
+      correlation_id: correlationId,
+    });
+    await router.sendMessage(env).catch(error => logError(`report not sent: ${error.message}`));
+  };
+
   log('waiting for commands…');
   const processed = new Set<string>();
   const stream = createResilientIncomingStream(router, agentId);
   stream.on('data', async (item: any) => {
     const msg = item?.msg;
     if (!msg) return;
+    // At once, because generating files takes longer than the router waits.
+    router.ackStreamItem(agentId, item).catch(error => logError(`delivery not acknowledged: ${error.message}`));
     const ct = String(msg.content_type || '');
     if (ct !== 'application/vnd.sw4rm.scheduler.command+json;v=1') return;
     let cmd: any = {};
@@ -158,24 +171,30 @@ async function main() {
     const corr = String(msg.correlation_id || '');
     const key = JSON.stringify([corr, stage, params]);
     if (processed.has(key)) { log(`duplicate command ignored ${key}`); return; }
+    processed.add(key);
 
     if (stage === 'generate') {
       const prompt = String(params?.prompt || '');
+      if (!isLlmAllowed()) {
+        logError(`generate refused: set ${ALLOW_LLM_VARIABLE}=1 to let messages start LLM calls`);
+        await sendReport({ schema_version: 1, stage: 'generate', status: 'error', info: { error: 'llm_disabled' } }, corr);
+        return;
+      }
       log('generate: invoking claude…');
       const resultObj = await runClaude(prompt);
-      const filesWritten = writeBackendFiles(resultObj, prompt);
+      let filesWritten: string[];
+      try {
+        filesWritten = writeBackendFiles(resultObj, prompt);
+      } catch (error) {
+        const problem = `files not written: ${(error as Error).message}`;
+        logError(problem);
+        await sendReport({ schema_version: 1, stage: 'generate', status: 'error', info: { error: problem } }, corr);
+        return;
+      }
       const report = { schema_version: 1, stage: 'generate', status: 'ok', files: filesWritten };
-      const env = buildEnvelope({
-        producer_id: agentId,
-        message_type: MessageType.NOTIFICATION,
-        content_type: 'application/vnd.sw4rm.agent.report+json;v=1',
-        payload: Buffer.from(JSON.stringify(report), 'utf8'),
-        correlation_id: corr,
-      });
-      await router.sendMessage(env).catch(() => {});
+      await sendReport(report, corr);
       const preview = filesWritten.slice(0, 5).join(', ') + (filesWritten.length > 5 ? '…' : '');
       logSuccess(`completed generate: status=ok files=${filesWritten.length} [${preview}]`);
-      processed.add(key);
     } else if (stage === 'run') {
       // Runs only if the operator allowed it in this agent's environment.
       const baseDir = path.join(ROOT, 'generated_app');
@@ -190,17 +209,9 @@ async function main() {
       const status = result.status;
       const info = result.info;
       const report = { schema_version: 1, stage: 'run', status, info };
-      const env = buildEnvelope({
-        producer_id: agentId,
-        message_type: MessageType.NOTIFICATION,
-        content_type: 'application/vnd.sw4rm.agent.report+json;v=1',
-        payload: Buffer.from(JSON.stringify(report), 'utf8'),
-        correlation_id: corr,
-      });
-      await router.sendMessage(env).catch(() => {});
+      await sendReport(report, corr);
       if (status === 'ok') logSuccess(`completed run: started pid=${info.pid} cmd='${info.cmd}'`);
       else logError(`completed run: failed error='${info.error || ''}'`);
-      processed.add(key);
     }
   });
   stream.on('reconnecting', (_nextDelay, err) => {

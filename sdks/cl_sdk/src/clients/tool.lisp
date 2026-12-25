@@ -35,15 +35,16 @@ Args:
     :tool-name (string) - Tool name to invoke
     :provider-id (string) - Tool provider identifier
     :args (bytes or string) - Tool arguments (JSON-encoded)
-    :worktree-id (string, optional) - Worktree context
-    :timeout-ms (integer, optional) - Call timeout override
+    :content-type (string, optional) - MIME type of the arguments
+    :policy (plist, optional) - ExecutionPolicy that the provider applies:
+      :timeout (:seconds N), :max-retries, :backoff, :worktree-required,
+      :network-policy, :privilege-level, :budget-cpu-ms, :budget-wall-ms
+    :timeout-ms (integer, optional) - Time limit of this call, instead of the
+      timeout of the client
 
 Returns:
-  Tool frame plist with:
-    :call-id (string) - Call identifier
-    :status (keyword) - :success or :error
-    :result (bytes or string) - Tool result (JSON-encoded)
-    :error-message (string, optional) - Error details if failed
+  Tool frame plist with :call-id, :frame-no, :final, :content-type, :data
+  (bytes) and :summary (bytes).
 
 Signals:
   RPC-ERROR: If tool call fails.
@@ -53,8 +54,7 @@ Example:
              (list :call-id \"call-123\"
                    :tool-name \"read-file\"
                    :provider-id \"filesystem\"
-                   :args \"{\\\"path\\\": \\\"/etc/hosts\\\"}\"
-                   :worktree-id \"wt-main\"))"))
+                   :args \"{\\\"path\\\": \\\"/etc/hosts\\\"}\"))"))
 
 (defmethod call-tool ((client tool-client) tool-call)
   (ensure-connected client)
@@ -64,7 +64,8 @@ Example:
                             (client-channel client)
                             "/sw4rm.tool.ToolService/Call"
                             request-bytes
-                            :deadline-ms (client-timeout-ms client))))
+                            :deadline-ms (or (getf tool-call :timeout-ms)
+                                             (client-timeout-ms client)))))
       (decode-tool-frame response-bytes))))
 
 (defgeneric stream-tool-call (client tool-call handler-fn)
@@ -77,29 +78,25 @@ Args:
   client: The tool-client instance.
   tool-call: Tool call plist (same format as CALL-TOOL).
   handler-fn: Function called for each result frame. Takes one argument:
-              the tool frame plist.
+              the tool frame plist, or NIL once when the stream ends normally.
+              The last frame has :final T; without one the result is incomplete.
 
 Returns:
-  NIL when streaming completes.
+  Stream handle, at once. WAIT-FOR-STREAM waits for the end and signals errors.
 
 Signals:
   RPC-ERROR: If tool call fails.
 
 Example:
   (defun handle-frame (frame)
-    (format t \"Progress: ~A~%\" (getf frame :result)))
+    (format t \"Progress: ~A~%\" (getf frame :data)))
 
   (stream-tool-call client
                     (list :call-id \"call-124\"
                           :tool-name \"compile-large-project\"
                           :provider-id \"build\"
                           :args \"{\\\"target\\\": \\\"all\\\"}\")
-                    #'handle-frame)
-
-Implementation Note:
-Server-side streaming in gRPC requires handling the stream response
-iterator. The actual implementation will depend on the chosen gRPC
-library's streaming API."))
+                    #'handle-frame)"))
 
 (defmethod stream-tool-call ((client tool-client) tool-call handler-fn)
   (ensure-connected client)
@@ -113,7 +110,8 @@ library's streaming API."))
            (let ((frame (decode-tool-frame response-bytes)))
              (when frame
                (funcall handler-fn frame)))
-           (funcall handler-fn nil))))))
+           (funcall handler-fn nil)))
+     :deadline-ms (or (getf tool-call :timeout-ms) 0))))
 
 (defgeneric cancel-tool-call (client call-id)
   (:documentation "Cancel a running tool call (best effort).

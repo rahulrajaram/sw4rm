@@ -94,9 +94,8 @@ defmodule Sw4rm.WireContractTest do
   if System.get_env("SW4RM_WIRE_TARGET") do
     @tag timeout: 30_000
     test "every canonical RPC agrees with the Python wire fixture server" do
-      {:ok, _} = Application.ensure_all_started(:gun)
-
-      {:ok, channel} = GRPC.Stub.connect(System.fetch_env!("SW4RM_WIRE_TARGET"))
+      target = System.fetch_env!("SW4RM_WIRE_TARGET")
+      {:ok, channel} = GRPC.Stub.connect(target, adapter: GRPC.Client.Adapters.Mint)
       vectors = Map.new(@contract["vectors"], &{&1["id"], &1})
 
       expected = fn name, variant ->

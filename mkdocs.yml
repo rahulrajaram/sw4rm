@@ -76,6 +76,7 @@ plugins:
 
 # Exclude docs that conflict with index
 exclude_docs: |
+  overrides/
   README.md
 
 # Published, but left out of the navigation on purpose
@@ -114,6 +115,7 @@ nav:
       - Versioned Releases:
         - v0.5.0: protocol/extensions/v0.5.0.md
         - v0.6.0: protocol/extensions/v0.6.0.md
+        - v0.7.0: protocol/extensions/v0.7.0.md
       - Extension Drafts:
         - SW4-001 Failure Semantics: protocol/extensions/SW4-001-failure-semantics.md
         - SW4-002 Timeout Profiles: protocol/extensions/SW4-002-timeout-profiles.md
@@ -173,7 +175,7 @@ extra:
     - icon: fontawesome/brands/github
       link: https://github.com/rahulrajaram/sw4rm
     - icon: fontawesome/brands/python
-      link: https://pypi.org/rahulrajaram/sw4rm-sdk
+      link: https://pypi.org/project/sw4rm-sdk/
 
 extra_css:
   - assets/empirescale.css

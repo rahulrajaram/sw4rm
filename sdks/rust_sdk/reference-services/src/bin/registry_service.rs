@@ -1,22 +1,13 @@
-use sw4rm_services::{registry, shutdown};
-use tonic::transport::Server;
-use tracing::{info};
-use tracing_subscriber;
-use std::env;
+use std::process::ExitCode;
+use sw4rm_services::{listen_address, registry, shutdown};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Initialize logging
-    tracing_subscriber::fmt::init();
+async fn main() -> ExitCode {
+    shutdown::run_binary(serve()).await
+}
 
-    let port: u16 = env::var("REGISTRY_PORT").ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(50052);
-    let addr = format!("0.0.0.0:{}", port).parse()?;
-    let registry_service = registry::create_service();
-
-    info!("Registry service started on {}", addr);
-
-    let services = Server::builder().add_service(registry_service);
-    Ok(shutdown::serve(services, addr).await?)
+async fn serve() -> anyhow::Result<()> {
+    let addr = listen_address("REGISTRY_PORT", 50052)?;
+    let services = shutdown::server().add_service(registry::create_service());
+    shutdown::serve(services, addr, "registry", "REGISTRY_PORT").await
 }

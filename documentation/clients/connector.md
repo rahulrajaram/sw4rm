@@ -1,5 +1,11 @@
 # 6.7. Connector Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Connector Client talks to the `sw4rm.connector.ConnectorService` service. Use it to:
 
 - Register tool providers and the tools they expose.
@@ -85,7 +91,7 @@ The service exposes two RPCs:
 ## 6.7.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a Connector server, which you supply"
     import grpc
     from sw4rm.clients import ConnectorClient
 
@@ -114,7 +120,7 @@ The service exposes two RPCs:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { ConnectorClient } from '@sw4rm/js-sdk';
 
     const client = new ConnectorClient({
@@ -122,7 +128,7 @@ The service exposes two RPCs:
       deadlineMs: 20000,
     });
 
-    await client.registerProvider({
+    const answer = await client.registerProvider({
       provider_id: 'provider-1',
       tools: [
         {
@@ -137,6 +143,7 @@ The service exposes two RPCs:
         },
       ],
     });
+    if (!answer.ok) throw new Error(`Refused: ${answer.reason}`);
 
     const tools = await client.describeTools('provider-1');
     for (const tool of tools) {
@@ -145,7 +152,7 @@ The service exposes two RPCs:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::connector::{ConnectorClient, ToolDescriptor};
 
     #[tokio::main]

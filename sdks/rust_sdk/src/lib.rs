@@ -73,6 +73,7 @@ pub mod ack_integration;
 pub mod acks;
 pub mod activity_buffer;
 mod activity_journal;
+mod transport;
 pub mod audit;
 pub mod clients;
 pub mod config;
@@ -165,4 +166,15 @@ pub mod prelude {
         EnvelopeBuilder, EnvelopeData, Error, PreemptionManager, Result,
     };
     pub use async_trait::async_trait;
+}
+
+/// Compiles the samples of the documentation. The README also shows the `llm` feature.
+#[cfg(doctest)]
+mod documentation {
+    #[cfg(feature = "llm")]
+    #[doc = include_str!("../README.md")]
+    struct Readme;
+
+    #[doc = include_str!("../EXAMPLES.md")]
+    struct Examples;
 }

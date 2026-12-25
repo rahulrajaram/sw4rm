@@ -3,30 +3,38 @@ use crate::proto::sw4rm::scheduler::{
     ActivityEntry, PollActivityBufferRequest, PreemptRequest, PurgeActivityRequest,
     ShutdownAgentRequest, SubmitTaskRequest,
 };
+use std::time::Duration;
+use crate::transport::{self, refused, Connection, DEFAULT_DEADLINE};
 use crate::{Error, Result};
 use prost_types;
-use tonic::transport::{Channel, Endpoint};
 
 /// Client for interacting with the SW4RM Scheduler service
 #[derive(Debug, Clone)]
 pub struct SchedulerClient {
-    client: SchedulerServiceClient<Channel>,
+    client: SchedulerServiceClient<Connection>,
 }
 
 impl SchedulerClient {
-    /// Create a new scheduler client
+    /// Connect to the scheduler service.
+    ///
+    /// Each call has 30 seconds to finish and then returns [`Error::Timeout`].
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, DEFAULT_DEADLINE).await
+    }
 
+    /// Connect with another time limit for each call. `Duration::MAX` means none.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("scheduler", endpoint, timeout).await?;
         Ok(Self {
-            client: SchedulerServiceClient::new(channel),
+            client: SchedulerServiceClient::new(connection),
         })
     }
 
-    /// Submit a task to the scheduler
+    /// Submit a task to the scheduler.
+    ///
+    /// `priority` goes from -19 (highest) to 20 (lowest). A refusal by the scheduler
+    /// is an error with its reason. `Ok` means that the scheduler took the task, not
+    /// that an agent ran it: results arrive as messages.
     pub async fn submit_task(
         &mut self,
         task_id: &str,
@@ -36,6 +44,12 @@ impl SchedulerClient {
         content_type: &str,
         scope: &str,
     ) -> Result<()> {
+        // -19 is the highest priority and 20 the lowest (spec 7.1).
+        if !(-19..=20).contains(&priority) {
+            return Err(Error::Validation(format!(
+                "priority {priority} is outside -19 (highest) to 20 (lowest)"
+            )));
+        }
         let request = tonic::Request::new(SubmitTaskRequest {
             task_id: task_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -45,11 +59,18 @@ impl SchedulerClient {
             scope: scope.to_string(),
         });
 
-        self.client.submit_task(request).await?;
+        let response = self.client.submit_task(request).await?.into_inner();
+        if !response.accepted {
+            let what = format!("the scheduler refused task {task_id:?}");
+            return Err(refused(&what, &response.reason));
+        }
         Ok(())
     }
 
-    /// Request preemption for an agent
+    /// Request preemption for an agent.
+    ///
+    /// `Ok` means that the scheduler recorded the request. It does not show that
+    /// the agent got it.
     pub async fn request_preemption(
         &mut self,
         agent_id: &str,
@@ -62,11 +83,18 @@ impl SchedulerClient {
             reason: reason.to_string(),
         });
 
-        self.client.request_preemption(request).await?;
+        let response = self.client.request_preemption(request).await?;
+        if !response.into_inner().enqueued {
+            let what = format!("the scheduler did not take the preemption of {agent_id:?}");
+            return Err(refused(&what, ""));
+        }
         Ok(())
     }
 
-    /// Request agent shutdown
+    /// Request agent shutdown.
+    ///
+    /// `Ok` means that the scheduler recorded the request. It does not show that
+    /// the agent got it.
     pub async fn shutdown_agent(
         &mut self,
         agent_id: &str,
@@ -82,7 +110,10 @@ impl SchedulerClient {
             grace_period,
         });
 
-        self.client.shutdown_agent(request).await?;
+        if !self.client.shutdown_agent(request).await?.into_inner().ok {
+            let what = format!("the scheduler did not take the shutdown of {agent_id:?}");
+            return Err(refused(&what, ""));
+        }
         Ok(())
     }
 

@@ -4,10 +4,13 @@ Thanks for your interest in contributing to SW4RM! This document covers the proc
 
 ## Quick Links
 
+- **Purpose and limits:** [CHARTER.md](CHARTER.md)
+- **Instructions for agents:** [AGENTS.md](AGENTS.md)
 - **Issues:** [GitHub Issues](https://github.com/rahulrajaram/sw4rm/issues)
+- **Security reports:** [SECURITY.md](SECURITY.md), not a public issue
 - **Website:** [sw4rm.ai](https://sw4rm.ai)
-- **Protocol Spec:** `documentation/protocol/sw4rm_spec.md`
-- **Extension Specs:** `documentation/protocol/extensions/SW4-001` through `SW4-005`
+- **Protocol Spec:** [documentation/protocol/spec.md](documentation/protocol/spec.md)
+- **Extension Specs:** [documentation/protocol/extensions](documentation/protocol/extensions/index.md)
 
 ## Getting Started
 
@@ -27,7 +30,7 @@ sw4rm/
     py_sdk/            # Python SDK (PyPI: sw4rm-sdk)
     js_sdk/            # JavaScript/TypeScript SDK (npm: @sw4rm/js-sdk)
     rust_sdk/          # Rust SDK (crates.io: sw4rm-sdk)
-    ex_sdk/            # Elixir SDK (Hex: sw4rm)
+    ex_sdk/            # Elixir SDK (Hex: sw4rm_sdk)
     cl_sdk/            # Common Lisp SDK
   tests/               # Cross-SDK integration tests
 ```
@@ -107,13 +110,24 @@ Look for issues labeled `good-first-issue` on GitHub. These are scoped, well-def
 
 ## Protocol Change Process
 
+[CHARTER.md](CHARTER.md) says what SW4RM is for and what only the project owner decides.
+Fixing code so that it does what the documentation already says needs no proposal.
+
 Protocol changes follow a lightweight RFC process:
 
 1. Open a GitHub issue describing the proposed change
 2. Write a draft extension spec following the `SW4-XXX` template
-3. Get feedback from maintainers
+3. Get feedback from maintainers. The owner accepts a proposal by merging it with the
+   status `Candidate`
 4. Implement in at least one SDK with conformance tests
-5. Submit PR with spec + implementation + tests
+5. Submit PR with spec + implementation + tests, and with `Protocol-Change: SW4-NNN` on
+   its own line in a commit message
+
+CI runs `python scripts/check_protocol_changes.py`. It fails when a message format, a
+rule in the specification or the charter changes without an accepted proposal.
+
+If you disagree with a reviewer who says that a change does not fit, quote the text that
+calls for it. If there is none, ask the owner to decide.
 
 ## Code of Conduct
 

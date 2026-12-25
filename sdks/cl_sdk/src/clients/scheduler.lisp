@@ -23,7 +23,8 @@ priorities, and resource constraints."))
 ;;;; RPC Methods
 
 (defgeneric shutdown-agent (client agent-id &key grace-period-seconds grace-period-nanos)
-  (:documentation "Request canonical SchedulerService.ShutdownAgent with an optional Duration."))
+  (:documentation "Request canonical SchedulerService.ShutdownAgent with an optional Duration.
+The reference scheduler logs the request. It does not stop a process."))
 
 (defmethod shutdown-agent ((client scheduler-client) agent-id
                            &key grace-period-seconds grace-period-nanos)
@@ -39,9 +40,9 @@ priorities, and resource constraints."))
 (defgeneric submit-task (client agent-id task-id &key priority scope params content-type)
   (:documentation "Submit a task to the scheduler for execution.
 
-Schedules a task for execution by the specified agent. The scheduler
-will handle queueing, conflict detection (via scope), and priority-based
-ordering.
+The response says whether the scheduler took the task, not whether an agent
+runs it. The reference scheduler records the task in the activity buffer. It
+does not notify the agent, order tasks or report how they end.
 
 Args:
   client: The scheduler-client instance.
@@ -59,7 +60,7 @@ Returns:
 
 Signals:
   RPC-ERROR: If submission fails.
-  ERROR: If priority is out of range [-19, 20].
+  VALIDATION-ERROR: If priority is out of range [-19, 20].
 
 Example:
   (submit-task client \"agent-1\" \"task-123\"
@@ -70,8 +71,10 @@ Example:
 
 (defmethod submit-task ((client scheduler-client) agent-id task-id
                         &key (priority 0) (scope "") (params #()) (content-type "application/json"))
-  (unless (<= -19 priority 20)
-    (error "Priority must be between -19 and 20, got ~A" priority))
+  (unless (typep priority '(integer -19 20))
+    (error 'validation-error :message (format nil "Invalid priority ~S" priority)
+                             :field "priority"
+                             :constraint "must be an integer from -19 to 20"))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
     (let* ((request-bytes (encode-submit-task-request

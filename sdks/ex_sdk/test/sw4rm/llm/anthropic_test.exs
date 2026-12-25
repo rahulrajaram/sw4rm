@@ -22,7 +22,7 @@ defmodule Sw4rm.LLM.AnthropicTest do
     test "succeeds with explicit api_key" do
       assert {:ok, client} = Anthropic.new(api_key: "sk-ant-test", rate_limiter: nil)
       assert client.api_key == "sk-ant-test"
-      assert client.default_model == "claude-sonnet-4-20250514"
+      assert client.default_model == "claude-sonnet-5-6"
     end
 
     test "uses custom default_model" do

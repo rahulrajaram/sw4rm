@@ -20,8 +20,8 @@ traffic over gRPC, SIGKILLs processes mid-flight, restarts them, and
 asserts the durability invariants the documentation promises.
 
 Scorecard: every scenario records PASS/FAIL into a machine-readable
-scorecard (artifacts/crash-conformance/crash_scorecard.json). Red rows are expected
-and useful — the suite is the honesty instrument, not a green gate.
+scorecard (artifacts/crash-conformance/crash_scorecard.json). The suite
+fails unless every invariant holds.
 """
 
 from __future__ import annotations

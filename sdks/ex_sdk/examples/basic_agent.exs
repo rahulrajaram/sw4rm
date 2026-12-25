@@ -44,7 +44,7 @@ token = Envelope.make_idempotency_token(config.agent_id, "send", hash)
 env =
   Envelope.new(
     producer_id: config.agent_id,
-    message_type: :task,
+    message_type: :data,
     sequence_number: seq_num,
     idempotency_token: token,
     payload: ~s({"greeting": "Hello from #{config.agent_id}!"})

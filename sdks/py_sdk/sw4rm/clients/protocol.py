@@ -39,6 +39,9 @@ class ProtocolClient:
         """Execute a unary RPC, preserving grpc errors and full response fields."""
         return self._method(path, request, streaming=False)(request, timeout=timeout, metadata=metadata)
 
-    def stream(self, path: str, request: Any, *, timeout: float = 30.0, metadata=None):
-        """Return the generated cancellable iterator for a server-streaming RPC."""
+    def stream(self, path: str, request: Any, *, timeout: float | None = None, metadata=None):
+        """Return the generated cancellable iterator for a server-streaming RPC.
+
+        A stream has no deadline unless you give one: an idle one must stay open.
+        """
         return self._method(path, request, streaming=True)(request, timeout=timeout, metadata=metadata)

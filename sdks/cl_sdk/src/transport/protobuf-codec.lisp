@@ -643,7 +643,10 @@ Field 1 = agent_id, field 2 = google.protobuf.Duration grace_period."
                                          (if (stringp args)
                                              (babel:string-to-octets args :encoding :utf-8)
                                              args)))
-                ;; field 6 = ExecutionPolicy submessage — skip for now
+                (when (getf tool-call :policy)
+                  (encode-field-submessage 6 (encode-protocol-message
+                                              "sw4rm.tool.ExecutionPolicy"
+                                              (getf tool-call :policy))))
                 (encode-field-bool   7 (getf tool-call :stream)))))
     (apply #'concatenate '(simple-array (unsigned-byte 8) (*))
            (remove nil parts))))

@@ -9,10 +9,10 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
-from release_contract import (CARRIERS, bump, inventory,
+from release_contract import (CARRIERS, RELEASE_TAGS, bump, inventory,
                               protocol_copy_errors, reference_document, resolve_base_ref,
-                              requires_bump, rpc_inventory, schema_document, staged_base_version_errors,
-                              version_errors)  # noqa: E402
+                              requires_bump, rpc_inventory, schema_document,
+                              staged_base_version_errors, version_errors)  # noqa: E402
 
 
 @pytest.fixture
@@ -159,6 +159,43 @@ def test_staged_release_check_requires_one_bump_per_branch(tmp_path):
     assert staged_base_version_errors(tmp_path, 'release-base') == ()
     assert staged_base_version_errors(tmp_path, 'HEAD') == (
         'Protocol/SDK changed: version 0.8.0 must exceed base 0.8.0',)
+
+
+@pytest.mark.parametrize('sdk', RELEASE_TAGS)
+def test_a_version_collects_changes_until_it_is_released(tmp_path, sdk):
+    _git(tmp_path, 'init', '-b', 'master')
+    _git(tmp_path, 'config', 'user.email', 'tests@example.invalid')
+    _git(tmp_path, 'config', 'user.name', 'Release tests')
+    spec = tmp_path / 'documentation/protocol/spec.md'
+    spec.parent.mkdir(parents=True)
+    spec.write_text('Version: 0.7.0\n')
+    _git(tmp_path, 'add', '.')
+    _git(tmp_path, 'commit', '-m', 'base')
+    _git(tmp_path, 'tag', f'{sdk}-v0.6.0')
+    (tmp_path / 'protos').mkdir()
+    (tmp_path / 'protos/router.proto').write_text('syntax = "proto3";\n')
+    _git(tmp_path, 'add', '.')
+    assert staged_base_version_errors(tmp_path, 'HEAD') == ()
+
+    _git(tmp_path, 'tag', f'{sdk}-v0.7.0')
+    assert staged_base_version_errors(tmp_path, 'HEAD') == (
+        'Protocol/SDK changed: version 0.7.0 must exceed base 0.7.0',)
+
+
+def test_a_version_never_goes_backwards(tmp_path):
+    _git(tmp_path, 'init', '-b', 'master')
+    _git(tmp_path, 'config', 'user.email', 'tests@example.invalid')
+    _git(tmp_path, 'config', 'user.name', 'Release tests')
+    spec = tmp_path / 'documentation/protocol/spec.md'
+    spec.parent.mkdir(parents=True)
+    spec.write_text('Version: 0.7.0\n')
+    _git(tmp_path, 'add', '.')
+    _git(tmp_path, 'commit', '-m', 'base')
+    _git(tmp_path, 'tag', 'py-v0.5.0')
+    spec.write_text('Version: 0.6.0\n')
+    _git(tmp_path, 'add', '.')
+    assert staged_base_version_errors(tmp_path, 'HEAD') == (
+        'Version 0.6.0 must not go below base 0.7.0',)
 
 
 def test_staged_check_reads_index_when_unstaged_worktree_is_fixed(tmp_path):

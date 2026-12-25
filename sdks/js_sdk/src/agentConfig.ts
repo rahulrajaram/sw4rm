@@ -67,7 +67,7 @@ export interface Endpoints {
  * Controls exponential backoff behavior for transient failures.
  */
 export interface RetryPolicy {
-  /** Maximum number of retry attempts (default: 3) */
+  /** Maximum number of attempts including the first; 1 means no retry (default: 1) */
   maxAttempts: number;
   /** Initial backoff delay in milliseconds (default: 200) */
   initialBackoffMs: number;
@@ -101,7 +101,7 @@ export interface AgentConfig {
   endpoints: Endpoints;
   /** Request timeout in milliseconds (default: 30000) */
   timeoutMs: number;
-  /** Stream keepalive interval in milliseconds (default: 60000) */
+  /** Pass this to clients as their `streamKeepaliveMs` (default: 310000) */
   streamKeepaliveMs: number;
   /** Retry policy for unary calls */
   retry: RetryPolicy;
@@ -185,11 +185,13 @@ export function defaultEndpoints(): Endpoints {
 /**
  * Get default retry policy.
  *
+ * It does not retry: applications decide that. Raise `maxAttempts` to do so.
+ *
  * @returns RetryPolicy with standard exponential backoff settings
  */
 export function defaultRetryPolicy(): RetryPolicy {
   return {
-    maxAttempts: 3,
+    maxAttempts: 1,
     initialBackoffMs: 200,
     maxBackoffMs: 2000,
     multiplier: 2,
@@ -218,7 +220,7 @@ export function defaultAgentConfig(
     capabilities: [],
     endpoints: defaultEndpoints(),
     timeoutMs: 30000,
-    streamKeepaliveMs: 60000,
+    streamKeepaliveMs: 310000,
     retry: defaultRetryPolicy(),
     metadata: {},
     communicationClass: 2, // STANDARD

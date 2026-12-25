@@ -48,6 +48,16 @@ impl SchedulerService for SchedulerServiceImpl {
         request: Request<SubmitTaskRequest>,
     ) -> Result<Response<SubmitTaskResponse>, Status> {
         let req = request.into_inner();
+        // Spec 7.1: -19 is the highest priority and 20 the lowest.
+        if !(-19..=20).contains(&req.priority) {
+            return Ok(Response::new(SubmitTaskResponse {
+                accepted: false,
+                reason: format!(
+                    "priority {} is outside -19 (highest) to 20 (lowest)",
+                    req.priority
+                ),
+            }));
+        }
         let task_id = if req.task_id.is_empty() {
             Uuid::new_v4().to_string()
         } else {
@@ -70,7 +80,7 @@ impl SchedulerService for SchedulerServiceImpl {
         };
 
         self.tasks.insert(task_id.clone(), task_info);
-        info!("Submitted task {} for agent {}", task_id, req.agent_id);
+        info!("Submitted task {:?} for agent {:?}", task_id, req.agent_id);
 
         Ok(Response::new(SubmitTaskResponse {
             accepted: true,
@@ -83,7 +93,7 @@ impl SchedulerService for SchedulerServiceImpl {
         request: Request<PreemptRequest>,
     ) -> Result<Response<PreemptResponse>, Status> {
         let req = request.into_inner();
-        info!("Preemption requested for task {} (agent {}): {}", req.task_id, req.agent_id, req.reason);
+        info!("Preemption requested for task {:?} (agent {:?}): {:?}", req.task_id, req.agent_id, req.reason);
         
         // For this simple implementation, we'll just acknowledge the preemption
         Ok(Response::new(PreemptResponse { enqueued: true }))
@@ -94,7 +104,7 @@ impl SchedulerService for SchedulerServiceImpl {
         request: Request<ShutdownAgentRequest>,
     ) -> Result<Response<ShutdownAgentResponse>, Status> {
         let req = request.into_inner();
-        info!("Shutdown requested for agent {}", req.agent_id);
+        info!("Shutdown requested for agent {:?}", req.agent_id);
         
         // Remove all tasks for this agent
         let mut tasks_to_remove = Vec::new();
@@ -119,7 +129,7 @@ impl SchedulerService for SchedulerServiceImpl {
         request: Request<PollActivityBufferRequest>,
     ) -> Result<Response<PollActivityBufferResponse>, Status> {
         let req = request.into_inner();
-        debug!("Polling activity buffer for agent {}", req.agent_id);
+        debug!("Polling activity buffer for agent {:?}", req.agent_id);
         
         let entries = self.activity_buffer
             .get(&req.agent_id)
@@ -134,7 +144,7 @@ impl SchedulerService for SchedulerServiceImpl {
         request: Request<PurgeActivityRequest>,
     ) -> Result<Response<PurgeActivityResponse>, Status> {
         let req = request.into_inner();
-        debug!("Purging activity for agent {}, tasks: {:?}", req.agent_id, req.task_ids);
+        debug!("Purging activity for agent {:?}, tasks: {:?}", req.agent_id, req.task_ids);
         
         let purged_count = if let Some(mut entries) = self.activity_buffer.get_mut(&req.agent_id) {
             let initial_len = entries.len();
@@ -157,4 +167,23 @@ impl SchedulerService for SchedulerServiceImpl {
 
 pub fn create_service() -> SchedulerServiceServer<SchedulerServiceImpl> {
     SchedulerServiceServer::new(SchedulerServiceImpl::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_priority_outside_the_range_is_refused() {
+        let service = SchedulerServiceImpl::new();
+        for (priority, valid) in [(-20, false), (-19, true), (0, true), (20, true), (21, false)] {
+            let request = SubmitTaskRequest {
+                agent_id: "agent".into(),
+                priority,
+                ..Default::default()
+            };
+            let answer = service.submit_task(Request::new(request)).await.unwrap();
+            assert_eq!(answer.into_inner().accepted, valid, "{priority}");
+        }
+    }
 }

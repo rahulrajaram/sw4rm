@@ -3,6 +3,9 @@ defmodule Sw4rm.ActivityBuffer do
   Activity buffer for tracking agent activities per SW4RM spec S10.
 
   GenServer managing in-flight operations with capacity enforcement.
+
+  Entries are kept in memory only. `Sw4rm.Clients.Activity` calls the
+  ActivityService.
   """
   use GenServer
 
@@ -153,7 +156,6 @@ defmodule Sw4rm.ActivityBuffer do
 
   # -- Helpers --
 
-  defp activity_key(task_id, repo_id, worktree_id) do
-    "#{task_id || ""}/#{repo_id || ""}/#{worktree_id || ""}"
-  end
+  defp activity_key(task_id, repo_id, worktree_id),
+    do: {task_id || "", repo_id || "", worktree_id || ""}
 end

@@ -18,8 +18,8 @@ Run:  python3 tests/crash_conformance/run_scenarios.py [--scorecard PATH]
 
 Each scenario drives real reference-service subprocesses over gRPC and
 asserts one documented durability invariant. Results land in
-artifacts/crash-conformance/crash_scorecard.json (+ .md). Red rows are the point:
-the scorecard records honestly which invariants hold today.
+artifacts/crash-conformance/crash_scorecard.json (+ .md). The command fails if an
+invariant does not hold; the scorecard says which one.
 """
 
 from __future__ import annotations
@@ -253,7 +253,7 @@ def write_scorecard(results: list, scorecard_path: Path = SCORECARD_PATH) -> Pat
     payload = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "note": "Red rows are expected and informative; this scorecard is the honesty instrument for SW4RM durability claims.",
+        "note": "A row that is not a pass is a broken durability claim or a broken harness.",
         "results": results,
         "summary": summarize(results),
     }
@@ -271,7 +271,7 @@ def write_scorecard(results: list, scorecard_path: Path = SCORECARD_PATH) -> Pat
             f"| {r['scenario']} | {r['invariant']} | {r['status'].upper()} | {r['detail']} |"
         )
     md_lines.append("")
-    md_lines.append(f"**{payload['summary']['pass']} passing / {payload['summary']['fail']} failing / {payload['summary']['error']} errors** — red rows are the campaign's work queue; errors invalidate the run.")
+    md_lines.append(f"**{payload['summary']['pass']} passing / {payload['summary']['fail']} failing / {payload['summary']['error']} errors** — a failing row is a broken durability claim; errors invalidate the run.")
     scorecard_path.with_suffix(".md").write_text("\n".join(md_lines) + "\n")
     return scorecard_path
 
@@ -282,8 +282,10 @@ def main() -> int:
     args = parser.parse_args()
     results = run_all()
     write_scorecard(results, Path(args.scorecard))
-    # Measured red rows are evidence; missing scenarios and harness errors are not.
-    errors = scorecard_errors(json.loads(Path(args.scorecard).read_text()))
+    # The scorecard is written in any case, but only six passes are a success.
+    errors = list(scorecard_errors(json.loads(Path(args.scorecard).read_text())))
+    errors += [f"{row['scenario']}: the invariant did not hold"
+               for row in results if row["status"] == "fail"]
     for error in errors:
         print(f"ERROR: {error}", file=sys.stderr)
     return 1 if errors else 0

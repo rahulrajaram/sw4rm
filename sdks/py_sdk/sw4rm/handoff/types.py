@@ -18,11 +18,13 @@ class HandoffStatus(Enum):
         ACCEPTED: Handoff has been accepted by the target agent
         REJECTED: Handoff has been rejected by the target agent
         COMPLETED: Handoff has been completed successfully
+        EXPIRED: The request's timeout passed before the target agent answered
     """
     PENDING = "PENDING"
     ACCEPTED = "ACCEPTED"
     REJECTED = "REJECTED"
     COMPLETED = "COMPLETED"
+    EXPIRED = "EXPIRED"
 
 
 @dataclass
@@ -54,7 +56,8 @@ class HandoffResponse:
     """Response to a handoff request.
 
     Attributes:
-        accepted: Whether the handoff was accepted
+        accepted: Whether the request was taken or, once it is answered, accepted.
+            It is True for a PENDING request, so read ``status`` for the answer.
         handoff_id: Unique identifier for the handoff transaction
         rejection_reason: Explanation if the handoff was rejected
         status: Current status of the handoff

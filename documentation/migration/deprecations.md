@@ -33,7 +33,7 @@ The import path change itself is a soft deprecation (see Compatibility below), b
 
 ### Deprecated Usage
 
-```python
+```python title="Fragment: needs channel, request"
 # DEPRECATED - soft warning on the import, but this call raises ValueError
 from sw4rm.handoff import HandoffClient
 
@@ -46,7 +46,7 @@ response = client.request_handoff(request)
 For **local in-memory storage** (development and testing), construct with no
 arguments:
 
-```python
+```python title="Fragment: needs request"
 # NEW - local storage, no channel
 from sw4rm.clients import HandoffClient
 
@@ -58,7 +58,7 @@ response = client.request_handoff(request)
 For a **remote handoff service**, use `ProtocolClient` and call the canonical
 `HandoffService` RPCs (the handoff protos ship independently of this helper):
 
-```python
+```python title="Fragment: needs channel"
 # NEW - remote HandoffService via the canonical wire client
 from sw4rm.clients import ProtocolClient
 from sw4rm.protos import handoff_pb2
@@ -138,7 +138,7 @@ The original `map_exception_to_error_code()` function provided a simple mapping 
 
 ### Deprecated Usage
 
-```python
+```python title="Fragment: needs envelope, process_message, send_ack"
 # DEPRECATED
 from sw4rm.acks import map_exception_to_error_code
 
@@ -151,7 +151,7 @@ except Exception as exc:
 
 ### Recommended Usage
 
-```python
+```python title="Fragment: needs envelope, process_message, send_ack"
 # NEW - using the default mapper
 from sw4rm.error_mapping import DEFAULT_MAPPER
 
@@ -166,7 +166,7 @@ except Exception as exc:
 
 The new system supports custom exception-to-error-code mappings:
 
-```python
+```python title="Fragment: needs MyAuthError, MyDatabaseError, MyRateLimitError, envelope, process_message"
 from sw4rm.error_mapping import DictErrorCodeMapper
 from sw4rm import constants as C
 
@@ -186,7 +186,7 @@ except Exception as exc:
 
 ### Combining Default and Custom Mappings
 
-```python
+```python title="Fragment: needs MyCustomError"
 from sw4rm.error_mapping import DictErrorCodeMapper, DEFAULT_MAPPER
 from sw4rm import constants as C
 
@@ -346,9 +346,7 @@ reported. It does not follow names that are reassigned or passed around.
 
 ### v0.5.0
 
-These deprecations were announced in 0.5.0 and remain deprecated in 0.6.0 and
-0.7.0; see [release status](../release-status.md) for the current release
-target.
+These deprecations were announced in 0.5.0 and are still in place in 0.7.0.
 
 **Deprecated:**
 

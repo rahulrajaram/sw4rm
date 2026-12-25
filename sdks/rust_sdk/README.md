@@ -9,7 +9,7 @@ Every canonical RPC is available through the public generated clients under
 messages. Local handoff, workflow and negotiation-room helpers remain separate.
 `Envelope::from(&EnvelopeData)` preserves the parent correlation and timestamp.
 
-See the [SDK parity contract](../../documentation/sdk-parity.md) for message
+See the [SDK parity contract](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/sdk-parity.md) for message
 representations, portable idempotency, local-only helpers and verification.
 
 
@@ -27,47 +27,60 @@ representations, portable idempotency, local-only helpers and verification.
 
 ## Install
 
-For this unpublished development tree, use a local path dependency:
-
 ```toml
 [dependencies]
-sw4rm-sdk = { path = "../sw4rm/sdks/rust_sdk" }
-tokio = { version = "1.0", features = ["full"] }
+sw4rm-sdk = "0.7.0"
+async-trait = "0.1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
 ```
+
+The crate needs Rust 1.89 or newer and no protobuf compiler. It is tested on Linux x86-64.
+To try a version that is not on crates.io yet, use the repository:
+`sw4rm-sdk = { git = "https://github.com/rahulrajaram/sw4rm" }`.
 
 ## Running services
 
-SDKs connect to separately running services. Follow the [Python reference service
-setup](../py_sdk/reference-services/README.md) for the services implemented in this repository, and
-use the [SDK parity examples](../../documentation/sdk-parity.md) for the complete
-wire interface. A generated client does not imply that its server is implemented.
+The SDK contains no servers. An agent of `AgentRuntime` needs a Router, a Registry and a
+Scheduler, and `run` returns an error if one of them does not answer. In a checkout of the
+repository, this starts all three on the default ports; Ctrl+C stops them:
 
-### Basic Agent Example
+```bash
+cd sdks/rust_sdk/reference-services
+./start_services.sh --local
+```
 
-```rust
-use sw4rm_sdk::*;
+The [Rust reference services](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/rust_sdk/reference-services/README.md) keep everything
+in memory; the [Python ones](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/py_sdk/reference-services/README.md) store messages
+on disk. The repository has no server for the Tool, HITL, Worktree, Connector, Negotiation,
+Reasoning, Logging and Activity clients: those are for services that you provide.
+
+Addresses are `host:port` or `http://host:port`. The SDK connects without TLS and refuses
+`https://`; use a local TLS proxy if the connection leaves the machine.
+
+### Basic agent
+
+<!-- first-example -->
+```rust,no_run
 use async_trait::async_trait;
+use sw4rm_sdk::*;
 
 struct EchoAgent {
     config: AgentConfig,
     preemption: PreemptionManager,
 }
 
-impl EchoAgent {
-    fn new(config: AgentConfig) -> Self {
-        Self {
-            config,
-            preemption: PreemptionManager::new(),
-        }
-    }
-}
-
 #[async_trait]
 impl Agent for EchoAgent {
     async fn on_message(&mut self, envelope: EnvelopeData) -> Result<()> {
-        if let Ok(text) = envelope.string_payload() {
-            println!("Echo: {}", text);
+        // Every agent gets every message. By convention the payload says whom it is for.
+        let Ok(payload) = envelope.json_payload::<serde_json::Value>() else {
+            return Ok(());
+        };
+        if payload["to"] != self.config.agent_id {
+            return Ok(());
         }
+        println!("Echo: {}", payload["text"]);
         Ok(())
     }
 
@@ -82,17 +95,45 @@ impl Agent for EchoAgent {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = AgentConfig::new(
-        "echo-agent-1".to_string(),
-        "Echo Agent".to_string()
-    );
-    
-    let agent = EchoAgent::new(config.clone());
-    let mut runtime = AgentRuntime::new(config);
-    
-    runtime.run(agent).await
+    let config = AgentConfig::new("echo-1".to_string(), "Echo Agent".to_string());
+    let agent = EchoAgent {
+        config: config.clone(),
+        preemption: PreemptionManager::new(),
+    };
+    AgentRuntime::new(config).run(agent).await
 }
 ```
+
+Send it a JSON message such as
+`{"to": "echo-1", "text": "hello"}`. The program under
+[Send a message](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/rust_sdk/EXAMPLES.md#send-a-message)
+does that.
+
+### What the runtime does
+
+- `Ok` from a handler sends a FULFILLED ACK to the producer and releases the message at
+  the router. An error sends a FAILED ACK; the router delivers the message again later.
+  `Error::Validation`, `Error::InvalidEnvelope`, `Error::Serialization` and message types
+  without a handler are REJECTED and not delivered again.
+- A message whose payload names another agent in `to` is released without such an ACK.
+- A repeated message (the same message ID, or the same producer and idempotency token) that
+  was finished in the last hour is answered with the recorded result. The handler does not
+  run again. After a crash a handler can run twice, so give effects outside the agent their
+  own protection.
+- Ctrl+C, SIGTERM and a preemption request stop the agent: the handler gets 8 seconds to
+  finish, then `on_shutdown` runs, the agent deregisters and `run` returns `Ok`.
+- `run` returns an error when the message stream ends, or when a handler panics. Restart
+  the agent then, for example with a supervisor.
+- Messages are handled one at a time. A connection that has silently died is noticed after
+  about 5.5 minutes.
+
+### The activity file
+
+The runtime records messages in `sw4rm_activity_rust.json` in the working directory, with a
+journal and a `.lock` file beside it. One process at a time can use the file, so start each
+agent in its own directory. The files can contain message data. New ones are readable only
+by their owner; an activity file that exists keeps its permissions. A damaged file is an
+error and stays in place.
 
 ## Architecture
 
@@ -148,7 +189,6 @@ use sw4rm_sdk::*;
 let endpoints = Endpoints {
     registry: "http://localhost:50052".to_string(),
     router: "http://localhost:50051".to_string(),
-    // ... other services
     ..Default::default()
 };
 
@@ -156,42 +196,34 @@ let config = AgentConfig::new("my-agent".to_string(), "My Agent".to_string())
     .with_endpoints(endpoints);
 ```
 
+The SDK does not read `SW4RM_ROUTER_ADDR` or `SW4RM_REGISTRY_ADDR`. Read them in your
+program if you want to use them. `AgentConfig::retry_attempts` has no effect: the SDK never
+retries a call by itself.
+
+### Deadlines and errors
+
+- A unary call ends with `Error::Timeout` after 30 seconds. `with_timeout` of each client and
+  `AgentConfig::timeout_ms` change that. `HitlClient::decide` has no limit by default, because
+  a person may need long; a timeout is never an approval. Message streams have no deadline.
+- A refusal by a service is an error with the reason. `RouterClient::send_message` returns
+  it in `SendResult`: check `accepted`. Accepted means queued, not received; the consumer's
+  ACK reports the rest.
+- An envelope can have at most 4 MiB, the gRPC default. A larger one gives
+  `Error::OversizePayload` before anything is sent.
+- `ExecutionPolicyConfig::default()` asks for no network, minimal privileges and no retries.
+  A tool call without a policy asks for nothing. Either way the tool service decides.
+
 ## Links
 
-- Top-level README (overview and API): `../../README.md`
-- Quickstart for running local services: `../../QUICKSTART.md`
-- Python SDK: `../py_sdk/README.md`
-- JavaScript SDK: `../js_sdk/README.md`
-
-## Building from Source
-
-The SDK requires protobuf compilation. Ensure you have the protocol buffer compiler installed:
-
-```bash
-# On macOS
-brew install protobuf
-
-# On Ubuntu/Debian
-sudo apt-get install protobuf-compiler
-
-# On other systems, see: https://grpc.io/docs/protoc-installation/
-```
-
-Then build:
-
-```bash
-cargo build --release
-```
+- [Overview](https://github.com/rahulrajaram/sw4rm/blob/master/README.md) and [documentation](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/index.md)
+- [Quickstart](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/quickstart/index.md)
+- [Release status and upgrade notes](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md)
 
 ## Examples
 
-See the `examples/` directory for more comprehensive usage examples including:
-
-- Basic echo agent
-- Tool integration
-- HITL workflows  
-- Multi-agent negotiation
-- Preemption handling
+[EXAMPLES.md](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/rust_sdk/EXAMPLES.md) has a short sample per client. The
+[examples directory](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/rust_sdk/examples/README.md) has programs that run without
+services, for example `cargo run --example workflow` in a checkout.
 
 ### Example: CONTROL scheduler command
 
@@ -219,14 +251,15 @@ Supported backends: **Groq** (OpenAI-compatible), **Anthropic** (Claude), and a
 
 ```toml
 [dependencies]
-sw4rm-sdk = { version = "0.6.0", features = ["llm"] }
+sw4rm-sdk = { version = "0.7.0", features = ["llm"] }
 tokio = { version = "1.0", features = ["full"] }
 ```
 
 ### Create a client with the factory
 
 `create_llm_client` resolves the provider from its arguments, the
-`LLM_CLIENT_TYPE` environment variable, or falls to `"mock"` as the default:
+`LLM_CLIENT_TYPE` environment variable. Without either it logs a warning once and
+uses the mock client, which calls no model and only repeats your prompt:
 
 ```rust,no_run
 use sw4rm_sdk::llm::{create_llm_client, LlmClient};
@@ -238,13 +271,15 @@ let client = create_llm_client(None, None).unwrap();
 let client = create_llm_client(Some("groq"), None).unwrap();
 
 // Explicit provider + model override
-let client = create_llm_client(Some("anthropic"), Some("claude-opus-4-20250514")).unwrap();
+let client = create_llm_client(Some("anthropic"), Some("claude-opus-5-6")).unwrap();
 ```
 
 ### Query example (async)
 
 ```rust,no_run
-use sw4rm_sdk::llm::{create_llm_client, LlmClient, LlmResponse};
+use sw4rm_sdk::llm::{
+    create_llm_client, LlmClient, LlmResponse,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -253,8 +288,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let response: LlmResponse = client.query(
         "Summarize the latest build results.",
         Some("You are a concise CI assistant."),
-        4096,   // max_tokens
-        0.7,    // temperature
+        16_000,   // a thinking model counts its thoughts too
+        f64::NAN, // sends no temperature; current Claude models refuse any value
         None,   // model_override (use provider default)
     ).await?;
 
@@ -278,16 +313,24 @@ Each provider resolves its API key using the same three-step chain:
 If none of the three sources yields a key, the client returns
 `LlmError::Authentication` at construction time.
 
+### Errors and redirects
+
+- An answer that uses all of `max_tokens` without any text is an error, and so is a
+  stream that ends before the provider said that it is complete.
+- The clients never follow a redirect: a 3xx answer is an error.
+- `Debug` output of the clients and of `SecretValue` never shows the key.
+
 ### Rate limiting
 
-Rate limiting is automatic and process-global. All LLM clients share a single
-token-bucket that refills at 250,000 tokens per minute (Groq free-tier default).
+Rate limiting is automatic and process-global. The Groq and Anthropic clients share a
+single token-bucket that refills at 250,000 tokens per minute (Groq free-tier default).
 When a provider returns HTTP 429 the bucket adaptively reduces its budget; after
 a cooldown period and enough consecutive successes it recovers toward the
 original baseline.
 
 No application code is required -- the rate limiter runs transparently inside
-every `query` and `stream_query` call.
+every `query` and `stream_query` call of these clients. A request that is larger than
+the whole budget is refused at once with `LlmError::RateLimit`.
 
 ### Environment variables
 
@@ -296,9 +339,9 @@ every `query` and `stream_query` call.
 | `LLM_CLIENT_TYPE` | `"mock"` | Provider for `create_llm_client`: `"groq"`, `"anthropic"`, `"mock"` |
 | `LLM_DEFAULT_MODEL` | (provider default) | Override default model for any provider |
 | `GROQ_API_KEY` | -- | Groq API key |
-| `GROQ_DEFAULT_MODEL` | `llama-3.3-70b-versatile` | Groq default model |
+| `GROQ_DEFAULT_MODEL` | `openai/gpt-oss-120b` | Groq default model |
 | `ANTHROPIC_API_KEY` | -- | Anthropic API key |
-| `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-4-20250514` | Anthropic default model |
+| `ANTHROPIC_DEFAULT_MODEL` | `claude-sonnet-5-6` | Anthropic default model |
 | `LLM_RATE_LIMIT_ENABLED` | `"1"` | Enable/disable the global rate limiter |
 | `LLM_RATE_LIMIT_TOKENS_PER_MIN` | `250000` | Token budget per minute |
 | `LLM_RATE_LIMIT_ADAPTIVE` | `"1"` | Enable adaptive throttle (reduce on 429, recover on success) |
@@ -316,8 +359,8 @@ let client = MockLlmClient::new(
     vec!["First response".to_string(), "Second response".to_string()],
 );
 
-let r1 = client.query("a", None, 4096, 1.0, None).await?;
-let r2 = client.query("b", None, 4096, 1.0, None).await?;
+let r1 = client.query("a", None, 4096, f64::NAN, None).await?;
+let r2 = client.query("b", None, 4096, f64::NAN, None).await?;
 assert_eq!(r1.content, "First response");
 assert_eq!(r2.content, "Second response");
 assert_eq!(client.call_count(), 2);
@@ -327,29 +370,8 @@ assert_eq!(client.call_count(), 2);
 
 ## Testing
 
-Run the test suite:
-
-```bash
-cargo test
-```
-
-For integration tests with a running SW4RM cluster:
-
-```bash
-cargo test --features integration-tests
-```
-
-## Operational Contracts
-
-For production deployments, see the **[Operational Contracts](../docs/OPERATIONAL_CONTRACTS.md)** documentation, which defines:
-
-- Connection timeouts and keep-alive settings
-- Retry policies and error handling
-- Data consistency guarantees
-- Idempotency contracts
-- State persistence guarantees
-
-These are protocol-level contracts that all SW4RM SDKs honor.
+In a checkout of the repository, run `cargo test` and `cargo test --features llm` in
+`sdks/rust_sdk`. The tests start what they need.
 
 ## Contributing
 
@@ -363,4 +385,4 @@ This SDK follows the SW4RM protocol specification. When contributing:
 
 ## License
 
-MIT License - see LICENSE file for details.
+Apache-2.0. See [LICENSE](LICENSE).

@@ -4,7 +4,7 @@
 #   export A2A_API_KEY="$(openssl rand -hex 32)"   # or put it in .env
 #   docker compose up --build -d
 #   docker compose logs -f
-#   docker compose down -v
+#   docker compose down      # keeps the stored data; add -v to delete it
 #
 # Services:
 #   Registry  — Agent discovery & heartbeat (port 50052, metrics 9100)
@@ -13,19 +13,45 @@
 #   A2A gateway — HTTP/JSON-RPC (port 8080); POSTs need "Authorization: Bearer $A2A_API_KEY"
 #
 # Compose reads A2A_API_KEY for every command, including logs and down.
+#
+# The ports are published on 127.0.0.1, because the SW4RM services have no
+# authentication by default. Services restart after a failure and with Docker,
+# unless you stopped them.
 
 services:
+  # Runs once and exits. The images of 0.6.0 ran as root and left files that the
+  # present user, 10001, cannot write. This gives it the files and changes no data.
+  volume-owner:
+    build:
+      context: .
+      dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
+    user: "0:0"
+    entrypoint: ["find", "/volumes", "!", "-uid", "10001", "-exec", "chown", "-h", "10001:10001", "{}", "+"]
+    command: []
+    network_mode: none
+    restart: "no"
+    volumes:
+      - registry-data:/volumes/registry
+      - router-data:/volumes/router
+      - scheduler-data:/volumes/scheduler
+
   registry:
     build:
       context: .
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
+    restart: unless-stopped
     environment:
+      # Inside the container only; the published ports decide who can connect.
+      REFERENCE_BIND_HOST: "0.0.0.0"
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9100"
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     ports:
-      - "50052:50052"
-      - "9100:9100"
+      - "127.0.0.1:50052:50052"
+      - "127.0.0.1:9100:9100"
     volumes:
       - registry-data:/var/lib/sw4rm
     networks:
@@ -41,13 +67,19 @@ services:
     build:
       context: .
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.router
+    restart: unless-stopped
     environment:
+      # Inside the container only; the published ports decide who can connect.
+      REFERENCE_BIND_HOST: "0.0.0.0"
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9101"
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     ports:
-      - "50051:50051"
-      - "9101:9101"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:9101:9101"
     volumes:
       - router-data:/var/lib/sw4rm
     networks:
@@ -63,20 +95,25 @@ services:
     build:
       context: .
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.scheduler
+    restart: unless-stopped
     environment:
+      # Inside the container only; the published ports decide who can connect.
+      REFERENCE_BIND_HOST: "0.0.0.0"
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9102"
       ROUTER_HOST: router
       REGISTRY_HOST: registry
     depends_on:
+      volume-owner:
+        condition: service_completed_successfully
       registry:
         condition: service_healthy
       router:
         condition: service_healthy
     ports:
-      - "50053:50053"
-      - "9102:9102"
+      - "127.0.0.1:50053:50053"
+      - "127.0.0.1:9102:9102"
     volumes:
       - scheduler-data:/var/lib/sw4rm
     networks:
@@ -92,6 +129,7 @@ services:
     build:
       context: .
       dockerfile: a2a_gateway/Dockerfile
+    restart: unless-stopped
     environment:
       REGISTRY_ADDR: "registry:50052"
       ROUTER_ADDR: "router:50051"
@@ -102,7 +140,7 @@ services:
       A2A_PUBLIC_URL: "${A2A_PUBLIC_URL:-http://localhost:8080}"
       A2A_API_KEY: "${A2A_API_KEY:?set A2A_API_KEY to the bearer token for the A2A gateway}"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       registry:
         condition: service_healthy
@@ -113,7 +151,7 @@ services:
     networks:
       - sw4rm
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/.well-known/agent.json')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
       interval: 10s
       timeout: 5s
       retries: 5

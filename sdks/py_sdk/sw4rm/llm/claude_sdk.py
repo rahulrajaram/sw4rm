@@ -17,6 +17,7 @@ import logging
 from typing import AsyncIterator, List, Optional
 
 from sw4rm.llm.client import (
+    _DEFAULT_MAX_TOKENS,
     LLMClient,
     LLMError,
     LLMResponse,
@@ -119,8 +120,8 @@ class ClaudeSDKClient(LLMClient):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> LLMResponse:
         """Send a query using Claude Agent SDK.
@@ -244,8 +245,8 @@ class ClaudeSDKClient(LLMClient):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a query response.

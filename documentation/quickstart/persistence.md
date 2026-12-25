@@ -29,11 +29,19 @@ smaller, the next save writes a new snapshot and starts a new log.
 A snapshot goes to a temporary file, which is flushed and then atomically
 replaces the current one. The containing directory is synced on supported local
 filesystems. If a crash cuts off the last line of the log, loading drops that
-one unfinished save and keeps every save that returned. Other damage is an
-error. Move, copy or delete the two files together.
+one unfinished save and keeps every save that returned. Any other line that cannot be
+read is an error. There is no checksum: a changed byte that leaves valid JSON is not noticed.
 
-The Python, JavaScript and Rust SDKs all save this way. The Elixir and Common
-Lisp backends write a full snapshot on every save.
+**Move, copy, restore or delete the two files together.** A log that belongs to another
+snapshot, for example after you restore only an older snapshot, is an error, and no file
+is changed. If only the log is missing, loading returns the last full snapshot without an
+error, and the later changes are lost.
+
+The Python, JavaScript and Rust SDKs all save this way and can read each other's files,
+with one writer at a time. The Elixir and Common
+Lisp backends write a full snapshot on every save. In Common Lisp, save
+`(list-buffer-activities buffer)` with `save-records`. `load-records` returns association
+lists, and does not put ACK records back into the ACK manager.
 
 It assumes one writer. A missing file means a fresh buffer; damaged or
 malformed state raises `ActivityBufferLoadError`. In Python and JavaScript, a file that cannot be
@@ -68,6 +76,9 @@ flowchart TD
 Python exposes an explicit degraded startup option:
 
 ```python
+from sw4rm.persistence import JSONFilePersistence
+from sw4rm.activity_buffer import PersistentActivityBuffer
+
 buffer = PersistentActivityBuffer(
     persistence=JSONFilePersistence(".sw4rm-state/activity.json"),
     load_failure_mode="empty",
@@ -111,7 +122,7 @@ The buffer keeps incoming and outgoing records separate from the Router's
 pending-delivery rows. These operations are useful when implementing a restart
 reconciliation loop:
 
-```python
+```python title="Fragment: needs buffer, envelope, message_id, token"
 buffer.record_incoming(envelope)
 buffer.record_outgoing(envelope)
 buffer.ack({
@@ -164,7 +175,7 @@ Repository bindings are managed by the Worktree service, through the SDK's
 an agent to a repository and worktree, checks status after a restart, and
 unbinds when the execution context is no longer valid:
 
-```python
+```python title="Fragment: needs worktree_channel"
 from sw4rm.clients.worktree import WorktreeClient
 
 worktree = WorktreeClient(worktree_channel)

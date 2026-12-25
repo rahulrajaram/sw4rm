@@ -2,10 +2,11 @@
 // Tracks inbound/outbound envelopes by message_id and records ACK progression.
 // Supports deduplication via idempotency_token, workflow linking via correlation_id.
 
-import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ActivityJournal } from './internal/activityJournal.js';
+import { lockFile } from './internal/fileLock.js';
 import { readFileIfPresentSync, replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
@@ -34,6 +35,8 @@ export interface PersistenceBackend {
    */
   saveChanges?(changed: EnvelopeRecord[], removed: string[]): boolean;
   clear(): void;
+  /** Keep damaged data under another name before starting empty. Returns the new names. */
+  setAside?(): string[];
 }
 
 /** Raised when an existing activity file cannot be safely restored. */
@@ -65,6 +68,19 @@ function encodeEnvelope(envelope: Record<string, unknown>): Record<string, unkno
   return encoded;
 }
 
+/**
+ * Bytes as release 0.6.0 stored them, `{"0":104,"1":105}`, or as JSON shows a
+ * Buffer. Anything else is returned as it is.
+ */
+function bytesFromPlainJson(value: unknown): unknown {
+  if (!isObject(value)) return value;
+  const isBuffer = value.type === 'Buffer' && Array.isArray(value.data);
+  const numbers = isBuffer ? (value.data as unknown[]) : Object.values(value);
+  const inOrder = isBuffer || Object.keys(value).every((key, index) => key === String(index));
+  const areBytes = numbers.every((n) => Number.isInteger(n) && (n as number) >= 0 && (n as number) < 256);
+  return inOrder && areBytes ? Uint8Array.from(numbers as number[]) : value;
+}
+
 function decodeEnvelope(envelope: Record<string, unknown>): Record<string, unknown> {
   const decoded = { ...envelope };
   const marked: string[] = [];
@@ -89,6 +105,11 @@ function decodeEnvelope(envelope: Record<string, unknown>): Record<string, unkno
     if (marker === true) marked.push(field);
     delete decoded[legacy];
   }
+  for (const field of byteFields) {
+    if (!marked.includes(field) && field in decoded) {
+      decoded[field] = bytesFromPlainJson(decoded[field]);
+    }
+  }
   for (const field of [...new Set(marked)]) {
     const value = decoded[field];
     if (typeof value !== 'string' || Buffer.from(value, 'base64').toString('base64') !== value) {
@@ -103,6 +124,9 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const recordDefaults = { ts_ms: 0, ack_stage: 0, error_code: 0, ack_note: '' };
+const recordFields = new Set(['message_id', 'direction', 'envelope', ...Object.keys(recordDefaults)]);
+
 function parseRecord(messageId: string, record: unknown): EnvelopeRecord {
   if (!isObject(record)) {
     throw new Error(`record ${messageId} must be an object`);
@@ -113,7 +137,20 @@ function parseRecord(messageId: string, record: unknown): EnvelopeRecord {
   if (!isObject(record.envelope)) {
     throw new Error(`record ${messageId} has no envelope object`);
   }
+  for (const field of Object.keys(record)) {
+    if (!recordFields.has(field)) throw new Error(`record ${messageId} has an unknown field ${field}`);
+  }
+  for (const [field, initial] of Object.entries(recordDefaults)) {
+    const value = record[field] ?? initial;
+    const valid = typeof initial === 'string'
+      ? typeof value === 'string'
+      : Number.isInteger(value) && (value as number) >= 0;
+    if (!valid) {
+      throw new Error(`record ${messageId} has an invalid ${field}`);
+    }
+  }
   return {
+    ...recordDefaults,
     ...(record as unknown as EnvelopeRecord),
     envelope: decodeEnvelope(record.envelope),
   };
@@ -127,9 +164,17 @@ function parseSnapshot(data: unknown): {
   records: Record<string, EnvelopeRecord>;
   order: string[];
   generation?: string;
+  follows?: unknown;
 } {
   if (!isObject(data)) throw new Error('top-level value must be an object');
-  const { records: rawRecords, order: rawOrder } = data;
+  const { records: rawRecords, order: rawOrder, version, generation, follows, ...others } = data;
+  // An unknown version or field means a newer release, whose data would be lost.
+  if (version !== undefined && version !== '1.0') {
+    throw new Error(`unsupported version ${JSON.stringify(version)}; this release reads 1.0`);
+  }
+  if (Object.keys(others).length > 0) {
+    throw new Error(`unknown fields ${Object.keys(others).join(', ')}`);
+  }
   if (!isObject(rawRecords)) throw new Error('records must be an object');
   if (!Array.isArray(rawOrder) || !rawOrder.every((id) => typeof id === 'string')) {
     throw new Error('order must be an array of message IDs');
@@ -148,8 +193,23 @@ function parseSnapshot(data: unknown): {
   return {
     records,
     order,
-    generation: typeof data.generation === 'string' ? data.generation : undefined,
+    generation: typeof generation === 'string' ? generation : undefined,
+    // Releases up to 0.6.0 stored neither, and had no log.
+    follows: generation === undefined ? follows ?? null : follows,
   };
+}
+
+/** Not the name that the other SDKs use, because each agent keeps its own data. */
+function defaultActivityFile(): string {
+  const file = 'sw4rm_activity_js.json';
+  const before = 'sw4rm_activity.json';
+  if (existsSync(before) && !existsSync(file)) {
+    console.warn(
+      `[ActivityBuffer] The default activity file is now ${file}. ${before} is not read. ` +
+        `If a JavaScript agent wrote it with SDK 0.6.0, rename it to ${file} to keep its records.`,
+    );
+  }
+  return file;
 }
 
 /**
@@ -159,25 +219,50 @@ function parseSnapshot(data: unknown): {
  * `<filePath>.journal`, so saving an ACK writes one record rather than all of
  * them. Once that log is as large as the snapshot, the next save writes a new
  * snapshot. Move or copy the two files together.
+ *
+ * One buffer writes a file at a time. On Linux and Windows a second process gets
+ * an error until the first one ends. Within a process a newer buffer takes the file over, and saving through the
+ * older one throws. Processes in different containers do not see each other.
  */
 export class JSONFilePersistence implements PersistenceBackend {
   private readonly journal: ActivityJournal;
 
-  constructor(private filePath: string = 'sw4rm_activity.json') {
+  private loaded = false;
+
+  constructor(private filePath: string = defaultActivityFile()) {
     this.journal = new ActivityJournal(`${filePath}.journal`, filePath);
   }
 
+  /** Become the only writer, or, with `renew`, check that this still is. */
+  private own(renew: boolean): void {
+    if (!lockFile(this.filePath, this, renew && this.loaded)) {
+      throw new Error(
+        `Activity file ${this.filePath} is in use by another buffer or process. Use another file.`,
+      );
+    }
+    this.loaded = true;
+  }
+
   load(): { records: Record<string, EnvelopeRecord>; order: string[] } {
+    if (existsSync(dirname(this.filePath))) {
+      this.own(false);
+    }
+    this.loaded = true; // Without a directory there is nothing to lock yet.
     this.journal.stop();
     // Reading happens outside the `try`: a file that cannot be read is not
     // corrupt, and starting without its records would be wrong.
     const text = readFileIfPresentSync(this.filePath);
-    if (text === undefined) return { records: {}, order: [] };
     const log = this.journal.read();
+    if (text === undefined) {
+      if (log === '') return { records: {}, order: [] };
+      throw new ActivityBufferLoadError(
+        `Activity file ${this.filePath} is missing, but its log ${this.filePath}.journal is there`,
+      );
+    }
     try {
-      const { records, order, generation } = parseSnapshot(JSON.parse(text));
+      const { records, order, generation, follows } = parseSnapshot(JSON.parse(text));
       const current = new Map(order.map((id) => [id, records[id]]));
-      for (const { remove, put } of this.journal.replay(log, generation, text.length)) {
+      for (const { remove, put } of this.journal.replay(log, generation, follows, text.length)) {
         for (const id of remove) current.delete(id);
         for (const stored of put) {
           const id = isObject(stored) ? String(stored.message_id) : '';
@@ -202,11 +287,13 @@ export class JSONFilePersistence implements PersistenceBackend {
     if (dir && !existsSync(dir)) {
       mkdirSync(dir, { recursive: true });
     }
+    this.own(true);
     const serializableRecords = Object.fromEntries(
       Object.entries(records).map(([messageId, record]) => [messageId, storedRecord(record)]),
     );
     const generation = randomUUID();
-    const snapshot = { records: serializableRecords, order, version: '1.0', generation };
+    const follows = this.journal.generationOnDisk();
+    const snapshot = { records: serializableRecords, order, version: '1.0', generation, follows };
     const text = JSON.stringify(snapshot, null, 2);
     this.journal.stop();
     replaceFileSync(this.filePath, text);
@@ -217,14 +304,28 @@ export class JSONFilePersistence implements PersistenceBackend {
   /** Durably log the changes. Returns false if a full save is due. */
   saveChanges(changed: EnvelopeRecord[], removed: string[]): boolean {
     if (!existsSync(this.filePath)) return false;
+    this.own(true);
     return this.journal.append({ remove: removed, put: changed.map(storedRecord) });
   }
 
   clear(): void {
     if (existsSync(this.filePath)) {
+      this.own(true);
+      // The log goes first: without its snapshot it would count as damage.
+      this.journal.clear();
       unlinkSync(this.filePath);
     }
     this.journal.clear();
+  }
+
+  setAside(): string[] {
+    const suffix = `damaged-${new Date().toISOString().replace(/\D/g, '')}-${process.pid}`;
+    this.journal.stop();
+    return [this.filePath, `${this.filePath}.journal`].filter(existsSync).map((file) => {
+      const kept = `${file}.${suffix}`;
+      renameSync(file, kept);
+      return kept;
+    });
   }
 }
 
@@ -249,13 +350,12 @@ function isFinished(record: EnvelopeRecord): boolean {
  * supports it. Change records through this class: an edit made directly to a
  * returned record is not noticed.
  *
- * When the buffer is full, new records are REJECTED with BufferFullError
- * per spec compliance (not silently pruned).
- *
- * With `evictFinished: true` a full buffer first drops its oldest finished
- * records (fulfilled, rejected, failed or timed out). Unfinished records are
- * never dropped. Dropping a record also forgets its idempotency token, so size
- * the buffer to cover the deduplication window.
+ * A full buffer refuses every new record with BufferFullError. With
+ * `evictFinished: true` it first drops its oldest finished records (fulfilled,
+ * rejected, failed or timed out) to make room. Unfinished records are never
+ * dropped: when only those are left, a new record is refused all the same.
+ * Dropping a record also forgets its idempotency token, so size the buffer to
+ * cover the deduplication window.
  */
 export class PersistentActivityBuffer {
   private byId: Map<string, EnvelopeRecord> = new Map();
@@ -282,6 +382,11 @@ export class PersistentActivityBuffer {
     this.maxItems = opts?.maxItems ?? 10000;
     this.persistence = opts?.persistence ?? new JSONFilePersistence();
     this.dedupWindowS = opts?.dedupWindowS ?? 3600;
+    if (typeof this.persistence.load !== 'function') {
+      throw new TypeError(
+        'persistence must have synchronous load, save and clear methods',
+      );
+    }
     this.loadFailureMode = opts?.loadFailureMode ?? 'raise';
     if (this.loadFailureMode !== 'raise' && this.loadFailureMode !== 'empty') {
       throw new TypeError("loadFailureMode must be 'raise' or 'empty'");
@@ -296,20 +401,16 @@ export class PersistentActivityBuffer {
       this.order = order.filter((messageId) => this.byId.has(messageId));
 
       // Rebuild idempotency token index
-      for (const [mid, rec] of this.byId) {
-        const token = (rec.envelope as any)?.idempotency_token;
-        if (token) {
-          this.byIdempotencyToken.set(token, mid);
-        }
-      }
-      if (this.evictFinished) this.dropFinishedUntil(this.maxItems);
+      for (const mid of this.order) this.claimToken(this.byId.get(mid)!);
     } catch (error) {
       // Only a classified corrupt-file error may opt into degraded startup;
       // backend availability/configuration failures must remain visible.
       if (!(error instanceof ActivityBufferLoadError)) throw error;
       if (this.loadFailureMode !== 'empty') throw error;
+      const kept = this.persistence.setAside?.() ?? [];
       console.error(
-        '[ActivityBuffer] CORRUPTED persistence; starting DEGRADED with an empty buffer — recovery state was not restored',
+        '[ActivityBuffer] CORRUPTED persistence; starting DEGRADED with an empty buffer — recovery state was not restored'
+        + (kept.length > 0 ? `; the damaged data is in ${kept.join(' and ')}` : ''),
         error,
       );
       this.byId = new Map();
@@ -335,6 +436,22 @@ export class PersistentActivityBuffer {
     if (typeof token === 'string' && this.byIdempotencyToken.get(token) === rec.message_id) {
       this.byIdempotencyToken.delete(token);
     }
+  }
+
+  /**
+   * Point the record's idempotency token at it, unless an earlier attempt with
+   * the same token succeeded or is still going on.
+   */
+  private claimToken(rec: EnvelopeRecord): void {
+    const token = rec.envelope.idempotency_token;
+    if (typeof token !== 'string' || token === '') return;
+    const holderId = this.byIdempotencyToken.get(token);
+    const holder = holderId === undefined ? undefined : this.byId.get(holderId);
+    const done = rec.ack_stage === AckStage.FULFILLED;
+    const replaces = !holder || holder === rec || (
+      holder.ack_stage !== AckStage.FULFILLED && (done || isFinished(holder))
+    );
+    if (replaces) this.byIdempotencyToken.set(token, rec.message_id);
   }
 
   /** Drop the oldest finished records until at most `limit` records remain. */
@@ -383,6 +500,9 @@ export class PersistentActivityBuffer {
   private record(direction: 'in' | 'out', envelope: Record<string, unknown>): EnvelopeRecord {
     const mid = String(envelope.message_id ?? '');
     const previous = this.byId.get(mid);
+    const repeated = previous?.direction === direction ? previous : undefined;
+    // Delivered again after it was finished: the outcome stays.
+    if (repeated && isFinished(repeated)) return repeated;
     if (previous) {
       this.forgetToken(previous);
     } else {
@@ -394,25 +514,23 @@ export class PersistentActivityBuffer {
       direction,
       envelope,
       ts_ms: Date.now(),
-      ack_stage: AckStage.ACK_STAGE_UNSPECIFIED,
+      ack_stage: repeated?.ack_stage ?? AckStage.ACK_STAGE_UNSPECIFIED,
       error_code: ErrorCode.ERROR_CODE_UNSPECIFIED,
-      ack_note: '',
+      ack_note: repeated?.ack_note ?? '',
     };
 
     this.byId.set(mid, rec);
 
-    const token = (envelope as any).idempotency_token;
-    if (token) {
-      this.byIdempotencyToken.set(token, mid);
-    }
-
     this.cleanupExpiredDedupEntries();
+    this.claimToken(rec);
     this.changed.add(mid);
     return rec;
   }
 
   /**
    * Record an incoming envelope. Throws BufferFullError if buffer is at capacity.
+   *
+   * A message that is already finished keeps its record, which is returned.
    */
   recordIncoming(envelope: Record<string, unknown>): EnvelopeRecord {
     return this.record('in', envelope);
@@ -427,6 +545,9 @@ export class PersistentActivityBuffer {
 
   /**
    * Process an ACK for a previously recorded message.
+   *
+   * The first final stage stays and a stage never goes back; a later ACK that
+   * would change that, or one with an unknown stage, is logged and ignored.
    */
   ack(ackMsg: {
     ack_for_message_id: string;
@@ -436,13 +557,32 @@ export class PersistentActivityBuffer {
   }): EnvelopeRecord | undefined {
     const target = String(ackMsg.ack_for_message_id);
     const rec = this.byId.get(target);
-    if (rec) {
-      rec.ack_stage = ackMsg.ack_stage ?? AckStage.ACK_STAGE_UNSPECIFIED;
+    const stage = ackMsg.ack_stage ?? AckStage.ACK_STAGE_UNSPECIFIED;
+    if (rec && this.advance(rec, stage)) {
       rec.error_code = ackMsg.error_code ?? ErrorCode.ERROR_CODE_UNSPECIFIED;
       rec.ack_note = ackMsg.note ?? '';
-      this.changed.add(target);
     }
     return rec;
+  }
+
+  /** Move a record on to `stage`. Returns false if that would undo progress. */
+  private advance(rec: EnvelopeRecord, stage: number): boolean {
+    const known = stage !== AckStage.ACK_STAGE_UNSPECIFIED && AckStage[stage] !== undefined;
+    if (!known || isFinished(rec) || (stage < rec.ack_stage && AckStage[rec.ack_stage] !== undefined)) {
+      if (stage !== rec.ack_stage) {
+        console.warn(
+          `[ActivityBuffer] ignored ACK stage ${AckStage[stage] ?? stage} for ` +
+          `${JSON.stringify(rec.message_id)}, which is ${AckStage[rec.ack_stage] ?? rec.ack_stage}`,
+        );
+      }
+      return false;
+    }
+    rec.ack_stage = stage;
+    // The two enums list the same stages, but SENT comes first in EnvelopeState.
+    rec.envelope.state = stage + 1;
+    this.claimToken(rec);
+    this.changed.add(rec.message_id);
+    return true;
   }
 
   /** Get record by message ID. */
@@ -458,14 +598,9 @@ export class PersistentActivityBuffer {
     return undefined;
   }
 
-  /** Get all un-ACKed records. */
+  /** Get all records whose final stage is not known yet. */
   unacked(): EnvelopeRecord[] {
-    return [...this.byId.values()].filter(
-      (r) =>
-        r.ack_stage === AckStage.ACK_STAGE_UNSPECIFIED ||
-        r.ack_stage === AckStage.RECEIVED ||
-        r.ack_stage === AckStage.READ
-    );
+    return [...this.byId.values()].filter((r) => !isFinished(r));
   }
 
   /** Get N most recent records. */
@@ -474,11 +609,13 @@ export class PersistentActivityBuffer {
     return ids.map((id) => this.byId.get(id)).filter(Boolean) as EnvelopeRecord[];
   }
 
-  /** Update envelope state for a message. */
+  /** Update envelope state for a message, and its ACK stage. Follows the rules of {@link ack}. */
   updateState(messageId: string, newState: EnvelopeState): EnvelopeRecord | undefined {
     const rec = this.byId.get(messageId);
-    if (rec) {
-      (rec.envelope as any).state = newState;
+    if (rec && newState >= EnvelopeState.RECEIVED) {
+      this.advance(rec, newState - 1);
+    } else if (rec && rec.ack_stage === AckStage.ACK_STAGE_UNSPECIFIED) {
+      rec.envelope.state = newState;
       this.changed.add(messageId);
     }
     return rec;

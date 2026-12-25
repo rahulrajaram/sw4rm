@@ -3,7 +3,7 @@
 """
 Minimal, stateless Scheduler Service for the Python reference stack.
 
-- Binds a gRPC server on 0.0.0.0:50053 for liveness/health (no API used here).
+- Serves the Scheduler API and health checks on port 50053.
 - Registers as agent_id "scheduler" with Registry and opens a Router stream.
 - On receiving a seed message (MessageType.DATA, content_type
   "application/vnd.sw4rm.scheduler.seed+json;v=1"), invokes `claude -p "<prompt>"
@@ -65,6 +65,7 @@ from graceful_shutdown import (
     ReferenceServiceShutdownCoordinator,
 )
 from run_policy import parse_run_command
+from service_runtime import SERVER_OPTIONS, listen, run
 
 _DEFAULT_DB_DIR = os.getenv(
     "REFERENCE_SERVICE_DB_DIR",
@@ -75,6 +76,7 @@ _CONFIG_WATCHER: Optional[ReferenceServiceConfigWatcher] = None
 from sw4rm.clients.registry import RegistryClient
 from sw4rm.clients.router import RouterClient
 from sw4rm.envelope import build_envelope
+from sw4rm.interceptors import channel_with_interceptors
 
 # Track whether we've established a session in this process
 _SESSION_READY: bool = False
@@ -82,10 +84,15 @@ _SESSION_READY: bool = False
 # How long `claude` may take to exit after it has given its answer
 _CLAUDE_EXIT_TIMEOUT_SECONDS = 5.0
 
+# Set to 1 to let messages start LLM calls
+_ALLOW_LLM_VARIABLE = "SW4RM_DEMO_ALLOW_LLM"
+
 # Pause before reopening a router stream that ended
 _RECONNECT_SECONDS = 2.0
 # Attempts at a message whose handling fails before it is given up
 _MAX_ATTEMPTS = 3
+# Task priorities, most urgent first (spec 7.1)
+_PRIORITIES = range(-19, 21)
 # Finished deliveries remembered, so that a repeat is not handled twice
 _FINISHED_REMEMBERED = 1000
 
@@ -121,7 +128,7 @@ def _router_channel() -> grpc.Channel:
     cfg = _active_config()
     host = cfg.router_host or os.getenv("ROUTER_HOST", "localhost")
     port = int(cfg.router_port or int(os.getenv("ROUTER_PORT", "50051")))
-    return grpc.insecure_channel(f"{host}:{port}")
+    return channel_with_interceptors(f"{host}:{port}")
 
 
 def _registry_channel() -> grpc.Channel:
@@ -144,7 +151,7 @@ def _transcript_path() -> Path:
 # One program with arguments, run by the agent in ./generated_app; see run_policy.
 _EXAMPLE_RUN_COMMANDS = {
     "backend": "python3 backend/server.py",
-    "frontend": "python3 -m http.server 5173 --directory frontend",
+    "frontend": "python3 frontend/server.py",
 }
 
 
@@ -161,7 +168,7 @@ def _normalize_agent_plan(role: str, plan: object) -> Optional[dict]:
             "run_cmd": _EXAMPLE_RUN_COMMANDS["backend"],
         },
         "frontend": {
-            "expected_artifacts": ["frontend/index.html", "frontend/index.js"],
+            "expected_artifacts": ["frontend/server.py", "frontend/index.html", "frontend/index.js"],
             "run_cmd": _EXAMPLE_RUN_COMMANDS["frontend"],
         },
     }
@@ -454,6 +461,17 @@ def _reap(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+def _llm_is_allowed() -> bool:
+    """Any sender can ask for a plan, so the operator decides if that may cost money."""
+    allowed = os.getenv(_ALLOW_LLM_VARIABLE) == "1"
+    if not allowed:
+        _log_error(
+            f"[scheduler] request ignored: it needs an LLM call. Set {_ALLOW_LLM_VARIABLE}=1 "
+            "in the scheduler's environment to let messages start LLM calls."
+        )
+    return allowed
+
+
 def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
     """Run `claude` CLI and reconstruct text from stream-json events.
 
@@ -637,6 +655,25 @@ class SchedulerServiceImpl:
             timestamp=record.get("timestamp", ""),
         )
 
+    def _unused_task_id(self) -> str:
+        number = len(self.tasks)
+        while f"task-{number}" in self.tasks:
+            number += 1
+        return f"task-{number}"
+
+    def _refusal(self, task_id: str, priority: int) -> str:
+        """Why a task cannot be accepted, or an empty string."""
+        if priority not in _PRIORITIES:
+            return (
+                f"VALIDATION_ERROR: priority {priority} is not between "
+                f"{_PRIORITIES[0]} (most urgent) and {_PRIORITIES[-1]}"
+            )
+        # Purging the entry of a finished task makes its ID free again.
+        task = self.tasks.get(task_id)
+        if task and any(e.task_id == task_id for e in self.activity.get(task["agent_id"], [])):
+            return f"DUPLICATE_TASK: task {task_id} was already submitted"
+        return ""
+
     def SubmitTask(self, request, context):
         """Submit a task for scheduling."""
         if self._shutdown_manager.is_draining:
@@ -647,7 +684,11 @@ class SchedulerServiceImpl:
 
         with self._shutdown_manager.track_request("SubmitTask"):
             with self.lock:
-                task_id = request.task_id or f"task-{len(self.tasks)}"
+                task_id = request.task_id or self._unused_task_id()
+                refusal = self._refusal(task_id, request.priority)
+                if refusal:
+                    logging.warning(f"Task {task_id} for agent {request.agent_id} refused: {refusal}")
+                    return scheduler_pb2.SubmitTaskResponse(accepted=False, reason=refusal)
                 task_record = {
                     "agent_id": request.agent_id,
                     "task_id": task_id,
@@ -661,7 +702,7 @@ class SchedulerServiceImpl:
                 activity_entry = scheduler_pb2.ActivityEntry(
                     task_id=task_id,
                     description=f"Task submitted: {request.scope or 'default'}",
-                    timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    timestamp=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                 )
                 # Store first: a failed write must leave memory unchanged.
                 self.state.submit_task(task_id, task_record, {
@@ -797,7 +838,7 @@ def _run_prompt(params: object) -> str:
         "  \"frontend\":{\"run_cmd\":string}}}",
         "Constraints: backend must run on port 8000; frontend serves static files on 5173.",
         "Execution cwd is ./generated_app (do NOT include generated_app in paths).",
-        "Each command is a single program with arguments: python3, python, node, or npm start/test/run <script>.",
+        "Each command is python3, python or node, then a file and its arguments, or npm start/test/run <script>.",
         "No shell syntax, no quotes, no cd, no absolute paths, no '..'.",
         f"Backend example: {_EXAMPLE_RUN_COMMANDS['backend']}",
         f"Frontend example: {_EXAMPLE_RUN_COMMANDS['frontend']}",
@@ -966,6 +1007,8 @@ class SchedulerStreamHandler:
         self._plan_from_seed(seed, corr)
 
     def _plan_from_seed(self, seed: str, corr: Optional[str]) -> None:
+        if not _llm_is_allowed():
+            return
         _transcript_append({"event": "seed", "len": len(seed)})
         result, full_text = run_claude_stream_json(seed)
         if not isinstance(result, dict):
@@ -977,6 +1020,8 @@ class SchedulerStreamHandler:
 
     def _run_via_llm(self, params: object, corr: Optional[str]) -> None:
         """Run commands always go through the LLM; the caller's input is guidance."""
+        if not _llm_is_allowed():
+            return
         result, _ = run_claude_stream_json(_run_prompt(params))
         if not isinstance(result, dict):
             _log_error("run LLM did not return a JSON object; aborting run dispatch")
@@ -1012,16 +1057,14 @@ class SchedulerStreamHandler:
 
 
 def main() -> int:
-    # Bind gRPC server with scheduler service
-    config_watcher = start_reference_service_config_watcher("scheduler")
-    config = config_watcher.config
-    global _CONFIG_WATCHER
-    _CONFIG_WATCHER = config_watcher
     configure_reference_service_logging(
         service_name="scheduler-service",
         level=os.getenv("REFERENCE_LOG_LEVEL", "INFO"),
     )
-    port = int(config.scheduler_port)
+    config_watcher = start_reference_service_config_watcher("scheduler")
+    config = config_watcher.config
+    global _CONFIG_WATCHER
+    _CONFIG_WATCHER = config_watcher
     scheduler_shutdown_manager = ReferenceServiceShutdownCoordinator(
         "scheduler-service",
         grace_period_seconds=config.shutdown_grace_seconds,
@@ -1029,7 +1072,10 @@ def main() -> int:
     grpc_server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=4),
         interceptors=list(build_auth_interceptors(service_name="scheduler")),
+        options=SERVER_OPTIONS,
     )
+    # First, so that a second copy stops before it touches the state.
+    listen(grpc_server, config.scheduler_port, "SCHEDULER_PORT")
 
     # Register SchedulerService if protos available
     if scheduler_pb2_grpc is not None:
@@ -1041,7 +1087,6 @@ def main() -> int:
         scheduler_pb2_grpc.add_SchedulerServiceServicer_to_server(
             scheduler_impl, grpc_server
         )
-        logging.info(f"Scheduler gRPC service registered on port {port}")
     try:
         scheduler_service_name = scheduler_pb2.DESCRIPTOR.services_by_name[
             "SchedulerService"
@@ -1049,9 +1094,8 @@ def main() -> int:
     except Exception:
         scheduler_service_name = "sw4rm.scheduler.SchedulerService"
     add_reference_health_service(grpc_server, service_names=(scheduler_service_name,))
-
-    grpc_server.add_insecure_port(f"0.0.0.0:{port}")
     grpc_server.start()
+    logging.info("Scheduler service started")
 
     # Register and open Router stream
     router = RouterClient(_router_channel())
@@ -1103,4 +1147,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run(main))

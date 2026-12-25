@@ -1,6 +1,8 @@
 defmodule Sw4rm.WorkflowTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Sw4rm.Workflow
 
   setup do
@@ -38,6 +40,62 @@ defmodule Sw4rm.WorkflowTest do
       assert {:error, :cycle_detected} = Workflow.submit(wf, def_)
     end
 
+    test "a graph that cannot run is refused and the log names the nodes", %{wf: wf} do
+      node = &%{node_id: &1}
+      edge = &%{from_node: &1, to_node: &2}
+      three = Enum.map(["n1", "n2", "n3"], node)
+
+      for {nodes, edges, error, named} <- [
+            {three, [edge.("n1", "n1")], :cycle_detected, "n1"},
+            {three, [edge.("n2", "n3"), edge.("n3", "n2")], :cycle_detected, "n3"},
+            {three, [edge.("n1", "gone")], :node_not_found, "gone"},
+            {three, [edge.("gone", "n1")], :node_not_found, "gone"},
+            {three ++ [node.("n2")], [], :already_exists, "n2"}
+          ] do
+        log =
+          capture_log(fn ->
+            assert {:error, ^error} = Workflow.submit(wf, %{nodes: nodes, edges: edges})
+          end)
+
+        assert log =~ inspect(named)
+      end
+
+      assert Workflow.list(wf) == []
+    end
+
+    test "a graph without a node is refused", %{wf: wf} do
+      for graph <- [%{}, %{nodes: []}] do
+        log = capture_log(fn -> assert {:error, :no_root_node} = Workflow.submit(wf, graph) end)
+        assert log =~ "workflow refused"
+      end
+
+      assert Workflow.list(wf) == []
+    end
+
+    test "a workflow ID that is in use is refused and the first workflow stays", %{wf: wf} do
+      graph = &%{workflow_id: "w", nodes: [%{node_id: &1}]}
+      {:ok, "w"} = Workflow.submit(wf, graph.("a"))
+      :ok = Workflow.update_node(wf, "w", "a", :running)
+
+      log =
+        capture_log(fn ->
+          assert {:error, :already_exists} = Workflow.submit(wf, graph.("b"))
+        end)
+
+      assert log =~ ~s("w")
+      assert :ok = Workflow.update_node(wf, "w", "a", :completed)
+      assert {:error, :node_not_found} = Workflow.update_node(wf, "w", "b", :running)
+    end
+
+    test "a chain of 10,000 nodes is quick", %{wf: wf} do
+      nodes = for n <- 1..10_000, do: %{node_id: n}
+      edges = for n <- 2..10_000, do: %{from_node: n - 1, to_node: n}
+
+      {us, {:ok, id}} = :timer.tc(fn -> Workflow.submit(wf, %{nodes: nodes, edges: edges}) end)
+      assert us < 1_500_000
+      assert {:ok, [%{node_id: 1}]} = Workflow.ready_nodes(wf, id)
+    end
+
     test "accepts custom workflow_id", %{wf: wf} do
       def_ = %{
         workflow_id: "custom-id",
@@ -46,6 +104,41 @@ defmodule Sw4rm.WorkflowTest do
       }
 
       assert {:ok, "custom-id"} = Workflow.submit(wf, def_)
+    end
+  end
+
+  describe "dependencies" do
+    test "a node cannot run or complete before they are completed", %{wf: wf} do
+      def_ = %{
+        nodes: for(n <- ["a", "b", "c", "d"], do: %{node_id: n}),
+        edges:
+          for(
+            {x, y} <- [{"a", "b"}, {"a", "c"}, {"b", "d"}, {"c", "d"}],
+            do: %{from_node: x, to_node: y}
+          )
+      }
+
+      {:ok, id} = Workflow.submit(wf, def_)
+
+      for status <- [:running, :completed] do
+        assert {:error, %Sw4rm.Error.StateTransition{message: message}} =
+                 Workflow.update_node(wf, id, "b", status)
+
+        assert message =~ ~s("a")
+      end
+
+      :ok = Workflow.update_node(wf, id, "a", :completed)
+      :ok = Workflow.update_node(wf, id, "b", :completed)
+      :ok = Workflow.update_node(wf, id, "c", :failed)
+      assert {:ok, []} = Workflow.ready_nodes(wf, id)
+      assert {:ok, %{status: :failed}} = Workflow.status(wf, id)
+    end
+
+    test "a cancelled workflow stays cancelled", %{wf: wf} do
+      {:ok, id} = Workflow.submit(wf, %{nodes: [%{node_id: "a"}]})
+      :ok = Workflow.cancel(wf, id)
+      :ok = Workflow.update_node(wf, id, "a", :completed)
+      assert {:ok, %{status: :cancelled}} = Workflow.status(wf, id)
     end
   end
 

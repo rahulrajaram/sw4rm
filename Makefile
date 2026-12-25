@@ -154,7 +154,7 @@ venv:
 
 .PHONY: dev-deps
 # Reinstalls only when pyproject.toml changes, one process at a time, so test
-# targets can run together. Delete $(DEV_DEPS_STAMP) to force a reinstall.
+# targets can run together. Installs what the test targets need, as CI does. Delete $(DEV_DEPS_STAMP) to force a reinstall.
 DEV_DEPS_STAMP := $(VENV)/.dev-deps-stamp
 DEPS_LOCK := $(shell command -v flock >/dev/null 2>&1 && echo flock $(VENV)/.deps-lock)
 
@@ -164,7 +164,8 @@ dev-deps: venv
 	    && $(PYTHON) -m pip show -q sw4rm-sdk 2>/dev/null; then \
 	  echo "[make] Python dependencies are up to date"; \
 	else \
-	  $(PYTHON) -m pip install -e ".[dev]"; \
+	  $(PYTHON) -m pip install -e ".[dev,test]" pyyaml pyflakes \
+	    -r sdks/py_sdk/reference-services/requirements.txt; \
 	  touch $(DEV_DEPS_STAMP); \
 	fi'
 
@@ -262,6 +263,9 @@ test-js: dev-deps protos
 	    else \
 	      npm ci; \
 	    fi; \
+	  fi; \
+	  if [ ! -d reference-services/node_modules ] && [ -z "$$NO_NPM_INSTALL" ]; then \
+	    npm ci --prefix reference-services; \
 	  fi; \
     npm run build; \
     npm test --silent -- --run; \

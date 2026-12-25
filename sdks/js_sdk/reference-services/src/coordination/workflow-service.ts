@@ -22,6 +22,7 @@
  */
 
 import * as grpc from '@grpc/grpc-js';
+import { quoted } from '../service.ts';
 
 // Node status enum values (from proto)
 export enum NodeStatus {
@@ -149,42 +150,42 @@ export class WorkflowServiceImpl {
   }
 
   /**
-   * Validate that the workflow DAG has no cycles.
+   * Validate that the workflow DAG has no cycles: take away nodes whose
+   * dependencies are all gone; what is left is on a cycle or depends on one.
+   * No recursion, so a long chain is no problem.
    */
   private validateDag(definition: WorkflowDefinition): string | null {
-    const visited = new Set<string>();
-    const recStack = new Set<string>();
-
-    const hasCycle = (nodeId: string): boolean => {
-      visited.add(nodeId);
-      recStack.add(nodeId);
-
-      const node = definition.nodes[nodeId];
-      if (node) {
-        for (const dep of node.dependencies) {
-          if (!visited.has(dep)) {
-            if (hasCycle(dep)) {
-              return true;
-            }
-          } else if (recStack.has(dep)) {
-            return true;
-          }
-        }
-      }
-
-      recStack.delete(nodeId);
-      return false;
-    };
-
-    for (const nodeId of Object.keys(definition.nodes)) {
-      if (!visited.has(nodeId)) {
-        if (hasCycle(nodeId)) {
-          return `Cycle detected in workflow starting from node '${nodeId}'`;
-        }
+    const open = new Map<string, number>();
+    const dependents = new Map<string, string[]>();
+    for (const [nodeId, node] of Object.entries(definition.nodes)) {
+      const dependencies = new Set(node.dependencies);
+      open.set(nodeId, dependencies.size);
+      for (const dependency of dependencies) {
+        const list = dependents.get(dependency);
+        if (list) list.push(nodeId);
+        else dependents.set(dependency, [nodeId]);
       }
     }
-
-    return null;
+    const free = [...open.keys()].filter((nodeId) => open.get(nodeId) === 0);
+    for (const nodeId of free) { // Grows while it is read.
+      open.delete(nodeId);
+      for (const dependent of dependents.get(nodeId) ?? []) {
+        const left = open.get(dependent)! - 1;
+        open.set(dependent, left);
+        if (left === 0) free.push(dependent);
+      }
+    }
+    let [nodeId] = open.keys();
+    if (nodeId === undefined) return null;
+    // Every node that is left depends on another one, so this path must repeat.
+    const path = new Set<string>();
+    while (!path.has(nodeId)) {
+      path.add(nodeId);
+      nodeId = definition.nodes[nodeId].dependencies.find((dep) => open.has(dep))!;
+    }
+    const cycle = [...path].slice([...path].indexOf(nodeId));
+    const shown = cycle.length > 10 ? [...cycle.slice(0, 9), '...'] : cycle;
+    return `workflow_cycle_detected: ${[...shown, nodeId].join(' -> ')}`; // Spec 17.7.
   }
 
   /**
@@ -194,6 +195,9 @@ export class WorkflowServiceImpl {
     const nodeIds = new Set(Object.keys(definition.nodes));
 
     for (const [nodeId, node] of Object.entries(definition.nodes)) {
+      if (node.node_id && node.node_id !== nodeId) {
+        return `Node '${nodeId}' has the different node_id '${node.node_id}'`;
+      }
       for (const dep of node.dependencies) {
         if (!nodeIds.has(dep)) {
           return `Node '${nodeId}' has dependency '${dep}' which does not exist`;
@@ -281,7 +285,7 @@ export class WorkflowServiceImpl {
     }
 
     this.definitions.set(workflowId, definition);
-    console.log(`Workflow created: ${workflowId} with ${Object.keys(definition.nodes).length} nodes`);
+    console.log(`Workflow created: ${quoted(workflowId)} with ${Object.keys(definition.nodes).length} nodes`);
 
     callback(null, {
       workflow_id: workflowId,
@@ -346,7 +350,7 @@ export class WorkflowServiceImpl {
     };
 
     this.instances.set(workflowId, state);
-    console.log(`Workflow started: ${workflowId}`);
+    console.log(`Workflow started: ${quoted(workflowId)}`);
 
     callback(null, {
       workflow_id: workflowId,
@@ -367,7 +371,7 @@ export class WorkflowServiceImpl {
 
     const state = this.instances.get(workflowId);
     if (state) {
-      console.log(`GetWorkflowState: ${workflowId}`);
+      console.log(`GetWorkflowState: ${quoted(workflowId)}`);
       callback(null, {
         state,
         success: true,
@@ -428,12 +432,25 @@ export class WorkflowServiceImpl {
     }
 
     // Check if node exists
-    if (!state.node_states[nodeId]) {
+    if (!Object.hasOwn(state.node_states, nodeId)) {
       callback(null, {
         workflow_id: workflowId,
         state,
         success: false,
         error: `Node '${nodeId}' not found in workflow`,
+      });
+      return;
+    }
+
+    // A node must not run before its dependencies are COMPLETED (spec 17.7).
+    const unfinished = definition.nodes[nodeId].dependencies.filter(
+      (dep) => state.node_states[dep].status !== NodeStatus.COMPLETED);
+    if (unfinished.length > 0) {
+      callback(null, {
+        workflow_id: workflowId,
+        state,
+        success: false,
+        error: `Node '${nodeId}' still waits for ${unfinished.slice(0, 5).join(', ')}`,
       });
       return;
     }
@@ -480,7 +497,7 @@ export class WorkflowServiceImpl {
       state.completed_at = currentTimestamp();
     }
 
-    console.log(`Workflow resumed: ${workflowId}, node ${nodeId} completed`);
+    console.log(`Workflow resumed: ${quoted(workflowId)}, node ${quoted(nodeId)} completed`);
 
     callback(null, {
       workflow_id: workflowId,

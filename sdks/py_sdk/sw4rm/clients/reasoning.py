@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class ReasoningClient:
     """Client for interacting with the ReasoningProxy service.
@@ -10,20 +12,15 @@ class ReasoningClient:
     parallelism checking, debate evaluation, and text summarization.
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         """Initialize the ReasoningClient.
 
         Args:
             channel: gRPC channel to use for communication
+            timeout: Deadline in seconds for each call (default: 30.0)
         """
         self._channel = channel
-        try:
-            from sw4rm.protos import reasoning_pb2, reasoning_pb2_grpc  # type: ignore
-            self._pb2 = reasoning_pb2
-            self._stub = reasoning_pb2_grpc.ReasoningProxyStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "reasoning", "ReasoningProxy", timeout)
 
     def check_parallelism(self, scope_a: str, scope_b: str) -> Any:
         """Check if two scopes can be executed in parallel.
@@ -44,7 +41,7 @@ class ReasoningClient:
             RuntimeError: If protobuf stubs are not generated
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.ParallelismCheckRequest(scope_a=scope_a, scope_b=scope_b)
         return self._stub.CheckParallelism(req)
 
@@ -75,7 +72,7 @@ class ReasoningClient:
             RuntimeError: If protobuf stubs are not generated
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.DebateEvaluateRequest(
             negotiation_id=negotiation_id,
             proposal_a=proposal_a,
@@ -117,7 +114,7 @@ class ReasoningClient:
             RuntimeError: If protobuf stubs are not generated
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         pb_segments = [
             self._pb2.TextSegment(
                 kind=s.get("kind", ""),

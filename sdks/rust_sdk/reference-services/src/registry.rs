@@ -8,7 +8,6 @@ use crate::proto::sw4rm::common::{AgentState, CommunicationClass};
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::time::{interval, Duration};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn, debug};
 
@@ -27,6 +26,8 @@ pub struct AgentInfo {
     pub health: std::collections::HashMap<String, String>,
 }
 
+/// Keeps registrations in memory until the agent deregisters. A missed heartbeat does
+/// not remove an agent (spec section 14).
 #[derive(Debug)]
 pub struct RegistryServiceImpl {
     agents: Arc<DashMap<String, AgentInfo>>,
@@ -34,41 +35,9 @@ pub struct RegistryServiceImpl {
 
 impl RegistryServiceImpl {
     pub fn new() -> Self {
-        let service = Self {
+        Self {
             agents: Arc::new(DashMap::new()),
-        };
-
-        // Start heartbeat cleanup task
-        let agents_clone = Arc::clone(&service.agents);
-        tokio::spawn(async move {
-            let mut cleanup_interval = interval(Duration::from_secs(60));
-            let heartbeat_timeout = Duration::from_secs(300); // 5 minutes
-
-            loop {
-                cleanup_interval.tick().await;
-                
-                let current_time = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
-
-                let mut expired_agents = Vec::new();
-                
-                for entry in agents_clone.iter() {
-                    let agent_info = entry.value();
-                    if current_time - agent_info.last_heartbeat > heartbeat_timeout.as_secs() {
-                        expired_agents.push(entry.key().clone());
-                    }
-                }
-
-                for agent_id in expired_agents {
-                    agents_clone.remove(&agent_id);
-                    info!("Removed expired agent: {}", agent_id);
-                }
-            }
-        });
-
-        service
+        }
     }
 
     pub fn get_registered_agents(&self) -> Vec<AgentInfo> {
@@ -83,12 +52,16 @@ impl RegistryService for RegistryServiceImpl {
         request: Request<RegisterAgentRequest>,
     ) -> Result<Response<RegisterAgentResponse>, Status> {
         let req = request.into_inner();
-        let agent = req.agent.ok_or_else(|| Status::invalid_argument("Agent descriptor required"))?;
+        let agent = req.agent.unwrap_or_default();
         
         let agent_id = agent.agent_id.clone();
         
         if agent_id.is_empty() {
-            return Err(Status::invalid_argument("Agent ID cannot be empty"));
+            warn!("Refused to register an agent without an ID");
+            return Ok(Response::new(RegisterAgentResponse {
+                accepted: false,
+                reason: "VALIDATION_ERROR: agent_id is empty".to_string(),
+            }));
         }
 
         let current_time = SystemTime::now()
@@ -111,11 +84,11 @@ impl RegistryService for RegistryServiceImpl {
         };
 
         if self.agents.contains_key(&agent_id) {
-            warn!("Agent {} already registered, updating", agent_id);
+            warn!("Agent {:?} already registered, updating", agent_id);
         }
 
         self.agents.insert(agent_id.clone(), agent_info);
-        info!("Registered agent: {} ({})", agent_id, agent.name);
+        info!("Registered agent: {:?} ({:?})", agent_id, agent.name);
 
         Ok(Response::new(RegisterAgentResponse {
             accepted: true,
@@ -141,11 +114,11 @@ impl RegistryService for RegistryServiceImpl {
             agent_info.state = Some(state);
             agent_info.health = req.health;
 
-            debug!("Heartbeat from {}, state: {:?}", agent_id, state);
+            debug!("Heartbeat from {:?}, state: {:?}", agent_id, state);
 
             Ok(Response::new(HeartbeatResponse { ok: true }))
         } else {
-            warn!("Heartbeat from unregistered agent: {}", agent_id);
+            warn!("Heartbeat from unregistered agent: {:?}", agent_id);
             Ok(Response::new(HeartbeatResponse { ok: false }))
         }
     }
@@ -158,10 +131,10 @@ impl RegistryService for RegistryServiceImpl {
         let agent_id = req.agent_id;
 
         if self.agents.remove(&agent_id).is_some() {
-            info!("Deregistered agent: {}, reason: {}", agent_id, req.reason);
+            info!("Deregistered agent: {:?}, reason: {:?}", agent_id, req.reason);
             Ok(Response::new(DeregisterAgentResponse { ok: true }))
         } else {
-            warn!("Attempted to deregister unknown agent: {}", agent_id);
+            warn!("Attempted to deregister unknown agent: {:?}", agent_id);
             Ok(Response::new(DeregisterAgentResponse { ok: false }))
         }
     }
@@ -169,4 +142,17 @@ impl RegistryService for RegistryServiceImpl {
 
 pub fn create_service() -> RegistryServiceServer<RegistryServiceImpl> {
     RegistryServiceServer::new(RegistryServiceImpl::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_agent_needs_an_id() {
+        let request = Request::new(RegisterAgentRequest::default());
+        let answer = RegistryServiceImpl::new().register_agent(request).await;
+        let answer = answer.unwrap().into_inner();
+        assert!(!answer.accepted && answer.reason.starts_with("VALIDATION_ERROR"));
+    }
 }

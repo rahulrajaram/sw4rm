@@ -23,6 +23,11 @@
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
 
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
+
 (ql:quickload :sw4rm-sdk)
 
 (defpackage #:workflow-orchestration-example

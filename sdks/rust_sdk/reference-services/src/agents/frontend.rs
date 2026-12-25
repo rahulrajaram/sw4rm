@@ -2,12 +2,12 @@ use anyhow::Result;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::time::{sleep, Duration};
 use tracing::{info, warn};
 use std::os::unix::fs::PermissionsExt;
 
-use super::claude_cli::Claude;
+use super::claude_cli::{llm_allowed, llm_disabled, Claude};
 use super::run_policy::{execute_run_stage, run_allowed};
 use sw4rm_sdk::clients::{registry::RegistryClient, router::RouterClient};
 use sw4rm_sdk::constants;
@@ -38,12 +38,22 @@ fn normalize_rel(rel: &str) -> PathBuf {
     out
 }
 
-fn write_frontend_files(result_obj: &Value, fallback_prompt: &str) -> Vec<String> {
+// The run policy allows no interpreter options, so not `python3 -m http.server`.
+const SERVER_PY: &str = r#"#!/usr/bin/env python3
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+if __name__ == '__main__':
+    handler = partial(SimpleHTTPRequestHandler, directory=Path(__file__).parent)
+    ThreadingHTTPServer(('127.0.0.1', 5173), handler).serve_forever()
+"#;
+
+fn write_frontend_files(root: &Path, result_obj: &Value, fallback_prompt: &str) -> Vec<String> {
     let mut written = Vec::new();
-    if let Some(files) = result_obj.get("files").and_then(|v| v.as_array()) {
+    if let Some(files) = result_obj.get("files").and_then(|v| v.as_array()).filter(|files| !files.is_empty()) {
         for f in files {
             let rel = f.get("path").and_then(|v| v.as_str()).unwrap_or("unknown.txt");
-            let out_path = gen_root().join(normalize_rel(rel));
+            let out_path = root.join(normalize_rel(rel));
             if let Some(parent) = out_path.parent() { let _ = fs::create_dir_all(parent); }
             let encoding = f.get("encoding").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
             if f.get("content_b64").is_some() || encoding == "base64" {
@@ -57,7 +67,12 @@ fn write_frontend_files(result_obj: &Value, fallback_prompt: &str) -> Vec<String
             if f.get("executable").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(0o755));
             }
-            if let Ok(rel) = out_path.strip_prefix(gen_root()) { written.push(rel.to_string_lossy().to_string()); }
+            if let Ok(rel) = out_path.strip_prefix(root) { written.push(rel.to_string_lossy().to_string()); }
+        }
+        // The model is asked for static files only.
+        if !root.join("server.py").exists() {
+            let _ = fs::write(root.join("server.py"), SERVER_PY);
+            written.push("server.py".into());
         }
         return written;
     }
@@ -84,10 +99,11 @@ document.getElementById('btn').addEventListener('click', async () => {
   }
 });
 "#;
-    let _ = fs::write(gen_root().join("index.html"), index_html);
-    let _ = fs::write(gen_root().join("index.js"), index_js);
-    let _ = fs::write(gen_root().join("PROMPT.txt"), fallback_prompt);
-    vec!["index.html".into(), "index.js".into(), "PROMPT.txt".into()]
+    let _ = fs::write(root.join("server.py"), SERVER_PY);
+    let _ = fs::write(root.join("index.html"), index_html);
+    let _ = fs::write(root.join("index.js"), index_js);
+    let _ = fs::write(root.join("PROMPT.txt"), fallback_prompt);
+    vec!["index.html".into(), "index.js".into(), "server.py".into(), "PROMPT.txt".into()]
 }
 
 
@@ -111,10 +127,11 @@ pub async fn run() -> Result<()> {
         .with_capabilities(vec!["frontend".into()]);
     let _ = registry.register(&agent).await;
 
-    // Heartbeats
+    // Heartbeats, until this function returns
     let mut hb_registry = RegistryClient::new(&registry_ep).await?;
     let aid = agent_id.clone();
-    tokio::spawn(async move {
+    let mut heartbeats = tokio::task::JoinSet::new();
+    heartbeats.spawn(async move {
         loop {
             let _ = hb_registry.heartbeat(&aid, AgentState::Unspecified, None).await;
             sleep(Duration::from_secs(30)).await;
@@ -123,10 +140,13 @@ pub async fn run() -> Result<()> {
 
     info!("waiting for commands…");
     let mut claude = Claude::new(session_file());
-    let mut stream = router.stream_incoming(&agent_id).await?;
+    let mut stream = router.stream_incoming_with_seq(&agent_id).await?;
     let mut processed: std::collections::HashSet<String> = std::collections::HashSet::new();
     while let Some(item) = tokio_stream::StreamExt::next(&mut stream).await {
-        let env = match item { Ok(e) => e, Err(e) => { warn!("stream error: {}", e); continue; } };
+        let item = match item { Ok(e) => e, Err(e) => { warn!("stream error: {}", e); continue; } };
+        // Before the work: an LLM call can take longer than the router waits.
+        if let Err(e) = router.ack_delivered(&agent_id, item.seq).await { warn!("not acknowledged: {}", e); }
+        let env = item.envelope;
         if env.content_type != CT_SCHED_CMD { continue; }
         let payload_s = String::from_utf8(env.payload.clone()).unwrap_or_default();
         let cmd: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
@@ -141,15 +161,15 @@ pub async fn run() -> Result<()> {
         match stage {
             "generate" => {
                 let prompt = params.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                info!("generate: invoking claude…");
-                let result_obj = claude.run(prompt);
-                let files_written = write_frontend_files(&result_obj, prompt);
-                let report = json!({
-                    "schema_version": 1,
-                    "stage": "generate",
-                    "status": "ok",
-                    "files": files_written,
-                });
+                let (files_written, report) = if llm_allowed() {
+                    info!("generate: invoking claude…");
+                    let result_obj = claude.run(prompt);
+                    let files = write_frontend_files(&gen_root(), &result_obj, prompt);
+                    let report = json!({"schema_version": 1, "stage": "generate", "status": "ok", "files": files});
+                    (files, report)
+                } else {
+                    (vec![], json!({"schema_version": 1, "stage": "generate", "status": "error", "info": llm_disabled()}))
+                };
                 let env_out = EnvelopeBuilder::new(agent_id.clone(), constants::message_type::NOTIFICATION)
                     .with_payload(serde_json::to_vec(&report).unwrap())
                     .with_content_type(CT_AGENT_REPORT.to_string())
@@ -157,7 +177,7 @@ pub async fn run() -> Result<()> {
                     .build();
                 let _ = router.send_message(&env_out).await;
                 let preview = if files_written.len() > 5 { format!("{}…", files_written[..5].join(", ")) } else { files_written.join(", ") };
-                info!("completed generate: status=ok files={} [{}]", files_written.len(), preview);
+                info!("completed generate: status={} files={} [{}]", report["status"], files_written.len(), preview);
                 processed.insert(key);
             }
             "run" => {
@@ -165,6 +185,7 @@ pub async fn run() -> Result<()> {
                     &agent_id,
                     &params,
                     run_allowed(),
+                    llm_allowed(),
                     &demo_root().join("generated_app"),
                     &gen_root(),
                     |prompt| {
@@ -187,3 +208,26 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frontend_always_has_a_server_to_run() {
+        let own = json!({"files": [{"path": "server.py", "content": "own"}]});
+        for (answer, expected) in [
+            (json!({"files": [{"path": "index.html", "content": "x"}]}), SERVER_PY),
+            (json!({"files": []}), SERVER_PY),
+            (json!({}), SERVER_PY),
+            (own, "own"),
+        ] {
+            let root = std::env::temp_dir().join(format!("sw4rm-front-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let written = write_frontend_files(&root, &answer, "prompt");
+            let server = fs::read_to_string(root.join("server.py"));
+            fs::remove_dir_all(&root).unwrap();
+            assert_eq!(server.unwrap(), expected, "{answer}");
+            assert!(written.contains(&"server.py".to_string()));
+        }
+    }
+}

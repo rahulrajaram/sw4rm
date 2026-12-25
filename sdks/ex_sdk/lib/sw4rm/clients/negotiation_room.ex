@@ -28,7 +28,13 @@ defmodule Sw4rm.Clients.NegotiationRoom do
     unary_call(endpoint, :get_decision, request, opts)
   end
 
-  @doc "Block until a decision is reached for a proposal."
+  @doc """
+  Block until a decision is reached for a proposal.
+
+  The service waits `timeout_seconds`, or its own default for 0, and then ends
+  the call with an error. That is never a decision. The call itself has 300
+  seconds unless you set `:timeout`. Use `get_decision/2` to look without waiting.
+  """
   def wait_for_decision(request, opts \\ []) do
     endpoint = Keyword.get(opts, :endpoint, Sw4rm.Config.default_endpoints().negotiation_room)
     unary_call(endpoint, :wait_for_decision, request, opts)

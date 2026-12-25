@@ -4,7 +4,9 @@ import { createResilientIncomingStream, type ResilientStream } from '../src/runt
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'node:path';
+import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { ProtocolClient } from '../src/clients/protocol.js';
 import { RouterClient } from '../src/clients/router.js';
 
 class FakeRouter {
@@ -71,6 +73,18 @@ describe('a router that goes away and comes back', () => {
 
   const nextId = async () => (await once(stream!, 'data'))[0].msg.message_id;
 
+  it('gives a ProtocolClient stream no deadline', async () => {
+    const client = new ProtocolClient({ address: `127.0.0.1:${await startRouter('first')}`, deadlineMs: 200 });
+    const open = client.stream('/sw4rm.router.RouterService/StreamIncoming', { agent_id: 'agent' });
+    const failure = vi.fn();
+    open.on('error', failure);
+    await once(open, 'data');
+    await new Promise((resolve) => { setTimeout(resolve, 600); });
+    expect(failure).not.toHaveBeenCalled();
+    open.cancel();
+    client.close();
+  });
+
   it('reconnects each time, with one stream, and starts its delays afresh', async () => {
     const port = await startRouter('first');
     stream = createResilientIncomingStream(
@@ -96,6 +110,35 @@ describe('a router that goes away and comes back', () => {
     expect(await nextId()).toBe('third');
     expect(streams).toHaveLength(2);
   }, 30_000);
+
+  it('reconnects when the connection goes silent', async () => {
+    const port = await startRouter('first');
+    const sockets: Socket[] = [];
+    const network = createServer((client) => {
+      const upstream = connect(port, '127.0.0.1');
+      client.pipe(upstream);
+      upstream.pipe(client);
+      for (const socket of [client, upstream]) socket.on('error', () => undefined);
+      sockets.push(client, upstream);
+    }).listen(0, '127.0.0.1');
+    try {
+      await once(network, 'listening');
+      const address = `127.0.0.1:${(network.address() as AddressInfo).port}`;
+      stream = createResilientIncomingStream(
+        new RouterClient({ address, streamKeepaliveMs: 200 }), 'agent', { initialBackoffMs: 20 });
+      expect(await nextId()).toBe('first');
+
+      // Packets vanish from now on, and nobody closes the connection.
+      for (const socket of sockets) socket.unpipe().pause();
+      const received = nextId();
+      const [, error] = await once(stream, 'reconnecting');
+      expect(error).toMatchObject({ code: grpc.status.UNAVAILABLE });
+      expect(await received).toBe('first');
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      network.close();
+    }
+  }, 40_000);
 
   it('stays stopped, whether connected or waiting to reconnect', async () => {
     const port = await startRouter('only');
@@ -184,8 +227,40 @@ describe('Router delivery ACK wire contract', () => {
 describe('delivery sequence validation', () => {
   it('rejects rounded numeric sequences and values outside signed int64', async () => {
     const router = new RouterClient({ address: '127.0.0.1:1' });
-    for (const seq of [Number.MAX_SAFE_INTEGER + 1, '9223372036854775808', '-1', '0', '1.5']) {
+    for (const seq of [Number.MAX_SAFE_INTEGER + 1, '9223372036854775808', '-1', '1.5']) {
       await expect(router.ackDelivery('consumer', seq)).rejects.toThrow(TypeError);
     }
+  });
+});
+
+describe('a router without delivery acknowledgements', () => {
+  it('is reported once and does not stop the consumer', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const router = new RouterClient({ address: '127.0.0.1:1' });
+    const item = { seq: '0', msg: { message_id: 'm' } } as Parameters<RouterClient['ackStreamItem']>[1];
+    expect(await router.ackStreamItem('a', item)).toEqual({ recorded: false });
+    expect(await router.ackStreamItem('a', item)).toEqual({ recorded: false });
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn.mock.calls[0][0]).toMatch(/Upgrade the router/);
+
+    // One that sends sequence numbers but has no such RPC.
+    const server = new grpc.Server();
+    const port = await new Promise<number>((resolve, reject) => {
+      server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound));
+    });
+    try {
+      const other = new RouterClient({ address: `127.0.0.1:${port}` });
+      expect(await other.ackDelivery('a', 5)).toEqual({ recorded: false });
+      expect(warn.mock.calls.filter(([text]) => /Upgrade the router/.test(text))).toHaveLength(2);
+    } finally {
+      await new Promise<void>((resolve) => server.tryShutdown(() => resolve()));
+      warn.mockRestore();
+    }
+  });
+
+  it('is not assumed because of a bad agent ID', () => {
+    const router = new RouterClient({ address: '127.0.0.1:1' });
+    expect(() => router.streamIncoming('')).toThrow(/agent_id/);
   });
 });

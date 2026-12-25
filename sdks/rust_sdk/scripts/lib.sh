@@ -14,78 +14,53 @@ detect_compose() {
   export COMPOSE_CMD
 }
 
-# Check if a port is free
-check_port_free() {
-  local port="$1"
-  if command -v lsof &>/dev/null; then
-    ! lsof -i :"$port" &>/dev/null
-  elif command -v ss &>/dev/null; then
-    ! ss -tuln | grep -q ":$port "
-  elif command -v netstat &>/dev/null; then
-    ! netstat -tuln | grep -q ":$port "
-  else
-    # Assume free if we can't check
-    return 0
-  fi
+# Whether something listens on TCP PORT of HOST, by default this machine.
+port_is_open() {
+  local port="$1" host="${2:-127.0.0.1}"
+  case "$host" in
+    0.0.0.0) host="127.0.0.1" ;;
+    ::) host="::1" ;;
+  esac
+  (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null
 }
 
-# Succeed if PID is alive and its command line matches one of the PATTERNS.
-# A pidfile can outlive its service, and the system may reuse the PID.
-pid_matches() {
-  local pid="$1" command_line pattern
-  shift
-  command_line="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 1
-  for pattern in "$@"; do
-    if [[ "$command_line" =~ $pattern ]]; then
-      return 0
-    fi
+# Wait until process PID listens on TCP PORT of HOST. Fails when the process ends
+# or when that takes longer than a minute.
+wait_for_service() {
+  local pid="$1" port="$2" host="${3:-127.0.0.1}" attempt
+  for ((attempt = 0; attempt < 300; attempt++)); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    port_is_open "$port" "$host" && return 0
+    sleep 0.2
   done
   return 1
 }
 
-# Kill local service processes: first via the given PIDFILES (TERM, then KILL
-# if still running), then via pattern-matched process kills for stale or missing
-# pidfiles. Arguments before `--` are pidfiles; arguments after are `pkill -f`
-# patterns. A PID that matches none of the patterns is never signalled. Never fails the caller under `set -e` when no process matches.
-kill_from_pidfiles_then_patterns() {
-  local -a pidfiles=() patterns=()
-  local arg seen_separator=0
-  for arg in "$@"; do
-    if [[ "$arg" == "--" ]]; then
-      seen_separator=1
-    elif [[ "$seen_separator" == 0 ]]; then
-      pidfiles+=("$arg")
-    else
-      patterns+=("$arg")
-    fi
-  done
+# Succeed if PID is alive and its command line matches PATTERN.
+# A pidfile can outlive its service, and the system may reuse the PID.
+pid_matches() {
+  local pid="$1" pattern="$2" command_line
+  command_line="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 1
+  [[ "$command_line" =~ $pattern ]]
+}
 
-  local pidfile pid
-  for pidfile in "${pidfiles[@]}"; do
-    if [[ -f "$pidfile" ]]; then
-      pid="$(cat "$pidfile" 2>/dev/null)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && pid_matches "$pid" "${patterns[@]}"; then
-        kill "$pid" 2>/dev/null || true
-        for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-          pid_matches "$pid" "${patterns[@]}" || break
-          sleep 0.2
-        done
-        # Still our service after the TERM grace window: force kill.
-        if pid_matches "$pid" "${patterns[@]}"; then
-          kill -9 "$pid" 2>/dev/null || true
-        fi
-      fi
-      rm -f "$pidfile"
+# Stop the process that PIDFILE names (TERM, then KILL if it is still running) and
+# remove the file. A process that does not match PATTERN is left alone. Without a
+# pidfile nothing is stopped.
+stop_from_pidfile() {
+  local pidfile="$1" pattern="$2" pid attempt
+  [[ -f "$pidfile" ]] || return 0
+  pid="$(cat "$pidfile" 2>/dev/null)"
+  if [[ "$pid" =~ ^[0-9]+$ ]] && pid_matches "$pid" "$pattern"; then
+    kill "$pid" 2>/dev/null || true
+    for ((attempt = 0; attempt < 15; attempt++)); do
+      pid_matches "$pid" "$pattern" || break
+      sleep 0.2
+    done
+    # Still our service after the TERM grace window: force kill.
+    if pid_matches "$pid" "$pattern"; then
+      kill -9 "$pid" 2>/dev/null || true
     fi
-  done
-
-  local pattern
-  for pattern in "${patterns[@]}"; do
-    pkill -f "$pattern" 2>/dev/null || true
-  done
-  sleep 0.2
-  for pattern in "${patterns[@]}"; do
-    pkill -9 -f "$pattern" 2>/dev/null || true
-  done
-  return 0
+  fi
+  rm -f "$pidfile"
 }

@@ -1,5 +1,11 @@
 # 6.9. Scheduler Policy Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Scheduler Policy Client talks to the `sw4rm.scheduler.SchedulerPolicyService` service. Use it to:
 
 - Define the global negotiation policy guardrails.
@@ -161,7 +167,7 @@ The JavaScript/TypeScript client maps `setNegotiationPolicy` and
 ## 6.9.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a SchedulerPolicy server, which you supply"
     import grpc
     from sw4rm.clients import SchedulerPolicyClient
     from sw4rm.protos import policy_pb2
@@ -201,7 +207,7 @@ The JavaScript/TypeScript client maps `setNegotiationPolicy` and
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { SchedulerPolicyClient } from '@sw4rm/js-sdk';
 
     const client = new SchedulerPolicyClient({
@@ -232,7 +238,7 @@ The JavaScript/TypeScript client maps `setNegotiationPolicy` and
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::SchedulerPolicyClient;
     use sw4rm_sdk::proto::sw4rm::policy::{EvaluationReport, NegotiationPolicy, PolicyProfile};
 

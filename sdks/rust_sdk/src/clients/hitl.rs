@@ -1,24 +1,31 @@
 use crate::proto::sw4rm::hitl::hitl_service_client::HitlServiceClient;
 use crate::proto::sw4rm::hitl::HitlInvocation;
-use crate::{Error, Result};
-use tonic::transport::{Channel, Endpoint};
+use std::time::Duration;
+use crate::transport::{self, Connection};
+use crate::Result;
 
 /// Client for interacting with the SW4RM Human-in-the-Loop service
 #[derive(Debug, Clone)]
 pub struct HitlClient {
-    client: HitlServiceClient<Channel>,
+    client: HitlServiceClient<Connection>,
 }
 
 impl HitlClient {
-    /// Create a new HITL client
+    /// Connect to the HITL service.
+    ///
+    /// [`Self::decide`] waits for the person without a time limit. Use
+    /// [`Self::with_timeout`] to stop waiting.
     pub async fn new(endpoint: &str) -> Result<Self> {
-        let channel = Endpoint::from_shared(endpoint.to_string())
-            .map_err(|e| Error::Config(format!("Invalid endpoint: {}", e)))?
-            .connect()
-            .await?;
+        Self::with_timeout(endpoint, Duration::MAX).await
+    }
 
+    /// Connect with a time limit for each decision. `Duration::MAX` means none.
+    ///
+    /// No answer in time is [`Error::Timeout`](crate::Error::Timeout), never an approval.
+    pub async fn with_timeout(endpoint: &str, timeout: Duration) -> Result<Self> {
+        let connection = transport::connect("HITL", endpoint, timeout).await?;
         Ok(Self {
-            client: HitlServiceClient::new(channel),
+            client: HitlServiceClient::new(connection),
         })
     }
 

@@ -169,6 +169,7 @@ async fn test_activity_buffer_ack_lifecycle() {
     buffer.flush().unwrap();
 
     // Create new buffer and verify data persisted
+    drop(buffer);
     let new_persistence = Box::new(JsonFilePersistence::new(temp_file.path()));
     let new_buffer = PersistentActivityBuffer::new(100, Some(new_persistence)).unwrap();
     let loaded_recent = new_buffer.recent(10).unwrap();
@@ -337,9 +338,10 @@ async fn test_agent_lifecycle_simulation() {
 /// Test worktree state management integration
 #[tokio::test]
 async fn test_worktree_integration() {
-    let temp_file = NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worktree.json");
     let persistence = Box::new(sw4rm_sdk::worktree_state::JsonWorktreePersistence::new(
-        temp_file.path(),
+        &path,
     ));
     let policy = Box::new(sw4rm_sdk::worktree_state::DefaultWorktreePolicy::new());
 
@@ -385,7 +387,7 @@ async fn test_worktree_integration() {
 
     // Test persistence across restart
     let new_persistence = Box::new(sw4rm_sdk::worktree_state::JsonWorktreePersistence::new(
-        temp_file.path(),
+        &path,
     ));
     let new_policy = Box::new(sw4rm_sdk::worktree_state::DefaultWorktreePolicy::new());
     let restored_state = sw4rm_sdk::worktree_state::PersistentWorktreeState::new(

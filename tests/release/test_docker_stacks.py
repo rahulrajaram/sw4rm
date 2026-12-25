@@ -247,6 +247,8 @@ def test_compose_services_build_and_find_each_other(compose_file):
     folder = (ROOT / compose_file).parent
     services = yaml.safe_load((ROOT / compose_file).read_text(encoding='utf-8'))['services']
     for name, service in services.items():
+        if service.get('restart') == 'no':
+            continue  # Runs once; see test_one_shot_services_finish_first.
         context = (folder / service['build']['context']).resolve()
         assert context == ROOT, name
         assert service['build']['dockerfile'] in DOCKERFILES, name
@@ -270,12 +272,69 @@ def test_compose_services_build_and_find_each_other(compose_file):
             assert int(environment.get(f'{role.upper()}_PORT', default_port)) == int(listens)
 
 
+# The stacks of the SDKs' reference services are tested with those services.
+OWN_COMPOSE_FILES = ['docker-compose.yml', 'tests/inter_swarm_testbed/docker-compose.multi-swarm.yml']
+
+
+@pytest.mark.parametrize('compose_file', OWN_COMPOSE_FILES)
+def test_compose_publishes_on_loopback_and_restarts(compose_file):
+    yaml = pytest.importorskip('yaml')
+    services = yaml.safe_load((ROOT / compose_file).read_text(encoding='utf-8'))['services']
+    for name, service in services.items():
+        if service.get('restart') == 'no':
+            assert 'ports' not in service, name
+            continue
+        assert service['restart'] == 'unless-stopped', name
+        assert service['ports'], name
+        assert all(str(port).startswith('127.0.0.1:') for port in service['ports']), name
+        # A service that listens on loopback in its container cannot be published.
+        setting = 'A2A_HTTP_HOST' if name == 'a2a-gateway' else 'REFERENCE_BIND_HOST'
+        assert service['environment'][setting] == '0.0.0.0', name
+
+
+@pytest.mark.parametrize('compose_file', COMPOSE_FILES)
+def test_one_shot_services_finish_first(compose_file):
+    """Whoever shares a volume with a one-shot service waits for it to succeed."""
+    yaml = pytest.importorskip('yaml')
+    services = yaml.safe_load((ROOT / compose_file).read_text(encoding='utf-8'))['services']
+
+    def volumes(service):
+        return {str(volume).partition(':')[0] for volume in service.get('volumes', [])}
+
+    for name, once in services.items():
+        if once.get('restart') != 'no':
+            continue
+        for other, service in services.items():
+            if other != name and volumes(service) & volumes(once):
+                condition = service['depends_on'][name]['condition']
+                assert condition == 'service_completed_successfully', other
+
+
+def test_volumes_of_older_releases_are_given_to_the_service_user():
+    yaml = pytest.importorskip('yaml')
+    compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text(encoding='utf-8'))
+    owner = compose['services']['volume-owner']
+    assert {volume.partition(':')[0] for volume in owner['volumes']} == set(compose['volumes'])
+    for name, service in compose['services'].items():
+        if name != 'volume-owner' and service.get('volumes'):
+            dockerfile = (ROOT / service['build']['dockerfile']).read_text(encoding='utf-8')
+            assert f"--uid {owner['entrypoint'][4]} sw4rm" in dockerfile, name
+
+
+def test_the_gateway_health_check_asks_for_health():
+    yaml = pytest.importorskip('yaml')
+    compose = yaml.safe_load((ROOT / 'docker-compose.yml').read_text(encoding='utf-8'))
+    assert '/healthz' in compose['services']['a2a-gateway']['healthcheck']['test'][-1]
+
+
 def test_helm_scheduler_finds_the_other_services():
     yaml = pytest.importorskip('yaml')
     if shutil.which('helm') is None:
         pytest.skip('helm is not installed')
     rendered = subprocess.run(
-        ['helm', 'template', 'demo', str(HELM_CHART)], capture_output=True, text=True, check=True,
+        ['helm', 'template', 'demo', str(HELM_CHART),
+         *(f'--set=services.{name}.repository=example.invalid/{name}' for name in ('registry', 'router', 'scheduler'))],
+        capture_output=True, text=True, check=True,
     ).stdout
     resources = [item for item in yaml.safe_load_all(rendered) if item]
     names = {item['metadata']['name'] for item in resources if item['kind'] == 'Service'}

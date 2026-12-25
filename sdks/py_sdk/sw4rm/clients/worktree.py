@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class WorktreeClient:
     """Client for managing agent worktree bindings and state transitions.
@@ -31,20 +33,15 @@ class WorktreeClient:
         >>> client.bind("agent-1", "repo-main", "wt-feature")
     """
 
-    def __init__(self, channel: Any) -> None:
+    def __init__(self, channel: Any, timeout: float = 30.0) -> None:
         """Initialize the WorktreeClient.
 
         Args:
             channel: gRPC channel connected to the WorktreeService.
+            timeout: Deadline in seconds for each call (default: 30.0)
         """
         self._channel = channel
-        try:
-            from sw4rm.protos import worktree_pb2, worktree_pb2_grpc  # type: ignore
-            self._pb2 = worktree_pb2
-            self._stub = worktree_pb2_grpc.WorktreeServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "worktree", "WorktreeService", timeout)
 
     def bind(self, agent_id: str, repo_id: str, worktree_id: str) -> Any:
         """Bind an agent to a worktree (UNBOUND -> BOUND_HOME).
@@ -72,7 +69,7 @@ class WorktreeClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.BindRequest(agent_id=agent_id, repo_id=repo_id, worktree_id=worktree_id)
         return self._stub.Bind(req)
 
@@ -96,7 +93,7 @@ class WorktreeClient:
             >>> client.unbind(agent_id="dev-agent-1")
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.UnbindRequest(agent_id=agent_id)
         return self._stub.Unbind(req)
 
@@ -121,7 +118,7 @@ class WorktreeClient:
             >>> print(f"State: {status.state}, Worktree: {status.worktree_id}")
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.StatusRequest(agent_id=agent_id)
         return self._stub.Status(req)
 
@@ -152,7 +149,7 @@ class WorktreeClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.SwitchRequest(agent_id=agent_id, target_worktree_id=target_worktree_id, requires_hitl=requires_hitl)
         return self._stub.RequestSwitch(req)
 
@@ -182,7 +179,7 @@ class WorktreeClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.SwitchApprove(agent_id=agent_id, target_worktree_id=target_worktree_id, ttl_ms=ttl_ms)
         return self._stub.ApproveSwitch(req)
 
@@ -211,7 +208,7 @@ class WorktreeClient:
             ... )
         """
         if not self._stub:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.SwitchReject(agent_id=agent_id, reason=reason)
         return self._stub.RejectSwitch(req)
 

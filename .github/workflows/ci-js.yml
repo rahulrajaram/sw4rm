@@ -16,11 +16,15 @@ jobs:
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: sdks/js_sdk/package-lock.json
+          cache-dependency-path: |
+            sdks/js_sdk/package-lock.json
+            sdks/js_sdk/reference-services/package-lock.json
 
       - name: Install dependencies
         working-directory: sdks/js_sdk
-        run: npm ci
+        run: |
+          npm ci
+          npm ci --prefix reference-services  # The tests start these services.
 
       - name: Build SDK
         working-directory: sdks/js_sdk

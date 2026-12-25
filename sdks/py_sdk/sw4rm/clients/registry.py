@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from sw4rm.clients._grpc import STUBS_MISSING, load_stub
+
 
 class RegistryClient:
     """Client for the SW4RM Registry Service.
@@ -24,13 +26,7 @@ class RegistryClient:
         """
         self._channel = channel
         self._timeout = timeout
-        try:
-            from sw4rm.protos import registry_pb2, registry_pb2_grpc  # type: ignore
-            self._pb2 = registry_pb2
-            self._stub = registry_pb2_grpc.RegistryServiceStub(channel)
-        except Exception:
-            self._pb2 = None
-            self._stub = None
+        self._pb2, self._stub = load_stub(channel, "registry", "RegistryService", timeout)
 
     def register(self, agent_descriptor: dict, timeout: float | None = None) -> Any:
         """Register an agent with the registry.
@@ -44,7 +40,7 @@ class RegistryClient:
             RegisterAgentResponse with registration status
         """
         if not self._stub or not self._pb2:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.RegisterAgentRequest(
             agent=self._pb2.AgentDescriptor(**agent_descriptor)
         )
@@ -63,7 +59,7 @@ class RegistryClient:
             HeartbeatResponse with acknowledgment
         """
         if not self._stub or not self._pb2:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.HeartbeatRequest(agent_id=agent_id, state=state, health=health or {})
         return self._stub.Heartbeat(req, timeout=timeout or self._timeout)
 
@@ -79,7 +75,7 @@ class RegistryClient:
             DeregisterAgentResponse with confirmation
         """
         if not self._stub or not self._pb2:
-            raise RuntimeError("Protobuf stubs not generated. Run `make protos`.")
+            raise RuntimeError(STUBS_MISSING)
         req = self._pb2.DeregisterAgentRequest(agent_id=agent_id, reason=reason)
         return self._stub.DeregisterAgent(req, timeout=timeout or self._timeout)
 

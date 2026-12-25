@@ -78,6 +78,92 @@ defmodule Sw4rm.PersistenceTest do
       assert {:error, %Jason.DecodeError{}} = JsonFile.load_records(store, namespace: "broken")
     end
 
+    @tag :capture_log
+    test "a damaged file is refused by load and save, and stays", %{store: store, dir: dir} do
+      path = Path.join(dir, "default.json")
+
+      for content <- ["", "[1, 2", <<0, 255>>, ~s({"version": 99, "records": [1]}), "3"] do
+        File.write!(path, content)
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert {:error, _} = JsonFile.load_records(store)
+            assert {:error, _} = JsonFile.save_records(store, [1])
+          end)
+
+        assert log =~ path
+        assert File.read!(path) == content
+      end
+
+      # Only an explicit call removes it.
+      assert {:ok, 0} = JsonFile.clear_records(store)
+      assert {:ok, 1} = JsonFile.save_records(store, [1])
+    end
+
+    test "a namespace cannot leave the base directory", %{store: store, dir: dir} do
+      outside =
+        Path.join(Path.dirname(dir), "sw4rm_outside_#{System.unique_integer([:positive])}")
+
+      File.write!(outside <> ".json", "[1]")
+      on_exit(fn -> File.rm(outside <> ".json") end)
+
+      for namespace <- [
+            "../" <> Path.basename(outside),
+            outside,
+            "a/../../b",
+            "",
+            ".",
+            "a//b",
+            "a\0"
+          ] do
+        for call <- [
+              &JsonFile.load_records/2,
+              &JsonFile.clear_records/2,
+              &JsonFile.save_records(&1, [], &2)
+            ] do
+          assert {:error, %Sw4rm.Error.Validation{field: "namespace"}} =
+                   call.(store, namespace: namespace)
+        end
+      end
+
+      assert File.read!(outside <> ".json") == "[1]"
+      assert File.ls!(dir) == []
+      assert {:ok, 1} = JsonFile.save_records(store, [1], namespace: "a..b é/c")
+      assert {:ok, [1]} = JsonFile.load_records(store, namespace: "a..b é/c")
+    end
+
+    test "a new file is private to its owner", %{store: store, dir: dir} do
+      assert {:ok, 0} = JsonFile.save_records(store, [])
+      assert Bitwise.band(File.stat!(Path.join(dir, "default.json")).mode, 0o777) == 0o600
+    end
+
+    test "text comes back as it was", %{store: store} do
+      text = "😀 e\u0301 é line\nnext\ttab \u2028 \0"
+      assert {:ok, 1} = JsonFile.save_records(store, [%{text => text}])
+      assert {:ok, [%{^text => ^text}]} = JsonFile.load_records(store)
+    end
+
+    @tag :capture_log
+    test "a failed save is an error and the store goes on", %{store: store, dir: dir} do
+      File.rm_rf!(dir)
+      File.write!(dir, "")
+      assert {:error, :enotdir} = JsonFile.save_records(store, [1])
+      File.rm!(dir)
+      assert {:ok, 1} = JsonFile.save_records(store, [1])
+    end
+
+    test "a value without a JSON form does not stop the store", %{store: store} do
+      assert {:error, _} = JsonFile.save_records(store, [{1, 2}])
+      assert {:ok, []} = JsonFile.load_records(store)
+    end
+
+    test "a base directory that cannot be made is named", %{dir: dir} do
+      Process.flag(:trap_exit, true)
+      File.write!(Path.join(dir, "file"), "")
+      path = Path.join(dir, "file/sub")
+      assert {:error, %File.Error{path: ^path}} = JsonFile.start_link(base_directory: path)
+    end
+
     test "load returns empty for missing file", %{store: store} do
       assert {:ok, []} = JsonFile.load_records(store, namespace: "empty")
     end
@@ -94,6 +180,13 @@ defmodule Sw4rm.PersistenceTest do
 
       assert {:ok, [1]} = JsonFile.load_records(store, namespace: "a")
       assert {:ok, [2]} = JsonFile.load_records(store, namespace: "b")
+    end
+
+    test "list_namespaces names those in directories", %{store: store} do
+      for name <- ["a", "a/b", "a/b/c"],
+          do: assert({:ok, 1} = JsonFile.save_records(store, [1], namespace: name))
+
+      assert Enum.sort(JsonFile.list_namespaces(store)) == ["a", "a/b", "a/b/c"]
     end
 
     test "list_namespaces", %{store: store} do

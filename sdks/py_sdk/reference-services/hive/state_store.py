@@ -1,21 +1,55 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+
+from service_runtime import ServiceStartError
+
+try:
+    from sw4rm.protos import common_pb2
+except Exception:  # SDK not installed; use local generated stubs
+    import common_pb2
 
 
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        # Payloads are private to the service's user. SQLite gives its -wal and
+        # -shm files the same mode.
+        os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     con = sqlite3.connect(str(path))
     con.execute("PRAGMA journal_mode=WAL;")
     con.execute("PRAGMA synchronous=FULL;")
     con.execute("PRAGMA foreign_keys=ON;")
     con.execute("PRAGMA busy_timeout=5000;")
     return con
+
+
+def _open(path: Path) -> sqlite3.Connection:
+    """Open a service's file when it starts, or say how to repair its ownership."""
+    con = None
+    try:
+        con = _connect(path)
+        con.execute("BEGIN IMMEDIATE")  # Fails if the file is read-only.
+        con.rollback()
+        return con
+    except (OSError, sqlite3.OperationalError) as error:
+        if con is not None:
+            con.close()
+        files = [p for p in (path.parent, path, Path(f"{path}-wal"), Path(f"{path}-shm")) if p.exists()]
+        if not hasattr(os, "getuid") or all(os.access(p, os.W_OK) for p in files):
+            raise ServiceStartError(f"cannot use {path}: {error}") from error
+        chown = f"chown -R {os.getuid()}:{os.getgid()} {path.parent}"
+        raise ServiceStartError(
+            f"cannot use {path}: {error}. This service runs as user {os.getuid()}, which may not "
+            f"write there. The saved state is intact. To keep it, stop the service and run as "
+            f"root: {chown}"
+        ) from error
 
 
 @contextmanager
@@ -71,7 +105,7 @@ class RegistryStateStore:
 
     def __init__(self, db_path: str):
         self.path = Path(db_path)
-        con = _connect(self.path)
+        con = _open(self.path)
         try:
             con.execute(
                 """
@@ -130,6 +164,29 @@ class RegistryStateStore:
             con.close()
 
 
+# A message is acknowledged by its ID, long after its row is gone, so the log of
+# accepted messages has to outlive the queues. It holds no payloads.
+DEFAULT_MESSAGE_LOG_LIMIT = 100_000
+_LOG_PRUNE_INTERVAL = 100
+
+
+class QueueCopy(NamedTuple):
+    """One recipient's copy of a message."""
+
+    seq: int
+    agent_id: str
+    message_id: str
+
+
+class LoggedMessage(NamedTuple):
+    """What the router remembers about a message it accepted."""
+
+    message_id: str
+    producer_id: str
+    correlation_id: str
+    message_type: int
+
+
 class RouterStateStore:
     """The router's queues and message log.
 
@@ -137,11 +194,15 @@ class RouterStateStore:
     claims it, `in_flight` until the consumer acknowledges it, and then gone.
     Opening a store changes no rows; a starting router calls
     `recover_in_flight` itself.
+
+    The log keeps the newest `log_limit` messages, and older ones for as long as
+    a copy is queued.
     """
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, log_limit: int = DEFAULT_MESSAGE_LOG_LIMIT):
         self.path = Path(db_path)
-        con = _connect(self.path)
+        self.log_limit = max(1, int(log_limit))
+        con = _open(self.path)
         try:
             con.execute(
                 """
@@ -179,18 +240,23 @@ class RouterStateStore:
                 """
             )
             con.execute("CREATE INDEX IF NOT EXISTS idx_router_pending_agent_seq ON router_pending_messages(agent_id, seq)")
-            # Consumer-ACK delivery contract: lease-based in-flight tracking.
-            # Migrate databases created before the AckDelivery RPC.
-            existing_cols = {
-                row[1] for row in con.execute("PRAGMA table_info(router_pending_messages)").fetchall()
-            }
-            for col, ddl in (
-                ("status", "ALTER TABLE router_pending_messages ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'"),
-                ("in_flight_since", "ALTER TABLE router_pending_messages ADD COLUMN in_flight_since REAL"),
-                ("delivery_attempts", "ALTER TABLE router_pending_messages ADD COLUMN delivery_attempts INTEGER NOT NULL DEFAULT 0"),
+            # Migrate databases created by earlier versions.
+            for table, column, definition in (
+                ("router_pending_messages", "status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("router_pending_messages", "in_flight_since", "REAL"),
+                ("router_pending_messages", "delivery_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("router_pending_messages", "expires_at", "REAL"),
+                ("router_message_log", "delivered", "INTEGER NOT NULL DEFAULT 0"),
             ):
-                if ddl is not None and col not in existing_cols:
-                    con.execute(ddl)
+                columns = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_router_pending_message ON router_pending_messages(message_id)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_router_log_message ON router_message_log(message_id)")
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_router_pending_expiry "
+                "ON router_pending_messages(expires_at) WHERE expires_at IS NOT NULL"
+            )
             con.commit()
         finally:
             con.close()
@@ -262,54 +328,170 @@ class RouterStateStore:
         payload_size: int,
         recipients: Iterable[str],
         max_pending: int,
+        now: Optional[float] = None,
     ) -> List[str]:
         """Log a message and queue it for each recipient, in one transaction.
 
         A recipient that already has `max_pending` waiting messages is skipped.
         Returns the recipients the message was queued for.
         """
-        now = time.time()
+        ts = time.time() if now is None else now
+        with _transaction(self.path) as con:
+            return self._accept(con, envelope, payload_size, recipients, max_pending, ts)
+
+    def _accept(
+        self,
+        con: sqlite3.Connection,
+        envelope,
+        payload_size: int,
+        recipients: Iterable[str],
+        max_pending: int,
+        now: float,
+    ) -> List[str]:
         message_id = str(envelope.message_id or "")
         blob = sqlite3.Binary(envelope.SerializeToString())
+        header = type(envelope)()
+        header.CopyFrom(envelope)
+        header.ClearField("payload")
+        log_seq = con.execute(
+            """
+            INSERT INTO router_message_log (
+                message_id,
+                message_blob,
+                producer_id,
+                content_type,
+                correlation_id,
+                sequence_number,
+                payload_size,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                message_id,
+                sqlite3.Binary(header.SerializeToString()),
+                str(envelope.producer_id),
+                str(envelope.content_type),
+                str(envelope.correlation_id),
+                # SQLite integers are signed; the field is a uint64.
+                min(_to_int(envelope.sequence_number, 0), 2**63 - 1),
+                payload_size,
+                now,
+            ),
+        ).lastrowid
+        expires_at = now + envelope.ttl_ms / 1000 if envelope.ttl_ms else None
         queued: List[str] = []
-        with _transaction(self.path) as con:
+        for agent_id in recipients:
+            (waiting,) = con.execute(
+                "SELECT COUNT(*) FROM router_pending_messages WHERE agent_id = ? AND status = 'pending'",
+                (agent_id,),
+            ).fetchone()
+            if waiting >= max_pending:
+                continue
             con.execute(
-                """
-                INSERT INTO router_message_log (
-                    message_id,
-                    message_blob,
-                    producer_id,
-                    content_type,
-                    correlation_id,
-                    sequence_number,
-                    payload_size,
-                    created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message_id,
-                    blob,
-                    str(envelope.producer_id),
-                    str(envelope.content_type),
-                    str(envelope.correlation_id),
-                    _to_int(envelope.sequence_number, 0),
-                    payload_size,
-                    now,
-                ),
+                "INSERT INTO router_pending_messages "
+                "(agent_id, message_id, message_blob, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (agent_id, message_id, blob, now, expires_at),
             )
-            for agent_id in recipients:
-                (waiting,) = con.execute(
-                    "SELECT COUNT(*) FROM router_pending_messages WHERE agent_id = ? AND status = 'pending'",
-                    (agent_id,),
-                ).fetchone()
-                if waiting >= max_pending:
-                    continue
-                con.execute(
-                    "INSERT INTO router_pending_messages (agent_id, message_id, message_blob, created_at) VALUES (?, ?, ?, ?)",
-                    (agent_id, message_id, blob, now),
-                )
-                queued.append(agent_id)
+            queued.append(agent_id)
+        if log_seq % _LOG_PRUNE_INTERVAL == 0:
+            self._prune_log(con, log_seq)
         return queued
+
+    def _prune_log(self, con: sqlite3.Connection, newest_seq: int) -> None:
+        con.execute(
+            "DELETE FROM router_message_log WHERE seq <= ? AND NOT EXISTS ("
+            " SELECT 1 FROM router_pending_messages AS queued"
+            " WHERE queued.message_id = router_message_log.message_id)",
+            (newest_seq - self.log_limit,),
+        )
+
+    def count_logged(self) -> int:
+        """How many messages the log holds."""
+        con = _connect(self.path)
+        try:
+            return con.execute("SELECT COUNT(*) FROM router_message_log").fetchone()[0]
+        finally:
+            con.close()
+
+    def find_message(self, message_id: str) -> Optional[LoggedMessage]:
+        """The newest accepted message with this ID, if the log still has it."""
+        con = _connect(self.path)
+        try:
+            return self._find_message(con, message_id)
+        finally:
+            con.close()
+
+    @staticmethod
+    def _find_message(con: sqlite3.Connection, message_id: str) -> Optional[LoggedMessage]:
+        row = con.execute(
+            "SELECT producer_id, correlation_id, message_blob FROM router_message_log "
+            "WHERE message_id = ? ORDER BY seq DESC LIMIT 1",
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return LoggedMessage(
+            message_id, row[0], row[1], common_pb2.Envelope.FromString(bytes(row[2])).message_type
+        )
+
+    def expire_messages(
+        self,
+        make_notice: Callable[[LoggedMessage], object],
+        max_pending: int,
+        now: Optional[float] = None,
+    ) -> Tuple[List[QueueCopy], List[str]]:
+        """Drop waiting messages whose ttl_ms has passed.
+
+        If the last copy of a message goes without any consumer having received
+        one, its producer is queued the notice that `make_notice` builds, in the
+        same transaction. Returns the dropped copies and the notified producers.
+        """
+        ts = time.time() if now is None else now
+        condition = "status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?"
+        con = _connect(self.path)
+        try:
+            if con.execute(
+                f"SELECT 1 FROM router_pending_messages WHERE {condition} LIMIT 1", (ts,)
+            ).fetchone() is None:
+                return [], []  # the usual case: take no write lock
+        finally:
+            con.close()
+        failed: List[LoggedMessage] = []
+        notified: List[str] = []
+        with _transaction(self.path) as con:
+            dropped = [
+                QueueCopy(*row)
+                for row in con.execute(
+                    "SELECT seq, agent_id, message_id FROM router_pending_messages "
+                    f"WHERE {condition} ORDER BY seq",
+                    (ts,),
+                )
+            ]
+            con.executemany(
+                "DELETE FROM router_pending_messages WHERE seq = ?", [(copy.seq,) for copy in dropped]
+            )
+            for message_id in dict.fromkeys(copy.message_id for copy in dropped):
+                received_or_waiting = con.execute(
+                    "SELECT 1 FROM router_pending_messages WHERE message_id = :id UNION ALL "
+                    "SELECT 1 FROM router_message_log WHERE message_id = :id AND delivered LIMIT 1",
+                    {"id": message_id},
+                ).fetchone()
+                message = self._find_message(con, message_id)
+                if received_or_waiting or message is None:
+                    continue
+                known = con.execute(
+                    "SELECT 1 FROM router_agents WHERE agent_id = ?", (message.producer_id,)
+                ).fetchone()
+                if known is None or message.message_type == common_pb2.ACKNOWLEDGEMENT:
+                    continue
+                failed.append(message)
+            # Only now: queueing a notice can remove old messages from the log.
+            for message in failed:
+                notice = make_notice(message)
+                notified += self._accept(
+                    con, notice, len(notice.payload), [message.producer_id], max_pending, ts
+                )
+        return dropped, notified
 
     def claim_next(self, agent_id: str, now: Optional[float] = None) -> Optional[Tuple[int, bytes]]:
         """Mark the agent's oldest pending message in-flight and return it."""
@@ -317,11 +499,11 @@ class RouterStateStore:
         with _transaction(self.path) as con:
             row = con.execute(
                 """
-                SELECT seq, message_blob FROM router_pending_messages
-                WHERE agent_id = ? AND status = 'pending'
+                SELECT seq, message_blob, message_id FROM router_pending_messages
+                WHERE agent_id = ? AND status = 'pending' AND (expires_at IS NULL OR expires_at > ?)
                 ORDER BY seq ASC LIMIT 1
                 """,
-                (agent_id,),
+                (agent_id, ts),
             ).fetchone()
             if row is None:
                 return None
@@ -332,6 +514,10 @@ class RouterStateStore:
                 WHERE seq = ?
                 """,
                 (ts, row[0]),
+            )
+            con.execute(
+                "UPDATE router_message_log SET delivered = 1 WHERE message_id = ? AND NOT delivered",
+                (row[2],),
             )
             return int(row[0]), bytes(row[1])
 
@@ -353,16 +539,16 @@ class RouterStateStore:
                 (seq, agent_id),
             ).rowcount > 0
 
-    def expire_in_flight(self, lease_seconds: float, now: Optional[float] = None) -> int:
+    def expire_in_flight(self, lease_seconds: float, now: Optional[float] = None) -> List[QueueCopy]:
         """Make in-flight messages whose lease ran out pending again."""
         ts = time.time() if now is None else now
         return self._return_to_pending("in_flight_since < ?", (ts - float(lease_seconds),))
 
-    def reset_in_flight(self, agent_id: str) -> int:
+    def reset_in_flight(self, agent_id: str) -> List[QueueCopy]:
         """Make one agent's in-flight messages pending again (new stream)."""
         return self._return_to_pending("agent_id = ?", (agent_id,))
 
-    def recover_in_flight(self) -> int:
+    def recover_in_flight(self) -> List[QueueCopy]:
         """Make every in-flight message pending again.
 
         Only for a starting router: the streams that held these messages ended
@@ -370,13 +556,21 @@ class RouterStateStore:
         """
         return self._return_to_pending("1", ())
 
-    def _return_to_pending(self, condition: str, args: Tuple) -> int:
+    def _return_to_pending(self, condition: str, args: Tuple) -> List[QueueCopy]:
         with _transaction(self.path) as con:
-            return con.execute(
-                "UPDATE router_pending_messages SET status = 'pending', in_flight_since = NULL "
-                f"WHERE status = 'in_flight' AND {condition}",
-                args,
-            ).rowcount
+            copies = [
+                QueueCopy(*row)
+                for row in con.execute(
+                    "SELECT seq, agent_id, message_id FROM router_pending_messages "
+                    f"WHERE status = 'in_flight' AND {condition} ORDER BY seq",
+                    args,
+                )
+            ]
+            con.executemany(
+                "UPDATE router_pending_messages SET status = 'pending', in_flight_since = NULL WHERE seq = ?",
+                [(copy.seq,) for copy in copies],
+            )
+        return copies
 
     def pending_counts(self) -> Dict[str, int]:
         """How many messages wait for each agent that has any."""
@@ -397,7 +591,7 @@ class SchedulerStateStore:
 
     def __init__(self, db_path: str):
         self.path = Path(db_path)
-        con = _connect(self.path)
+        con = _open(self.path)
         try:
             con.execute(
                 """

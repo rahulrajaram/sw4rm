@@ -1,6 +1,23 @@
 services:
+  # Runs once and exits. The images of 0.6.0 ran as root and left files that the
+  # present user, 10001, cannot write. This gives it the files and changes no data.
+  volume-owner:
+    image: ${SW4RM_REFERENCE_REGISTRY_IMAGE:-ghcr.io/example-org/sw4rm-reference-registry:0.7.0}
+    build:
+      context: ../../../..
+      dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
+    user: "0:0"
+    entrypoint: ["find", "/volumes", "!", "-uid", "10001", "-exec", "chown", "-h", "10001:10001", "{}", "+"]
+    command: []
+    network_mode: none
+    restart: "no"
+    volumes:
+      - registry-data:/volumes/registry
+      - router-data:/volumes/router
+      - scheduler-data:/volumes/scheduler
+
   registry:
-    image: ${SW4RM_REFERENCE_REGISTRY_IMAGE:-ghcr.io/example-org/sw4rm-reference-registry:0.6.0}
+    image: ${SW4RM_REFERENCE_REGISTRY_IMAGE:-ghcr.io/example-org/sw4rm-reference-registry:0.7.0}
     build:
       context: ../../../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.registry
@@ -8,9 +25,12 @@ services:
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9100"
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     ports:
-      - "50052:50052"
-      - "9100:9100"
+      - "127.0.0.1:50052:50052"
+      - "127.0.0.1:9100:9100"
     volumes:
       - registry-data:/var/lib/sw4rm
     networks:
@@ -20,9 +40,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+    restart: unless-stopped
 
   router:
-    image: ${SW4RM_REFERENCE_ROUTER_IMAGE:-ghcr.io/example-org/sw4rm-reference-router:0.6.0}
+    image: ${SW4RM_REFERENCE_ROUTER_IMAGE:-ghcr.io/example-org/sw4rm-reference-router:0.7.0}
     build:
       context: ../../../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.router
@@ -30,9 +51,12 @@ services:
       REFERENCE_SERVICE_DB_DIR: /var/lib/sw4rm
       REFERENCE_METRICS_ENABLED: "1"
       REFERENCE_METRICS_PORT: "9101"
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     ports:
-      - "50051:50051"
-      - "9101:9101"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:9101:9101"
     volumes:
       - router-data:/var/lib/sw4rm
     networks:
@@ -42,9 +66,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+    restart: unless-stopped
 
   scheduler:
-    image: ${SW4RM_REFERENCE_SCHEDULER_IMAGE:-ghcr.io/example-org/sw4rm-reference-scheduler:0.6.0}
+    image: ${SW4RM_REFERENCE_SCHEDULER_IMAGE:-ghcr.io/example-org/sw4rm-reference-scheduler:0.7.0}
     build:
       context: ../../../..
       dockerfile: sdks/py_sdk/reference-services/docker/Dockerfile.scheduler
@@ -55,13 +80,15 @@ services:
       ROUTER_HOST: router
       REGISTRY_HOST: registry
     depends_on:
+      volume-owner:
+        condition: service_completed_successfully
       registry:
         condition: service_healthy
       router:
         condition: service_healthy
     ports:
-      - "50053:50053"
-      - "9102:9102"
+      - "127.0.0.1:50053:50053"
+      - "127.0.0.1:9102:9102"
     volumes:
       - scheduler-data:/var/lib/sw4rm
     networks:
@@ -71,6 +98,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
+    restart: unless-stopped
 
 networks:
   sw4rm-python:

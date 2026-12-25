@@ -136,6 +136,20 @@ defmodule Sw4rm.StateMachineTest do
       assert_receive {:after, :runnable}
     end
 
+    test "a failing hook is logged and does not stop the machine", %{sm: sm} do
+      StateMachine.add_before_hook(sm, fn _, _, _, _ -> raise "broken" end)
+      StateMachine.add_after_hook(sm, fn _, _, _, _ -> StateMachine.current_state(sm) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:ok, :runnable} = StateMachine.transition(sm, :runnable)
+        end)
+
+      assert log =~ "broken"
+      assert log =~ "attempted to call itself"
+      assert StateMachine.current_state(sm) == :runnable
+    end
+
     test "hooks not called on invalid transition", %{sm: sm} do
       test_pid = self()
       hook = fn _from, _to, _ts, _meta -> send(test_pid, :hook_called) end

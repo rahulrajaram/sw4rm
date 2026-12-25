@@ -2,10 +2,17 @@
 
 The Scheduler Client talks to the `sw4rm.scheduler.SchedulerService` service. Use it to:
 
-- Submit tasks for scheduling and execution.
-- Preempt running tasks when priorities change.
-- Request graceful agent shutdowns.
+- Submit tasks.
+- Ask for the preemption of a task, or the shutdown of an agent.
 - Inspect and purge the activity buffer for an agent.
+
+**The reference schedulers carry out none of these requests.** They start no task, stop no
+agent, tell no agent about a request, and never learn how a task ended. The Python one
+marks a preempted task and only logs a shutdown request. The JavaScript and Rust ones only
+log a preemption request, and for a shutdown request they delete the agent's recorded tasks
+and activity entries. There is no RPC to read a task's status either. Your code has to send the work to the agent in a
+message through the [Router](router.md), and the agent has to send its result back the
+same way.
 
 ## 6.4.1. Service Overview
 
@@ -21,20 +28,20 @@ The service exposes five RPCs:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `accepted` | bool | Whether the scheduler accepted the task |
+| `accepted` | bool | Whether the scheduler recorded the task. The agent has not been told |
 | `reason` | string | Optional rejection reason |
 
 ### PreemptResponse fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `enqueued` | bool | Whether the preemption request was queued |
+| `enqueued` | bool | Whether the request was accepted. The Python reference scheduler answers `False` for a task it does not know; the others always answer `True`. The agent has not been told |
 
 ### ShutdownAgentResponse fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `ok` | bool | Whether the shutdown request was accepted |
+| `ok` | bool | Whether the request was accepted. The agent has not been told |
 
 ### ActivityEntry fields
 
@@ -93,7 +100,7 @@ The service exposes five RPCs:
 |-----------|------|-------------|
 | `agent_id` | string | Agent to schedule the task on |
 | `task_id` | string | Unique task identifier |
-| `priority` | int | Priority in range `-19..20` (higher = more important) |
+| `priority` | int | From -19, the most urgent, to 20, the least urgent. The default is 0. The reference services refuse a value outside this range |
 | `scope` | string | Resource scope descriptor for conflict detection |
 | `params` | bytes | Task parameters payload |
 | `content_type` | string | MIME type for `params` |
@@ -111,7 +118,7 @@ The service exposes five RPCs:
 
 **Response fields**
 
-- `enqueued` (bool): Whether the preemption request was queued.
+- `enqueued` (bool): Whether the request was accepted. The agent has not been told.
 
 ### `shutdown_agent` / `shutdownAgent`
 
@@ -126,7 +133,7 @@ The service exposes five RPCs:
 
 **Response fields**
 
-- `ok` (bool): Whether the shutdown request was accepted.
+- `ok` (bool): Whether the request was accepted. The agent has not been told.
 
 ### `poll_activity_buffer` / `pollActivityBuffer`
 
@@ -164,7 +171,7 @@ The service exposes five RPCs:
     response = scheduler.submit_task(
         agent_id="worker-1",
         task_id="task-123",
-        priority=5,
+        priority=-5,  # More urgent than the default, 0
         scope="global.resource",
         params=b'{"action": "process"}',
         content_type="application/json",
@@ -193,7 +200,7 @@ The service exposes five RPCs:
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { SchedulerClient } from '@sw4rm/js-sdk';
 
     const scheduler = new SchedulerClient({ address: 'localhost:50053' });
@@ -201,7 +208,7 @@ The service exposes five RPCs:
     const submit = await scheduler.submitTask({
       agent_id: 'worker-1',
       task_id: 'task-123',
-      priority: 5,
+      priority: -5, // More urgent than the default, 0
       scope: 'global.resource',
       params: new TextEncoder().encode(JSON.stringify({ action: 'process' })),
       content_type: 'application/json',
@@ -219,7 +226,7 @@ The service exposes five RPCs:
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::SchedulerClient;
     use std::time::Duration;
 
@@ -231,7 +238,7 @@ The service exposes five RPCs:
             .submit_task(
                 "task-123",
                 "worker-1",
-                5,
+                -5, // More urgent than the default, 0
                 br#"{"action":"process"}"#.to_vec(),
                 "application/json",
                 "global.resource",

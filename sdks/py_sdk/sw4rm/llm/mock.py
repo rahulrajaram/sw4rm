@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any, AsyncIterator, Callable, Optional
 
-from sw4rm.llm.client import LLMClient, LLMResponse
+from sw4rm.llm.client import _DEFAULT_MAX_TOKENS, LLMClient, LLMResponse
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +86,8 @@ class MockLLMClient(LLMClient):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> LLMResponse:
         """Return a mock response.
@@ -132,8 +132,8 @@ class MockLLMClient(LLMClient):
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
-        max_tokens: int = 4096,
-        temperature: float = 1.0,
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        temperature: Optional[float] = None,
         model: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """Stream a mock response.

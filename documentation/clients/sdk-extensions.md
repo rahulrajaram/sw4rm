@@ -1,7 +1,5 @@
 # 6.22. SDK Extensions Reference
 
-> **Version**: 0.6.0 | **Last updated**: 2026-03-24
-
 SDK extensions are developer-convenience features that go beyond the normative protocol specification. See [sdk_extensions.md](../protocol/sdk_extensions.md) for the canonical extension catalog.
 
 ## Summary
@@ -24,7 +22,7 @@ Each row links to the page that documents the feature in use.
 | Extended Envelope Fields | Python, JavaScript/TypeScript, Rust | envelope builders and proto adapters | [Message Types](../protocol/messages.md) |
 | Voting / Aggregation Analytics | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | voting helpers and aggregators | [Voting Strategies](../protocol/voting-strategies.md) |
 | Audit Proofs | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `audit` modules | [Audit Proofs](audit-proofs.md) |
-| Persistence Backends | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | JSON/file-backed stores and runtime persistence | [Persistence and recovery](../quickstart/persistence.md) |
+| Persistence Backends | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | JSON file stores. In Elixir and Common Lisp, nothing in the SDK uses the store on its own: your code saves and loads. The Elixir activity buffer, negotiation room, handoff and workflow helpers keep their state in memory only | [Persistence and recovery](../quickstart/persistence.md) |
 
 ## Notes
 

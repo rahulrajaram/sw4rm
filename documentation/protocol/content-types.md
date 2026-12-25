@@ -75,7 +75,7 @@ class ContentTypeRegistry:
 
 ### register(content_type, schema)
 
-```python
+```python title="Illustrative: from the SDK source"
 def register(self, content_type: str, schema: Optional[dict] = None) -> None:
     """Register a content type with an optional JSON schema.
 
@@ -113,7 +113,7 @@ registry.register("application/vnd.sw4rm.custom.log+json")
 
 ### get_schema(content_type)
 
-```python
+```python title="Illustrative: from the SDK source"
 def get_schema(self, content_type: str) -> Optional[dict]:
     """Retrieve the JSON schema for a content type.
 
@@ -127,7 +127,7 @@ def get_schema(self, content_type: str) -> Optional[dict]:
 
 Example:
 
-```python
+```python title="Fragment: needs registry"
 schema = registry.get_schema("application/vnd.sw4rm.scheduler.seed+json;v=1")
 if schema:
     print(f"Required fields: {schema.get('required', [])}")
@@ -176,7 +176,7 @@ assert registry.validate("application/json", b'{}')
 
 ### parse_content_type(ct)
 
-```python
+```python title="Illustrative: from the SDK source"
 def parse_content_type(self, ct: str) -> Tuple[str, Dict[str, str]]:
     """Parse a content type string into base type and parameters.
 
@@ -193,7 +193,7 @@ def parse_content_type(self, ct: str) -> Tuple[str, Dict[str, str]]:
 
 Example:
 
-```python
+```python title="Fragment: needs registry"
 base, params = registry.parse_content_type(
     "application/vnd.sw4rm.scheduler.seed+json;v=1;charset=utf-8"
 )
@@ -205,7 +205,7 @@ version = params.get("v")  # "1"
 
 ### get_intent(content_type)
 
-```python
+```python title="Illustrative: from the SDK source"
 def get_intent(self, content_type: str) -> Optional[str]:
     """Extract the SW4RM intent from a vendor content type.
 
@@ -223,7 +223,7 @@ def get_intent(self, content_type: str) -> Optional[str]:
 
 Example:
 
-```python
+```python title="Fragment: needs registry"
 # SW4RM vendor types
 intent = registry.get_intent("application/vnd.sw4rm.scheduler.seed+json;v=1")
 # intent = "scheduler.seed"
@@ -244,6 +244,8 @@ intent = registry.get_intent("application/json")
 ### get_default_registry()
 
 ```python
+from sw4rm.content_types import ContentTypeRegistry
+
 def get_default_registry() -> ContentTypeRegistry:
     """Get the global default content type registry.
 
@@ -264,6 +266,9 @@ registry.register("application/vnd.sw4rm.custom.type+json", {...})
 ### register_standard_types(registry)
 
 ```python
+from typing import Optional
+from sw4rm.content_types import ContentTypeRegistry
+
 def register_standard_types(registry: Optional[ContentTypeRegistry] = None) -> None:
     """Register all standard SW4RM content types with basic schemas.
 

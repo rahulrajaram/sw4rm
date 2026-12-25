@@ -111,15 +111,31 @@ pub fn new_uuid() -> String {
 /// Generate a stub HLC timestamp in the canonical format `HLC:<wall>:<logical>:<node>`.
 ///
 /// Per spec section 4, the HLC format combines wall-clock time (Unix microseconds),
-/// a logical counter (always 0 in this stub), and a node identifier (hostname).
-/// Full HLC implementations should increment the logical counter on concurrent
-/// events within the same microsecond.
+/// a logical counter, and a node identifier (hostname). This is a stub because it
+/// does not take the timestamps of received messages into account.
+///
+/// Each call gives a later timestamp than the one before in this process, even if
+/// the system clock goes back: the counter then goes up instead.
 pub fn now_hlc_stub() -> String {
-    let wall_us = chrono::Utc::now().timestamp_micros();
+    static LAST: std::sync::Mutex<(i64, u32)> = std::sync::Mutex::new((0, 0));
+    let (wall_us, counter) = {
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = tick(*last, chrono::Utc::now().timestamp_micros());
+        *last
+    };
     let node = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "unknown".to_string());
-    format!("HLC:{}:0:{}", wall_us, node)
+    format!("HLC:{}:{}:{}", wall_us, counter, node)
+}
+
+/// The next `(time, counter)` after `last`, at clock time `now`.
+fn tick(last: (i64, u32), now: i64) -> (i64, u32) {
+    if now > last.0 {
+        (now, 0)
+    } else {
+        (last.0, last.1 + 1)
+    }
 }
 
 pub fn make_idempotency_token(
@@ -352,7 +368,9 @@ mod tests {
         assert_eq!(parts1.len(), 4, "HLC format should have 4 colon-separated parts");
         assert_eq!(parts1[0], "HLC");
         assert!(parts1[1].parse::<i64>().is_ok(), "wall clock should be numeric");
-        assert_eq!(parts1[2], "0", "logical counter should be 0 in stub");
+        assert!(parts1[2].parse::<u32>().is_ok(), "logical counter should be numeric");
+        assert_eq!(tick((100, 3), 90), (100, 4), "the clock went back");
+        assert_eq!(tick((100, 3), 101), (101, 0));
         // wall clock of ts2 should be >= ts1
         let parts2: Vec<&str> = timestamp2.split(':').collect();
         assert!(parts2[1].parse::<i64>().unwrap() >= parts1[1].parse::<i64>().unwrap());

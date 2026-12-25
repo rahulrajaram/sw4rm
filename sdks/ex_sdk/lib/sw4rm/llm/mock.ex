@@ -46,7 +46,7 @@ defmodule Sw4rm.LLM.Mock do
           prompt: String.t(),
           system_prompt: String.t() | nil,
           max_tokens: pos_integer(),
-          temperature: float(),
+          temperature: float() | nil,
           model: String.t()
         }
 
@@ -213,7 +213,7 @@ defmodule Sw4rm.LLM.Mock do
         Enum.at(state.responses, rem(state.response_index, length(state.responses)))
 
       true ->
-        truncated = if byte_size(prompt) > 100, do: binary_part(prompt, 0, 100), else: prompt
+        truncated = String.slice(prompt, 0, 100)
         "Mock response to: #{truncated}"
     end
   end

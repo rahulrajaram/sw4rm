@@ -12,7 +12,7 @@ The SDK implements:
 - Comprehensive error condition hierarchy with restart support
 - Agent lifecycle state machine (INITIALIZING -> RUNNABLE -> SCHEDULED -> RUNNING -> COMPLETED/FAILED)
 - Activity buffer for tracking in-flight operations
-- Idempotency guarantees via token-based deduplication
+- Idempotency tokens. Your code has to detect duplicates
 - Worktree state management for isolated Git operations
 - Negotiation protocol support for multi-agent coordination
 - Policy-based access control and audit trails
@@ -320,7 +320,8 @@ See documentation/protocol/spec.md for the canonical protocol specification.")
    #:save-records
    #:load-records
    #:clear-records
-   #:list-namespaces)
+   #:list-namespaces
+   #:close-persistence)
 
   ;; Quorum policy (SW4-001), matching the runtime-neutral Python contract
   (:export
@@ -418,6 +419,30 @@ See documentation/protocol/spec.md for the canonical protocol specification.")
    #:open-stream
    #:ack-delivery
    #:close-stream)
+
+  ;; Local tracking and tool calls, as the examples use them
+  (:export
+   #:make-ack-manager
+   #:track-outgoing
+   #:update-ack
+   #:get-unacked
+   #:ack-manager-get
+   #:ack-record-stage
+   #:terminal-ack-stage-p
+   #:activity-buffer
+   #:upsert-activity
+   #:current-size
+   #:is-full-p
+   #:list-buffer-activities
+   #:reconcile
+   #:activity-entry-task-id
+   #:activity-entry-branch
+   #:connector-client
+   #:register-provider
+   #:tool-client
+   #:call-tool
+   #:stream-tool-call
+   #:cancel-tool-call)
 
   (:export #:scheduler-client #:shutdown-agent #:workflow-client #:start-workflow)
 

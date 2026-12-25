@@ -26,7 +26,7 @@ use crate::proto::sw4rm::workflow::{
 };
 use dashmap::DashMap;
 use prost_types::Timestamp;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
@@ -39,6 +39,44 @@ fn current_timestamp() -> Timestamp {
     Timestamp {
         seconds: now.as_secs() as i64,
         nanos: now.subsec_nanos() as i32,
+    }
+}
+
+/// A cycle in the dependency graph, as the IDs of its nodes, or `None`.
+///
+/// It repeatedly removes the nodes without dependencies. Workflows can be deep, so it
+/// does not recurse.
+fn find_cycle(mut graph: HashMap<&str, &[String]>) -> Option<Vec<String>> {
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut open: HashMap<&str, usize> = HashMap::new();
+    for (id, dependencies) in &graph {
+        open.insert(id, dependencies.len());
+        for dependency in *dependencies {
+            dependents.entry(dependency).or_default().push(id);
+        }
+    }
+    let mut free: Vec<&str> = open.iter().filter(|e| *e.1 == 0).map(|e| *e.0).collect();
+    while let Some(id) = free.pop() {
+        graph.remove(id);
+        for dependent in dependents.remove(id).unwrap_or_default() {
+            let count = open.get_mut(dependent)?;
+            *count -= 1;
+            if *count == 0 {
+                free.push(dependent);
+            }
+        }
+    }
+    // Every node that is left depends on another one that is left.
+    let mut path: Vec<&str> = vec![graph.keys().next()?];
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    loop {
+        let last = path[path.len() - 1];
+        if let Some(start) = seen.insert(last, path.len() - 1) {
+            return Some(path[start..].iter().map(|id| id.to_string()).collect());
+        }
+        let dependencies = graph.get(last)?.iter();
+        let next = dependencies.map(String::as_str).find(|id| graph.contains_key(id))?;
+        path.push(next);
     }
 }
 
@@ -75,53 +113,29 @@ impl WorkflowServiceImpl {
         WorkflowServiceServer::new(self)
     }
 
-    /// Validate that the workflow DAG has no cycles.
+    /// Validate that the workflow DAG has no cycles (spec 17.7).
     fn validate_dag(&self, definition: &WorkflowDefinition) -> Result<(), String> {
-        let mut visited = HashSet::new();
-        let mut rec_stack = HashSet::new();
-
-        fn has_cycle(
-            node_id: &str,
-            nodes: &std::collections::HashMap<String, crate::proto::sw4rm::workflow::WorkflowNode>,
-            visited: &mut HashSet<String>,
-            rec_stack: &mut HashSet<String>,
-        ) -> bool {
-            visited.insert(node_id.to_string());
-            rec_stack.insert(node_id.to_string());
-
-            if let Some(node) = nodes.get(node_id) {
-                for dep in &node.dependencies {
-                    if !visited.contains(dep) {
-                        if has_cycle(dep, nodes, visited, rec_stack) {
-                            return true;
-                        }
-                    } else if rec_stack.contains(dep) {
-                        return true;
-                    }
-                }
-            }
-
-            rec_stack.remove(node_id);
-            false
+        let nodes = definition.nodes.iter();
+        let graph = nodes.map(|(id, node)| (id.as_str(), node.dependencies.as_slice()));
+        match find_cycle(graph.collect()) {
+            Some(cycle) => Err(format!("workflow_cycle_detected: {}", cycle.join(" -> "))),
+            None => Ok(()),
         }
-
-        for node_id in definition.nodes.keys() {
-            if !visited.contains(node_id) {
-                if has_cycle(node_id, &definition.nodes, &mut visited, &mut rec_stack) {
-                    return Err(format!(
-                        "Cycle detected in workflow starting from node '{}'",
-                        node_id
-                    ));
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Validate that all dependencies reference existing nodes.
     fn validate_dependencies(&self, definition: &WorkflowDefinition) -> Result<(), String> {
         let node_ids: HashSet<_> = definition.nodes.keys().collect();
+
+        // `nodes` is a map of node_id to node.
+        for (key, node) in &definition.nodes {
+            if !node.node_id.is_empty() && node.node_id != *key {
+                return Err(format!(
+                    "Node {:?} is listed under the key {:?}",
+                    node.node_id, key
+                ));
+            }
+        }
 
         for (node_id, node) in &definition.nodes {
             for dep in &node.dependencies {
@@ -224,7 +238,7 @@ impl WorkflowService for WorkflowServiceImpl {
         let node_count = def.nodes.len();
         self.definitions.insert(workflow_id.clone(), def);
 
-        info!("Workflow created: {} with {} nodes", workflow_id, node_count);
+        info!("Workflow created: {:?} with {} nodes", workflow_id, node_count);
 
         Ok(Response::new(CreateWorkflowResponse {
             workflow_id,
@@ -299,7 +313,7 @@ impl WorkflowService for WorkflowServiceImpl {
 
         self.instances.insert(workflow_id.clone(), state.clone());
 
-        info!("Workflow started: {}", workflow_id);
+        info!("Workflow started: {:?}", workflow_id);
 
         Ok(Response::new(StartWorkflowResponse {
             workflow_id,
@@ -318,7 +332,7 @@ impl WorkflowService for WorkflowServiceImpl {
 
         match self.instances.get(&workflow_id) {
             Some(state) => {
-                debug!("GetWorkflowState: {}", workflow_id);
+                debug!("GetWorkflowState: {:?}", workflow_id);
                 Ok(Response::new(GetWorkflowStateResponse {
                     state: Some(state.clone()),
                     success: true,
@@ -389,6 +403,22 @@ impl WorkflowService for WorkflowServiceImpl {
             }));
         }
 
+        // A node cannot be done before the nodes that it depends on.
+        let dependencies = definition.nodes.get(&node_id);
+        let mut dependencies = dependencies.iter().flat_map(|node| &node.dependencies);
+        let missing = dependencies.find(|id| {
+            let state = state.node_states.get(*id);
+            !state.is_some_and(|state| state.status == NodeStatus::Completed as i32)
+        });
+        if let Some(missing) = missing {
+            return Ok(Response::new(ResumeWorkflowResponse {
+                workflow_id,
+                state: Some(state.clone()),
+                success: false,
+                error: format!("Node {node_id:?} depends on {missing:?}, which is not completed"),
+            }));
+        }
+
         // Update the node to COMPLETED
         if let Some(node_state) = state.node_states.get_mut(&node_id) {
             node_state.status = NodeStatus::Completed as i32;
@@ -437,7 +467,7 @@ impl WorkflowService for WorkflowServiceImpl {
             state.completed_at = Some(current_timestamp());
         }
 
-        info!("Workflow resumed: {}, node {} completed", workflow_id, node_id);
+        info!("Workflow resumed: {:?}, node {:?} completed", workflow_id, node_id);
 
         Ok(Response::new(ResumeWorkflowResponse {
             workflow_id,
@@ -507,5 +537,66 @@ mod tests {
         assert!(state.completed_at.is_none());
         let state = complete(&service, "c").await;
         assert!(state.completed_at.is_some());
+    }
+
+    async fn create(service: &WorkflowServiceImpl, nodes: HashMap<String, WorkflowNode>) -> String {
+        let definition = WorkflowDefinition {
+            workflow_id: "w".into(),
+            nodes,
+            ..Default::default()
+        };
+        let request = CreateWorkflowRequest {
+            definition: Some(definition),
+        };
+        let answer = service.create_workflow(Request::new(request)).await;
+        answer.unwrap().into_inner().error
+    }
+
+    #[tokio::test]
+    async fn a_cycle_is_refused_with_its_nodes() {
+        let service = WorkflowServiceImpl::new();
+        let nodes = [node("a", &[]), node("b", &["a", "c"]), node("c", &["b"]), node("d", &["c"])];
+        let error = create(&service, nodes.into()).await;
+        assert!(error.starts_with("workflow_cycle_detected: "), "{error}");
+        assert!(["b -> c -> b", "c -> b -> c"].iter().any(|cycle| error.ends_with(cycle)), "{error}");
+        let error = create(&service, [node("self", &["self"])].into()).await;
+        assert_eq!(error, "workflow_cycle_detected: self -> self");
+    }
+
+    #[tokio::test]
+    async fn a_very_deep_workflow_is_checked() {
+        let service = WorkflowServiceImpl::new();
+        let chain = |first: &[&str]| -> HashMap<String, WorkflowNode> {
+            let link = |i: u32| match i {
+                0 => node("0", first),
+                _ => node(&i.to_string(), &[&(i - 1).to_string()]),
+            };
+            (0..100_000).map(link).collect()
+        };
+        assert_eq!(create(&service, chain(&[])).await, "");
+        let error = create(&service, chain(&["99999"])).await;
+        assert!(error.starts_with("workflow_cycle_detected"));
+    }
+
+    #[tokio::test]
+    async fn a_node_waits_for_its_dependencies() {
+        let service = WorkflowServiceImpl::new();
+        let created = create(&service, [node("a", &[]), node("b", &["a"])].into()).await;
+        assert_eq!(created, "");
+        let start = StartWorkflowRequest {
+            workflow_id: "w".into(),
+            ..Default::default()
+        };
+        service.start_workflow(Request::new(start)).await.unwrap();
+        let resume = ResumeWorkflowRequest {
+            workflow_id: "w".into(),
+            node_id: "b".into(),
+            ..Default::default()
+        };
+        let answer = service.resume_workflow(Request::new(resume)).await;
+        let answer = answer.unwrap().into_inner();
+        assert!(!answer.success && answer.error.contains("\"a\""), "{}", answer.error);
+        complete(&service, "a").await;
+        complete(&service, "b").await;
     }
 }

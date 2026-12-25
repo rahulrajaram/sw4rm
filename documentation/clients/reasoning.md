@@ -1,5 +1,11 @@
 # 6.8. Reasoning Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Reasoning Client talks to the `sw4rm.reasoning.ReasoningProxy` service. Use it to:
 
 - Check whether two task scopes can safely execute in parallel.
@@ -98,7 +104,7 @@ API adds that method.
 ## 6.8.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a ReasoningProxy server, which you supply"
     import grpc
     from sw4rm.clients import ReasoningClient
 
@@ -132,7 +138,7 @@ API adds that method.
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { ReasoningClient } from '@sw4rm/js-sdk';
 
     const client = new ReasoningClient({
@@ -156,7 +162,7 @@ API adds that method.
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::ReasoningClient;
 
     #[tokio::main]

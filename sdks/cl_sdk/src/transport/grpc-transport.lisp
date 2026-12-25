@@ -36,33 +36,59 @@
     :documentation "NIL after destroy-grpc-channel."))
   (:documentation "High-level wrapper around a gRPC channel + completion queue."))
 
-(defun %normalize-grpc-target (target)
-  "Normalize TARGET for libgrpc. Accepts bare host:port or http(s) URLs."
-  (cond
-    ((and (>= (length target) 7)
-          (string-equal target "http://" :end1 7 :end2 7))
-     (subseq target 7))
-    ((and (>= (length target) 8)
-          (string-equal target "https://" :end1 8 :end2 8))
-     (subseq target 8))
-    (t target)))
+(defun %normalize-grpc-target (target &optional tls)
+  "Return the address TARGET in the form that libgrpc takes.
+
+HOST:PORT, http://HOST:PORT and, with TLS, https://HOST:PORT are accepted, as are
+the libgrpc forms that start with dns:, ipv4:, ipv6: or unix:. Signals
+VALIDATION-ERROR for anything else, so that a TLS address is never used without
+TLS and a mistake is not reported as a server that is down."
+  (flet ((refuse (constraint)
+           (error 'validation-error
+                  :message (format nil "Invalid server address ~S" target)
+                  :field "address" :constraint constraint))
+         (prefix-p (prefix)
+           (let ((end (length prefix)))
+             (and (>= (length target) end) (string-equal prefix target :end2 end)))))
+    (unless (stringp target)
+      (refuse "must be a string such as \"127.0.0.1:50051\""))
+    (let ((address (cond ((prefix-p "https://")
+                          (unless tls
+                            (refuse "https:// needs a TLS channel: (make-grpc-channel address :tls t)"))
+                          (string-right-trim "/" (subseq target 8)))
+                         ((prefix-p "http://")
+                          (when tls
+                            (refuse "http:// means no TLS, but the :tls option is set"))
+                          (string-right-trim "/" (subseq target 7)))
+                         (t target))))
+      (cond ((and (eq address target)
+                  (some #'prefix-p '("dns:" "ipv4:" "ipv6:" "unix:")))
+             target)
+            ((cl-ppcre:register-groups-bind ((#'parse-integer port))
+                 ("^(?:\\[[0-9A-Fa-f:.%\\w]+\\]|[^\\[\\]:/\\s]+):(\\d{1,5})$" address)
+               (<= 1 port 65535))
+             address)
+            (t (refuse "must be HOST:PORT, with an optional http:// or https://"))))))
 
 (defun make-grpc-channel (target &key tls)
   "Create a gRPC channel to TARGET (e.g. \"localhost:50051\").
 Initialises the gRPC library if needed.
 
-Pass :tls with root-certificate contents, a path string, or T for defaults.
+Pass :tls T to use TLS with the default root certificates of libgrpc, or a file
+or PEM text with the root certificates to trust. Client certificates are not
+supported.
 Construction is ownership-safe: if completion-queue creation or the wrapper
 instance signals, the already-created native channel, credentials, and queue
 are released, and the library initialization is undone, before the condition
 propagates."
-  (ensure-grpc-available)
-  (grpc-init)
-  (let ((channel nil) (credentials nil) (cq nil) (wrapper nil))
+  (let ((address (%normalize-grpc-target target tls))
+        (channel nil) (credentials nil) (cq nil) (wrapper nil))
+    (ensure-grpc-available)
+    (grpc-init)
     (unwind-protect
          (progn
            (multiple-value-setq (channel credentials)
-             (grpc-channel-create (%normalize-grpc-target target) :tls tls))
+             (grpc-channel-create address :tls tls))
            (setf cq (grpc-cq-create))
            (setf wrapper (make-instance 'grpc-channel
                                         :raw-channel channel
@@ -110,12 +136,13 @@ propagates."
 (defun %release-grpc-call-resource (resource)
   (let ((channel (grpc-call-resource-channel resource))
         (call (grpc-call-resource-pointer resource)))
-    (bordeaux-threads:with-lock-held ((grpc-channel-lock channel))
-      (setf (grpc-channel-calls channel) (delete resource (grpc-channel-calls channel)))
-      (%grpc-call-cancel call (cffi:null-pointer))
-      (%grpc-call-unref call))
-    (grpc-cq-destroy (grpc-call-resource-queue resource))
-    (grpc-shutdown)))
+    (%without-interrupts
+      (bordeaux-threads:with-lock-held ((grpc-channel-lock channel))
+        (setf (grpc-channel-calls channel) (delete resource (grpc-channel-calls channel)))
+        (%grpc-call-cancel call (cffi:null-pointer))
+        (%grpc-call-unref call))
+      (grpc-cq-destroy (grpc-call-resource-queue resource))
+      (grpc-shutdown))))
 
 (defun destroy-grpc-channel (channel)
   "Close the channel and cancel active calls. Their workers own final cleanup."
@@ -183,13 +210,33 @@ Does nothing for OK (0)."
 ;;;  Synchronous unary RPC
 ;;; -----------------------------------------------------------------------
 
+(defvar *call-budget* nil
+  "NIL, or a list whose head is the internal real time by which a call and all its
+retries must end. The first attempt sets it.")
+
+(defun %remaining-ms (deadline)
+  (floor (* 1000 (- deadline (get-internal-real-time))) internal-time-units-per-second))
+
+(defun %attempt-deadline-ms (deadline-ms)
+  "Return the time that this attempt has, in milliseconds."
+  (unless (typep deadline-ms '(real (0)))
+    (error 'validation-error :message "Invalid call timeout" :field "timeout-ms"
+                             :constraint "must be a positive number of milliseconds"))
+  (let ((deadline-ms (ceiling deadline-ms)))
+    (cond ((null *call-budget*) deadline-ms)
+          ((first *call-budget*) (max 1 (%remaining-ms (first *call-budget*))))
+          (t (setf (first *call-budget*)
+                   (+ (get-internal-real-time)
+                      (ceiling (* deadline-ms internal-time-units-per-second) 1000)))
+             deadline-ms))))
+
 (defun grpc-unary-call (channel method request-bytes &key (deadline-ms 30000) metadata)
   "Execute a synchronous unary gRPC call.
 
 CHANNEL: grpc-channel instance
 METHOD: full gRPC method path (e.g. \"/sw4rm.router.RouterService/SendMessage\")
 REQUEST-BYTES: octet vector of the encoded request protobuf
-DEADLINE-MS: timeout in milliseconds (default 30000)
+DEADLINE-MS: timeout in milliseconds, a positive number (default 30000)
 METADATA: alist of string keys and string or octet-vector values
 
 Returns: response octet vector.
@@ -202,7 +249,7 @@ Signals: rpc-timeout, rpc-unavailable, or rpc-error on failure."
             :details "Call ensure-connected before invoking RPC"))
     ((not (typep channel 'grpc-channel))
      (error 'rpc-error
-            :message "gRPC transport backend unavailable"
+            :message "libgrpc is not loaded, so no call can be made. Install the gRPC C core 1.50 or newer and restart Lisp"
             :status-code "UNIMPLEMENTED"
             :details method))
     ((not (grpc-channel-alive-p channel))
@@ -210,7 +257,7 @@ Signals: rpc-timeout, rpc-unavailable, or rpc-error on failure."
             :message "Channel is not alive"
             :status-code "UNAVAILABLE"
             :details "destroy-grpc-channel was already called")))
-  (let ((resource (%make-grpc-call-resource channel method deadline-ms)))
+  (let ((resource (%make-grpc-call-resource channel method (%attempt-deadline-ms deadline-ms))))
     (unwind-protect
          (multiple-value-bind (response-bytes status-code details)
              (%grpc-unary-call-raw (grpc-call-resource-pointer resource)
@@ -330,7 +377,7 @@ METADATA is an alist; DEADLINE-MS zero means no deadline."
                      (%run-grpc-batch call cq ops 1)
                      (signal-grpc-status
                       (cffi:mem-ref status :int32) method
-                      (babel:octets-to-string (grpc-slice-to-bytes details) :encoding :utf-8)))
+                      (babel:octets-to-string (grpc-slice-to-bytes details) :encoding :utf-8 :errorp nil)))
                 (grpc-byte-buffer-destroy (cffi:mem-ref message :pointer))
                 (%grpc-slice-unref (cffi:mem-ref details '(:struct grpc-slice)))
                 (%grpc-metadata-array-destroy initial)

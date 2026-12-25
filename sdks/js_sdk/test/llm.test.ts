@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
 import {
   TokenBucket,
@@ -251,6 +252,7 @@ describe('createLlmClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -297,28 +299,18 @@ describe('createLlmClient', () => {
 
   it('groq factory throws without API key', () => {
     delete process.env['GROQ_API_KEY'];
-    const origLoad = GroqClient.loadKeyFile;
-    GroqClient.loadKeyFile = () => null;
-    try {
-      expect(() => createLlmClient({ clientType: 'groq' })).toThrow(
-        LlmAuthenticationError,
-      );
-    } finally {
-      GroqClient.loadKeyFile = origLoad;
-    }
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
+    expect(() => createLlmClient({ clientType: 'groq' })).toThrow(
+      LlmAuthenticationError,
+    );
   });
 
   it('anthropic factory throws without API key', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    const origLoad = AnthropicClient.loadKeyFile;
-    AnthropicClient.loadKeyFile = () => null;
-    try {
-      expect(() => createLlmClient({ clientType: 'anthropic' })).toThrow(
-        LlmAuthenticationError,
-      );
-    } finally {
-      AnthropicClient.loadKeyFile = origLoad;
-    }
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
+    expect(() => createLlmClient({ clientType: 'anthropic' })).toThrow(
+      LlmAuthenticationError,
+    );
   });
 });
 
@@ -331,6 +323,7 @@ describe('GroqClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -353,20 +346,14 @@ describe('GroqClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['GROQ_API_KEY'];
-    // Mock loadKeyFile to return null (no ~/.groq file)
-    const origLoad = GroqClient.loadKeyFile;
-    GroqClient.loadKeyFile = () => null;
-    try {
-      expect(() => new GroqClient()).toThrow(LlmAuthenticationError);
-      expect(() => new GroqClient()).toThrow(/No Groq API key/);
-    } finally {
-      GroqClient.loadKeyFile = origLoad;
-    }
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
+    expect(() => new GroqClient()).toThrow(LlmAuthenticationError);
+    expect(() => new GroqClient()).toThrow(/No Groq API key/);
   });
 
   it('uses default model when none specified', () => {
     const client = new GroqClient({ apiKey: 'key' });
-    expect(client.defaultModel).toBe('llama-3.3-70b-versatile');
+    expect(client.defaultModel).toBe('openai/gpt-oss-120b');
   });
 
   it('respects GROQ_DEFAULT_MODEL env var', () => {
@@ -402,6 +389,7 @@ describe('AnthropicClient', () => {
 
   afterEach(() => {
     process.env = { ...originalEnv };
+    vi.restoreAllMocks();
     resetGlobalRateLimiter();
   });
 
@@ -424,19 +412,14 @@ describe('AnthropicClient', () => {
 
   it('throws LlmAuthenticationError when no key is available', () => {
     delete process.env['ANTHROPIC_API_KEY'];
-    const origLoad = AnthropicClient.loadKeyFile;
-    AnthropicClient.loadKeyFile = () => null;
-    try {
-      expect(() => new AnthropicClient()).toThrow(LlmAuthenticationError);
-      expect(() => new AnthropicClient()).toThrow(/No Anthropic API key/);
-    } finally {
-      AnthropicClient.loadKeyFile = origLoad;
-    }
+    vi.spyOn(os, 'homedir').mockReturnValue('/nonexistent'); // No key file there.
+    expect(() => new AnthropicClient()).toThrow(LlmAuthenticationError);
+    expect(() => new AnthropicClient()).toThrow(/No Anthropic API key/);
   });
 
   it('uses default model when none specified', () => {
     const client = new AnthropicClient({ apiKey: 'key' });
-    expect(client.defaultModel).toBe('claude-sonnet-4-20250514');
+    expect(client.defaultModel).toBe('claude-sonnet-5-6');
   });
 
   it('respects ANTHROPIC_DEFAULT_MODEL env var', () => {

@@ -9,53 +9,38 @@ permissions:
   contents: read
 
 jobs:
-  build-and-publish:
+  verify:
+    uses: ./.github/workflows/verify-sdk.yml
+    with:
+      sdk: ex
+      tests: true
+
+  publish:
+    needs: verify
     runs-on: ubuntu-latest
     environment: production
-    defaults:
-      run:
-        working-directory: sdks/ex_sdk
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: Extract version from tag
-        id: vars
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          VERSION="${TAG#ex-v}"
-          echo "tag_version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check the tag against every version carrier
+        run: python3 scripts/release_contract.py --tag "$GITHUB_REF_NAME"
 
-      - name: Setup Erlang/Elixir
-        uses: erlef/setup-beam@v1
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124  # v1
         with:
           otp-version: "26"
           elixir-version: "1.16"
 
-      - name: Install Hex and Rebar
+      - name: Install dependencies
+        working-directory: sdks/ex_sdk
         run: |
           mix local.hex --force
           mix local.rebar --force
-
-      - name: Install dependencies
-        run: mix deps.get
-
-      - name: Verify version matches mix.exs
-        shell: bash
-        run: |
-          FILE_VERSION=$(grep -m1 '@version "' mix.exs | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Tag version: ${{ steps.vars.outputs.tag_version }}"
-          echo "File version: $FILE_VERSION"
-          if [ "$FILE_VERSION" != "${{ steps.vars.outputs.tag_version }}" ]; then
-            echo "Version mismatch: tag ${{ steps.vars.outputs.tag_version }} vs mix.exs $FILE_VERSION" >&2
-            exit 1
-          fi
-
-      - name: Run tests
-        run: mix test
+          mix deps.get
 
       - name: Publish to Hex.pm
+        working-directory: sdks/ex_sdk
         env:
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
         run: mix hex.publish --yes

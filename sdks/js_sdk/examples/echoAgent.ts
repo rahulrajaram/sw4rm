@@ -34,6 +34,7 @@ import {
   MessageType,
   AckStage,
   ACKLifecycleManager,
+  createResilientIncomingStream,
 } from '../src/index.js';
 import type { AgentDescriptor } from '../src/clients/registry.js';
 import type { StreamItem } from '../src/clients/router.js';
@@ -68,6 +69,16 @@ function parseCliArgs(): CliArgs {
     routerAddr: values.router as string,
     registryAddr: values.registry as string,
   };
+}
+
+/** Whether a JSON payload names another agent in `to`: the router sends every message to every agent. */
+function isForAnother(payload: Uint8Array | undefined, agentId: string): boolean {
+  try {
+    const { to } = JSON.parse(Buffer.from(payload ?? []).toString());
+    return typeof to === 'string' && to !== agentId;
+  } catch {
+    return false; // Not JSON, so it names nobody.
+  }
 }
 
 /**
@@ -109,7 +120,8 @@ async function main(): Promise<number> {
       return 1;
     }
   } catch (err) {
-    console.error('[Register] Failed to register agent:', err);
+    console.error(`[Register] No registry at ${args.registryAddr}: ${(err as Error).message}`);
+    console.error('[Register] Start the services first; see reference-services/README.md');
     return 1;
   }
 
@@ -139,13 +151,19 @@ async function main(): Promise<number> {
   console.log(`[Stream] Starting message stream for agent ${args.agentId}...`);
 
   try {
-    const stream = router.streamIncoming(args.agentId);
+    const stream = createResilientIncomingStream(router, args.agentId);
 
     stream.on('data', async (item: StreamItem) => {
       if (stopRequested) return;
 
       const msg = item.msg;
       const messageId = msg.message_id;
+      const acknowledge = () => router.ackStreamItem(args.agentId, item)
+        .catch((err) => console.error(`[Ack] Will be delivered again: ${err.message}`));
+      if (isForAnother(msg.payload, args.agentId)) {
+        await acknowledge();
+        return;
+      }
       const messageType = msg.message_type;
       const payloadLen = msg.payload?.length ?? 0;
 
@@ -167,36 +185,24 @@ async function main(): Promise<number> {
         try {
           const sendResult = await router.sendMessage(echoEnvelope);
           console.log(`[Echo] accepted=${sendResult.accepted} reason=${sendResult.reason ?? 'none'}`);
+          if (!sendResult.accepted) throw new Error(`refused: ${sendResult.reason}`);
 
           // Mark original message as fulfilled after successful echo
           ackManager.mark(messageId, AckStage.FULFILLED, 'echo_sent');
         } catch (err) {
           console.error('[Echo] Send failed:', err);
           ackManager.mark(messageId, AckStage.FAILED, 'echo_send_failed');
+          return; // Not acknowledged, so the router delivers it again.
         }
       } else {
         // Non-DATA messages are acknowledged but not echoed
         ackManager.mark(messageId, AckStage.READ, 'non_data_message');
       }
+      await acknowledge();
     });
 
-    stream.on('error', (err: Error) => {
-      console.error('[Stream] Error:', err.message);
-      if (!stopRequested) {
-        console.log('[Stream] Attempting reconnection in 5 seconds...');
-        setTimeout(() => {
-          if (!stopRequested) {
-            main(); // Simple restart logic
-          }
-        }, 5000);
-      }
-    });
-
-    stream.on('end', () => {
-      console.log('[Stream] Stream ended');
-      if (!stopRequested) {
-        shutdown();
-      }
+    stream.on('reconnecting', (_delay: number, err?: Error) => {
+      console.error(`[Stream] Reconnecting to ${args.routerAddr}: ${err?.message ?? 'stream ended'}`);
     });
 
     // Keep the process running
@@ -212,7 +218,7 @@ async function main(): Promise<number> {
 }
 
 // Entry point
-main().catch((err) => {
+main().then((code) => process.exit(code)).catch((err) => {
   console.error('[Fatal] Unhandled error:', err);
   process.exit(1);
 });

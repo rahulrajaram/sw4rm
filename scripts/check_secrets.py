@@ -6,10 +6,14 @@ Low-noise defaults:
 - Use TruffleHog detectors with --only-verified (no regex/entropy flood)
 - Respect exclude paths file and allowlist if present
 - Skip large files and likely-binary/non-source files
+
+Known gaps: Markdown is not scanned, and only secrets that TruffleHog can verify
+with their provider are reported.
 """
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,10 +91,6 @@ def copy_staged_file_content(file_path: str, temp_dir: Path) -> bool:
 
 def run_trufflehog(scan_dir: Path, allowlist_path: Path | None = None) -> List[Dict]:
     """Run TruffleHog scan and return findings."""
-    if not subprocess.run(["which", "trufflehog"], capture_output=True).returncode == 0:
-        print("[pre-commit] ⚠️  TruffleHog not found, skipping secret scan")
-        return []
-    
     cmd = [
         "trufflehog",
         "--json",
@@ -127,6 +127,11 @@ def run_trufflehog(scan_dir: Path, allowlist_path: Path | None = None) -> List[D
 
 def check_secrets() -> int:
     """Main secret checking function."""
+    if shutil.which("trufflehog") is None:
+        print("[pre-commit] NOT SCANNED for secrets: TruffleHog is not installed. "
+              "The pull request workflow still scans.")
+        return 0
+
     print("[pre-commit] Running TruffleHog secret scan...")
     
     # Get staged files
@@ -170,7 +175,6 @@ def check_secrets() -> int:
             print("\n[pre-commit] Please review and either:")
             print("             1. Remove the secrets from your code")
             print("             2. Add them to .trufflehog_allow.json if they're false positives")
-            print("             3. Use 'git commit --no-verify' to bypass this check")
             return 1
         else:
             print("[pre-commit] ✅ TruffleHog scan passed - no secrets detected")

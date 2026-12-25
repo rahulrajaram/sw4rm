@@ -1,5 +1,11 @@
 # 6.18. Worktree Client
 
+> **No server included.** The repository has no reference server for this
+> service, and none of the start scripts or Compose stacks runs one. You supply it:
+> implement the service from [the proto](../reference/protobuf.md) with your
+> language's gRPC tools, and give the client its address. Without one, every call
+> fails with `UNAVAILABLE` or `UNIMPLEMENTED`.
+
 The Worktree Client talks to the `sw4rm.worktree.WorktreeService` service. Use it to:
 
 - Bind agents to repository worktrees for file system access.
@@ -7,13 +13,17 @@ The Worktree Client talks to the `sw4rm.worktree.WorktreeService` service. Use i
 - Approve or reject pending switch requests.
 - Query current binding state and unbind when work is complete.
 
+A binding is only a record. It creates no Git worktree, checks nothing out, and does
+not stop an agent from using other files. Your server has to do that.
+
 Worktree bindings follow a simple state machine:
 
 - `UNBOUND` -> `BOUND_HOME` via `bind`.
 - `BOUND_HOME` -> `SWITCH_PENDING` via `request_switch`.
 - `SWITCH_PENDING` -> `BOUND_NON_HOME` via `approve_switch`.
 - `SWITCH_PENDING` -> `BOUND_HOME` via `reject_switch`.
-- `BOUND_NON_HOME` -> `BOUND_HOME` when the approval expires or is revoked.
+- `BOUND_NON_HOME` -> `BOUND_HOME` when the approval expires or is revoked. The service has no
+  RPC for a revoke; see [known deviations](../release-status.md#known-deviations).
 - `UNBOUND` -> `BIND_FAILED` when a bind fails. Retry with `bind`, or clear the
   error with `unbind`.
 - `BOUND_HOME`, `BOUND_NON_HOME` or `BIND_FAILED` -> `UNBOUND` via `unbind`.
@@ -221,14 +231,16 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
 ## 6.18.4. Usage Examples
 
 === "Python"
-    ```python
+    ```python title="Illustrative: needs a Worktree server, which you supply"
     import grpc
     from sw4rm.clients import WorktreeClient
 
     channel = grpc.insecure_channel("localhost:50055")
     client = WorktreeClient(channel)
 
-    client.bind(agent_id="dev-agent-1", repo_id="repo-main", worktree_id="wt-feature-123")
+    answer = client.bind(agent_id="dev-agent-1", repo_id="repo-main", worktree_id="wt-feature-123")
+    if not answer.ok:
+        raise SystemExit(f"Refused: {answer.reason}")
     status = client.status(agent_id="dev-agent-1")
     print(status.state, status.worktree_id)
 
@@ -246,12 +258,13 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
     ```
 
 === "JavaScript/TypeScript"
-    ```ts
+    ```ts title="Illustrative: only the Python samples are run in CI"
     import { WorktreeClient } from '@sw4rm/js-sdk';
 
     const client = new WorktreeClient({ address: 'localhost:50055' });
 
-    await client.bind('dev-agent-1', 'repo-main', 'wt-feature-123');
+    const answer = await client.bind('dev-agent-1', 'repo-main', 'wt-feature-123');
+    if (!answer.ok) throw new Error(`Refused: ${answer.reason}`);
     const status = await client.status('dev-agent-1');
     console.log(status.state, status.worktree_id);
 
@@ -261,7 +274,7 @@ The default policy allows all binds, unbinds, and switches. Provide a custom
     ```
 
 === "Rust"
-    ```rust
+    ```rust title="Illustrative: only the Python samples are run in CI"
     use sw4rm_sdk::clients::worktree::WorktreeClient;
 
     let mut client = WorktreeClient::new("http://localhost:50055").await?;

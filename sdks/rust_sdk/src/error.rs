@@ -10,7 +10,7 @@ pub enum Error {
     Transport(#[from] tonic::transport::Error),
 
     #[error("gRPC status error: {0}")]
-    Status(#[from] tonic::Status),
+    Status(tonic::Status),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -51,6 +51,12 @@ pub enum Error {
     #[error("Internal error: {0}")]
     Internal(String),
 
+    #[error("Message of {size} bytes is over the limit of {limit} bytes")]
+    OversizePayload { size: usize, limit: usize },
+
+    #[error("Unsupported message type: {0}")]
+    UnsupportedMessageType(i32),
+
     #[error("Buffer full: {current}/{max} items")]
     BufferFull { current: usize, max: usize },
 
@@ -68,4 +74,18 @@ pub enum Error {
 
     #[error("Agent {agent_id} preempted: {reason}")]
     Preemption { agent_id: String, reason: String },
+}
+
+/// An ended time limit becomes [`Error::Timeout`]. Everything else stays a
+/// [`Error::Status`].
+impl From<tonic::Status> for Error {
+    fn from(status: tonic::Status) -> Self {
+        // tonic reports its own time limit as a cancellation.
+        let ended_here =
+            status.code() == tonic::Code::Cancelled && status.message() == "Timeout expired";
+        if ended_here || status.code() == tonic::Code::DeadlineExceeded {
+            return Self::Timeout(format!("no answer in time: {}", status.message()));
+        }
+        Self::Status(status)
+    }
 }

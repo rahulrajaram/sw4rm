@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AnthropicClient } from '../src/llm/anthropic.js';
 import { GroqClient } from '../src/llm/groq.js';
 import { LlmError, LlmRateLimitError, LlmTimeoutError } from '../src/llm/client.js';
-import { resetGlobalRateLimiter } from '../src/llm/rateLimiter.js';
+import { getGlobalRateLimiter, resetGlobalRateLimiter } from '../src/llm/rateLimiter.js';
 
 const providers = [
   {
@@ -73,8 +73,8 @@ describe.each(providers)('$name HTTP behaviour', ({ create, chunk, end, reply })
     expect(await collect()).toEqual(['a', 'b']);
   });
 
-  it('keeps the last chunk when the stream ends without a newline', async () => {
-    const text = `data: ${JSON.stringify(chunk('a'))}\n\ndata: ${JSON.stringify(chunk('\u00e9'))}`;
+  it('reads characters split across parts, and an end marker without a newline', async () => {
+    const text = `data: ${JSON.stringify(chunk('a'))}\n\ndata: ${JSON.stringify(chunk('\u00e9'))}\n\ndata: ${end}`;
     const bytes = new TextEncoder().encode(text);
     const body = new ReadableStream({
       start(controller) {
@@ -114,5 +114,21 @@ describe.each(providers)('$name HTTP behaviour', ({ create, chunk, end, reply })
     const error = await create().query('hello').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(LlmError);
     expect((error as Error).message).toMatch(/500.*Broken/);
+    fetchMock.mockResolvedValueOnce(new Response('{"error":{"message":123}}', { status: 500, statusText: 'Broken' }));
+    await expect(create().query('hello')).rejects.toThrow(/500.*Broken/);
+    const cut = new ReadableStream({ start: (controller) => controller.error(new Error('reset')) });
+    fetchMock.mockResolvedValueOnce(new Response(cut, { status: 429 }));
+    await expect(create().query('hello')).rejects.toBeInstanceOf(LlmRateLimitError);
   });
+});
+
+it('lowers the budget when Anthropic reports a rate limit inside a stream', async () => {
+  resetGlobalRateLimiter();
+  vi.stubGlobal('fetch', async () => new Response(
+    'data: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}\n\n'));
+  const before = getGlobalRateLimiter().currentTokensPerMinute;
+  await expect(new AnthropicClient({ apiKey: 'key' }).streamQuery('hello').next())
+    .rejects.toBeInstanceOf(LlmRateLimitError);
+  expect(getGlobalRateLimiter().currentTokensPerMinute).toBeLessThan(before);
+  vi.unstubAllGlobals();
 });

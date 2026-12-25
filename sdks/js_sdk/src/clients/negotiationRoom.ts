@@ -216,12 +216,12 @@ export class NegotiationValidationError extends Error {
  * @throws NegotiationValidationError if validation fails
  */
 function validateVote(vote: NegotiationVote): void {
-  if (vote.score < 0 || vote.score > 10) {
+  if (!(vote.score >= 0 && vote.score <= 10)) { // Also refuses NaN.
     throw new NegotiationValidationError(
       `score must be in range [0, 10], got ${vote.score}`
     );
   }
-  if (vote.confidence < 0 || vote.confidence > 1) {
+  if (!(vote.confidence >= 0 && vote.confidence <= 1)) {
     throw new NegotiationValidationError(
       `confidence must be in range [0, 1], got ${vote.confidence}`
     );
@@ -271,7 +271,7 @@ export interface NegotiationRoomClientOptions {
  * @example
  * ```typescript
  * // Explicit store sharing
- * import { InMemoryNegotiationRoomStore } from './negotiationRoomStore';
+ * import { InMemoryNegotiationRoomStore } from '@sw4rm/js-sdk';
  *
  * const store = new InMemoryNegotiationRoomStore();
  * const producer = new NegotiationRoomClient({ store });

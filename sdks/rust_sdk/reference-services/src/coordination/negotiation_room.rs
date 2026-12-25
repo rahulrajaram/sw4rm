@@ -105,7 +105,7 @@ impl NegotiationRoomServiceImpl {
             let _ = sender.send(());
         }
 
-        info!("Decision stored for artifact: {}", artifact_id);
+        info!("Decision stored for artifact: {:?}", artifact_id);
         true
     }
 
@@ -228,7 +228,7 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
         self.decision_senders.insert(artifact_id.clone(), tx);
 
         info!(
-            "Proposal submitted: {} by {} in room {}",
+            "Proposal submitted: {:?} by {:?} in room {:?}",
             artifact_id, prop.producer_id, negotiation_room_id
         );
 
@@ -263,7 +263,7 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
         }
 
         // Validate score range [0, 10]
-        if vote.score < 0.0 || vote.score > 10.0 {
+        if !(0.0..=10.0).contains(&vote.score) {
             return Err(Status::invalid_argument(format!(
                 "score must be in range [0, 10], got {}",
                 vote.score
@@ -271,7 +271,7 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
         }
 
         // Validate confidence range [0, 1]
-        if vote.confidence < 0.0 || vote.confidence > 1.0 {
+        if !(0.0..=1.0).contains(&vote.confidence) {
             return Err(Status::invalid_argument(format!(
                 "confidence must be in range [0, 1], got {}",
                 vote.confidence
@@ -286,32 +286,25 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
             )));
         }
 
-        // Check for duplicate votes
-        if let Some(existing) = self.votes.get(&artifact_id) {
-            for v in existing.iter() {
-                if v.critic_id == critic_id {
-                    return Err(Status::already_exists(format!(
-                        "Critic '{}' has already voted for artifact '{}'",
-                        critic_id, artifact_id
-                    )));
-                }
-            }
-        }
-
         // Set voted_at if not provided
         let mut v = vote;
         if v.voted_at.is_none() {
             v.voted_at = Some(current_timestamp());
         }
 
-        // Add vote
-        self.votes
-            .entry(artifact_id.clone())
-            .or_insert_with(Vec::new)
-            .push(v.clone());
+        // Check for duplicate votes and add the vote under one lock
+        let mut votes = self.votes.entry(artifact_id.clone()).or_default();
+        if votes.iter().any(|other| other.critic_id == critic_id) {
+            return Err(Status::already_exists(format!(
+                "Critic '{}' has already voted for artifact '{}'",
+                critic_id, artifact_id
+            )));
+        }
+        votes.push(v.clone());
+        drop(votes);
 
         info!(
-            "Vote submitted: {} for {} (score={}, confidence={})",
+            "Vote submitted: {:?} for {:?} (score={}, confidence={})",
             critic_id, artifact_id, v.score, v.confidence
         );
 
@@ -342,7 +335,7 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
             .map(|v| v.clone())
             .unwrap_or_default();
 
-        debug!("GetVotes: {} has {} votes", artifact_id, votes.len());
+        debug!("GetVotes: {:?} has {} votes", artifact_id, votes.len());
 
         Ok(Response::new(GetVotesResponse {
             votes: votes.clone(),
@@ -368,9 +361,9 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
         let decision = self.decisions.get(&artifact_id).map(|v| v.clone());
 
         if let Some(ref d) = decision {
-            debug!("GetDecision: {} -> {:?}", artifact_id, d.outcome);
+            debug!("GetDecision: {:?} -> {:?}", artifact_id, d.outcome);
         } else {
-            debug!("GetDecision: {} -> no decision yet", artifact_id);
+            debug!("GetDecision: {:?} -> no decision yet", artifact_id);
         }
 
         Ok(Response::new(GetDecisionResponse { decision }))
@@ -397,14 +390,8 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
             )));
         }
 
-        // Check if decision already exists
-        if let Some(decision) = self.decisions.get(&artifact_id) {
-            return Ok(Response::new(WaitForDecisionResponse {
-                decision: Some(decision.clone()),
-            }));
-        }
-
-        // Get or create broadcast receiver
+        // Get or create broadcast receiver, before looking for a decision, so that
+        // none is missed in between
         let mut rx = {
             let sender = self
                 .decision_senders
@@ -416,6 +403,13 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
                 .subscribe();
             sender
         };
+
+        // Check if decision already exists
+        if let Some(decision) = self.decisions.get(&artifact_id) {
+            return Ok(Response::new(WaitForDecisionResponse {
+                decision: Some(decision.clone()),
+            }));
+        }
 
         // Wait for notification or timeout
         let timeout = Duration::from_secs(timeout_seconds as u64);
@@ -437,5 +431,42 @@ impl NegotiationRoomService for NegotiationRoomServiceImpl {
             "No decision made for artifact '{}' within {} seconds",
             artifact_id, timeout_seconds
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_score_or_confidence_must_be_a_number_in_range() {
+        let service = NegotiationRoomServiceImpl::new();
+        let proposal = NegotiationProposal {
+            artifact_id: "a".into(),
+            producer_id: "p".into(),
+            ..Default::default()
+        };
+        let request = SubmitProposalRequest {
+            proposal: Some(proposal),
+        };
+        service.submit_proposal(Request::new(request)).await.unwrap();
+        for (score, confidence, valid) in [
+            (f64::NAN, 1.0, false),
+            (1.0, f64::NAN, false),
+            (10.1, 1.0, false),
+            (1.0, -0.1, false),
+            (10.0, 0.0, true),
+        ] {
+            let vote = NegotiationVote {
+                artifact_id: "a".into(),
+                critic_id: "c".into(),
+                score,
+                confidence,
+                ..Default::default()
+            };
+            let request = SubmitVoteRequest { vote: Some(vote) };
+            let result = service.submit_vote(Request::new(request)).await;
+            assert_eq!(result.is_ok(), valid, "{score} {confidence}");
+        }
     }
 }

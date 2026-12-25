@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import threading
 import os
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Any, Protocol
 
 from sw4rm._activity_journal import ActivityJournal, new_generation
-from sw4rm._files import replace_file
+from sw4rm._file_owner import FileOwner
+from sw4rm._files import replace_file, set_aside
 from sw4rm.exceptions import SW4RMError
 
 
@@ -49,8 +51,9 @@ def _encode_envelope(envelope: Any) -> Any:
 
     The marker is deliberately part of the snapshot representation so an
     ordinary string payload remains a string when loaded.  ``payload`` and
-    ``audit_proof`` are the protocol's canonical byte fields; other envelope
-    values are left untouched.
+    ``audit_proof`` are the protocol's canonical byte fields. A protobuf
+    ``timestamp``, as in a received envelope, is stored in the form that
+    ``build_envelope`` gives it. Other values are left untouched.
     """
     if not isinstance(envelope, dict):
         return envelope
@@ -62,6 +65,9 @@ def _encode_envelope(envelope: Any) -> Any:
         if isinstance(value, bytes):
             encoded[field_name] = base64.b64encode(value).decode("ascii")
             byte_fields.append(field_name)
+    timestamp = encoded.get("timestamp")
+    if hasattr(timestamp, "seconds") and hasattr(timestamp, "nanos"):
+        encoded["timestamp"] = {"seconds": timestamp.seconds, "nanos": timestamp.nanos}
     if byte_fields:
         encoded[_BYTE_FIELDS_MARKER] = byte_fields
     return encoded
@@ -158,7 +164,8 @@ class PersistenceBackend(Protocol):
     """Interface for activity buffer persistence backends.
 
     ``load_records`` raises ``ActivityBufferLoadError`` if what is stored is
-    damaged. ``save_records`` must then still work, and replace it.
+    damaged. ``save_records`` must then still work, and replace it. The backends
+    in this module keep the damaged files under a name with ``.damaged-`` in it.
 
     A backend can also define
     ``save_changes(changed: List[Dict[str, Any]], removed: List[str]) -> bool``
@@ -194,21 +201,29 @@ class JSONFilePersistence:
         self.file_path = Path(file_path)
         self._journal = ActivityJournal(Path(f"{self.file_path}.journal"))
         self._snapshot: Optional[tuple[int, ...]] = None  # the file the log extends
+        self._owner = FileOwner(self.file_path)
+        self._was_missing = False  # when the records were loaded
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
         """Save records to JSON file with fsync-durable atomic write."""
+        self._owner.claim()
+        if self._was_missing and self._snapshot is None and self.file_path.exists():
+            raise FileExistsError(
+                errno.EEXIST, "Created by something else after this buffer started", str(self.file_path)
+            )
         generation = new_generation()
         data = {
             "records": {mid: _encode_record(record) for mid, record in records.items()},
             "order": order,
             "version": "1.0",
             "generation": generation,
+            "follows": self._journal.generation_on_disk(),
         }
         _validated_snapshot(data)
         text = json.dumps(data, indent=2)
 
         self._journal.stop()
-        replace_file(self.file_path, text)
+        replace_file(self.file_path, text, prepare=self._owner.claim_new)
         self._snapshot = _file_state(self.file_path.stat())
         self._journal.clear()
         self._journal.start(generation, len(text))
@@ -218,6 +233,7 @@ class JSONFilePersistence:
         put = [_encode_record(record) for record in changed]
         for record in put:
             _decode_record(record)
+        self._owner.claim()  # A forked child does not have the parent's claim.
         try:
             if _file_state(self.file_path.stat()) != self._snapshot:
                 return False  # Loading would ignore a log that extends another file.
@@ -234,19 +250,37 @@ class JSONFilePersistence:
         read raises its own OSError.
         """
         self._journal.stop()
+        self._owner.claim()
+        self._snapshot = None
+        self._was_missing = False
         try:
             with open(self.file_path, "rb") as file:
                 self._snapshot = _file_state(os.fstat(file.fileno()))
                 raw = file.read()
         except FileNotFoundError:
-            return {}, []
+            self._was_missing = True
+            raw = None
 
         try:
+            if raw is None:
+                self._journal.replay(None, None, 0)  # must not hold any changes
+                return {}, []
             text = raw.decode("utf-8")
             data = json.loads(text)
+            if isinstance(data, dict) and data.get("version", "1.0") != "1.0":
+                raise ValueError(
+                    f"it has version {data['version']!r}, but this SDK reads only '1.0'. "
+                    "A newer SDK may have written it"
+                )
             records, order = _validated_snapshot(data)
             ordered = {message_id: records[message_id] for message_id in order}
-            for entry in self._journal.replay(data.get("generation"), len(text)):
+            for entry in self._journal.replay(
+                data.get("generation"),
+                data.get("follows"),
+                len(text),
+                # JavaScript and Rust store a generation, but not the one before.
+                names_previous="follows" in data or "generation" not in data,
+            ):
                 for message_id in entry["remove"]:
                     ordered.pop(message_id, None)
                 for stored in entry["put"]:
@@ -260,9 +294,18 @@ class JSONFilePersistence:
             ) from e
 
     def clear(self) -> None:
-        """Remove the snapshot, then the log that extends it."""
+        """Remove the snapshot and its log."""
+        # Either file alone could bring old records back or look like damage.
+        self.save_records({}, [])
         self.file_path.unlink(missing_ok=True)
-        self._journal.clear()
+        self._journal.stop()
+        self._snapshot = None
+        self._was_missing = True
+
+    def _set_aside(self) -> Path:
+        """Keep the damaged files under another name, which is returned."""
+        self._journal.stop()
+        return set_aside(self.file_path, [".journal"])
 
 
 @dataclass
@@ -330,6 +373,10 @@ class SQLitePersistence:
     A full save starts a new database file if the current one is damaged, or is
     not the one the earlier saves went to.
 
+    One process uses the database at a time. Another one gets a BlockingIOError
+    until this object is gone or its process ends. The lock is on the empty file
+    ``<db_path>.lock``. New files can be read only by their owner.
+
     Schema:
       activity_records(
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -351,6 +398,8 @@ class SQLitePersistence:
         self._writer_lock = threading.Lock()
         # The file that holds everything saved so far, or None if none does.
         self._file: Optional[tuple[int, int]] = None
+        self._lock_path = Path(f"{db_path}.lock")
+        self._owner = FileOwner(self._lock_path)
         try:
             self._connect().close()
             self._file = self._current_file()
@@ -379,8 +428,21 @@ class SQLitePersistence:
     def _connect(self):
         """Open the database, creating it if it does not exist."""
         import sqlite3  # Local import to avoid hard dependency where unavailable
+        for path in (self._lock_path, self.db_path):
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            except FileExistsError:
+                pass
+            if path is self._lock_path:
+                self._owner.claim()
         con = sqlite3.connect(self.db_path, check_same_thread=False)
         try:
+            version = con.execute("PRAGMA user_version;").fetchone()[0]
+            if version != 0:
+                raise ActivityBufferLoadError(
+                    f"Activity buffer database has version {version}, but this SDK reads only 0. "
+                    f"A newer SDK may have written it: {self.db_path}"
+                )
             # Safer defaults for durability and responsiveness in low-throughput use
             con.execute("PRAGMA journal_mode=WAL;")
             con.execute("PRAGMA synchronous=FULL;")
@@ -462,6 +524,13 @@ class SQLitePersistence:
         self._file = None
         for suffix in ("", "-wal", "-shm", "-journal"):
             Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
+
+    def _set_aside(self) -> Path:
+        """Keep the damaged files under another name, which is returned."""
+        with self._writer_lock:
+            self._close_writer()
+            self._file = None
+            return set_aside(Path(self.db_path), ["-wal", "-shm", "-journal"])
 
     def _replace_all(self, rows: List[tuple]) -> None:
         if self._writer is None:

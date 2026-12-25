@@ -1,4 +1,5 @@
 use crate::constants::*;
+use crate::envelope::EnvelopeData;
 use crate::persistence::{JsonFilePersistence, PersistenceBackend, PersistentActivityRecord};
 use crate::{Error, Result};
 use chrono::Utc;
@@ -120,6 +121,9 @@ impl ActivityBuffer {
             .get("ack_stage")
             .and_then(|v| v.as_i64())
             .unwrap_or(ack_stage::ACK_STAGE_UNSPECIFIED as i64) as i32;
+        if !moves_forward(&target, record.ts_ms, record.ack_stage, stage) {
+            return Some(record);
+        }
 
         let error_code = ack
             .get("error_code")
@@ -184,9 +188,9 @@ struct PersistentActivityBufferInner {
     order: Vec<String>,
     max_items: usize,
     persistence: Box<dyn PersistenceBackend>,
+    evict_finished: bool,
     /// What the next save has to store.
     unsaved: Unsaved,
-    evict_finished: bool,
 }
 
 /// Changes since the last save. `changed` lists IDs in the order to store them.
@@ -221,17 +225,51 @@ pub(crate) fn is_final_stage(stage: i32) -> bool {
     )
 }
 
+/// Whether an ACK for `id` with stage `new` changes a record that is at `current`.
+///
+/// The first final stage stays, progress never goes back, and an unknown stage says
+/// nothing (spec section 11.1). Such an ACK is only logged.
+fn moves_forward(id: &str, recorded_ms: i64, current: i32, new: i32) -> bool {
+    let known = (ack_stage::RECEIVED..=ack_stage::TIMED_OUT).contains(&new);
+    if !known {
+        tracing::warn!("Ignored an ACK for {:?} with the unknown stage {}", id, new);
+        return false;
+    }
+    if is_final_stage(current) || new < current {
+        tracing::info!(
+            "Late ACK for {:?}, recorded at {} ms: stage stays {}, not {} at {} ms",
+            id,
+            recorded_ms,
+            current,
+            new,
+            Utc::now().timestamp_millis()
+        );
+        return false;
+    }
+    true
+}
+
 impl PersistentActivityBuffer {
+    /// Open the buffer and load what was saved.
+    ///
+    /// Without `persistence` it uses `sw4rm_activity_rust.json` in the working
+    /// directory. A file is for one buffer at a time: opening it again before the
+    /// first buffer is dropped is an error.
+    ///
+    /// A full buffer refuses new records with [`Error::BufferFull`], unless
+    /// [`Self::with_finished_eviction`] is used.
     pub fn new(max_items: usize, persistence: Option<Box<dyn PersistenceBackend>>) -> Result<Self> {
-        let persistence = persistence.unwrap_or_else(|| Box::new(JsonFilePersistence::default()));
+        let mut persistence =
+            persistence.unwrap_or_else(|| Box::new(JsonFilePersistence::default()));
+        persistence.lock()?;
 
         let mut inner = PersistentActivityBufferInner {
             by_id: HashMap::new(),
             order: Vec::new(),
             max_items,
             persistence,
-            unsaved: Unsaved::default(),
             evict_finished: false,
+            unsaved: Unsaved::default(),
         };
 
         // Load existing data
@@ -242,12 +280,11 @@ impl PersistentActivityBuffer {
         })
     }
 
-    /// Make room when full by dropping the oldest finished records.
+    /// Let a full buffer drop its oldest finished record to make room.
     ///
-    /// Finished means fulfilled, rejected, failed or timed out. Unfinished
-    /// records are never dropped: if only those remain, recording still returns
+    /// Finished means fulfilled, rejected, failed or timed out. Unfinished records are
+    /// never dropped: if only those remain, recording still returns
     /// [`Error::BufferFull`]. A late ACK for a dropped record matches nothing.
-    /// Without this option a full buffer rejects every new record.
     pub fn with_finished_eviction(self) -> Self {
         if let Ok(mut inner) = self.inner.write() {
             inner.evict_finished = true;
@@ -307,6 +344,9 @@ impl PersistentActivityBuffer {
                 .get("ack_stage")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(ack_stage::ACK_STAGE_UNSPECIFIED as i64) as i32;
+            if !moves_forward(&target, record.ts_ms, record.ack_stage, stage) {
+                return Ok(Some(record.clone()));
+            }
 
             let error_code =
                 ack.get("error_code")
@@ -326,6 +366,48 @@ impl PersistentActivityBuffer {
         } else {
             Ok(None)
         }
+    }
+
+    /// Replace the note of a record, whatever its stage.
+    pub(crate) fn set_note(&self, message_id: &str, note: String) -> Result<()> {
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        if let Some(record) = inner.by_id.get_mut(message_id) {
+            record.ack_note = note;
+            inner.unsaved.change(message_id);
+        }
+        Ok(())
+    }
+
+    /// The first finished work that `envelope` would repeat: the same message, or an
+    /// earlier attempt of its producer with the same idempotency token.
+    ///
+    /// Failed work does not count, so a retry can succeed.
+    pub(crate) fn finished_before(
+        &self,
+        envelope: &EnvelopeData,
+    ) -> Result<Option<PersistentActivityRecord>> {
+        let inner = self
+            .inner
+            .read()
+            .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
+        let oldest_ms = Utc::now().timestamp_millis() - DEDUP_WINDOW_S as i64 * 1000;
+        let field = |record: &PersistentActivityRecord, name: &str, value: &str| {
+            record.envelope.get(name).and_then(|v| v.as_str()) == Some(value)
+        };
+        let repeats = |record: &&PersistentActivityRecord| {
+            let same_token = !envelope.idempotency_token.is_empty()
+                && field(record, "idempotency_token", &envelope.idempotency_token);
+            record.direction == "in"
+                && matches!(record.ack_stage, ack_stage::FULFILLED | ack_stage::REJECTED)
+                && record.ts_ms >= oldest_ms
+                && field(record, "producer_id", &envelope.producer_id)
+                && (record.message_id == envelope.message_id || same_token)
+        };
+        let records = inner.order.iter().filter_map(|id| inner.by_id.get(id));
+        Ok(records.into_iter().find(repeats).cloned())
     }
 
     pub fn get(&self, message_id: &str) -> Result<Option<PersistentActivityRecord>> {
@@ -672,13 +754,21 @@ mod tests {
     #[test]
     fn eviction_drops_oldest_finished_and_never_unfinished() {
         let dir = tempfile::tempdir().unwrap();
-        let buffer = persistent(&dir.path().join("a.json"), 3).with_finished_eviction();
+        let buffer = persistent(&dir.path().join("a.json"), 3);
         for id in ["a", "b", "c"] {
             record_in(&buffer, id).unwrap();
         }
         finish(&buffer, "b", DONE);
         finish(&buffer, "c", constants::ack_stage::READ);
 
+        // Only on request: a dropped record no longer recognizes a repeated message.
+        assert!(matches!(
+            record_in(&buffer, "d"),
+            Err(Error::BufferFull { current: 3, max: 3 })
+        ));
+        assert_eq!(ids(&buffer), ["a", "b", "c"]);
+
+        let buffer = buffer.with_finished_eviction();
         record_in(&buffer, "d").unwrap();
         assert_eq!(ids(&buffer), ["a", "c", "d"]);
 
@@ -687,18 +777,6 @@ mod tests {
             Err(Error::BufferFull { current: 3, max: 3 })
         ));
         assert_eq!(ids(&buffer), ["a", "c", "d"]);
-    }
-
-    #[test]
-    fn full_buffer_rejects_finished_records_by_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let buffer = persistent(&dir.path().join("a.json"), 1);
-        record_in(&buffer, "a").unwrap();
-        finish(&buffer, "a", DONE);
-        assert!(matches!(
-            record_in(&buffer, "b"),
-            Err(Error::BufferFull { .. })
-        ));
     }
 
     #[test]

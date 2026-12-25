@@ -4,8 +4,17 @@ defmodule Sw4rm.Workflow do
 
   Manages multi-step, multi-agent execution graphs with dependencies,
   parallel execution, and status tracking.
+
+  This engine is local and keeps everything in memory. It does not run anything:
+  take the nodes of `ready_nodes/2`, run them, and report each with
+  `update_node/5`. A node is ready when all its dependencies are `:completed`.
+  Dependents of a failed or skipped node are never ready. `:trigger` is only
+  stored; every node waits for its dependencies, whatever its trigger is.
+  `Sw4rm.Clients.Workflow` calls the WorkflowService.
   """
   use GenServer
+
+  require Logger
 
   defmodule Node do
     @moduledoc "A single node in a workflow DAG."
@@ -35,13 +44,25 @@ defmodule Sw4rm.Workflow do
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
-  @doc "Submit a workflow DAG."
+  @doc """
+  Submit a workflow DAG.
+
+  Returns `{:error, :cycle_detected}`, `{:error, :no_root_node}` for a graph without
+  nodes, `{:error, :node_not_found}` for an edge to a missing node, or
+  `{:error, :already_exists}` for two nodes with one ID or a workflow ID that is in
+  use. The log names the nodes or the workflow.
+  """
   def submit(server, workflow_def), do: GenServer.call(server, {:submit, workflow_def})
 
   @doc "Get workflow status."
   def status(server, workflow_id), do: GenServer.call(server, {:status, workflow_id})
 
-  @doc "Update a node's status."
+  @doc """
+  Update a node's status.
+
+  A node whose dependencies are not all `:completed` cannot become `:running` or
+  `:completed`; that returns `{:error, %Sw4rm.Error.StateTransition{}}`.
+  """
   def update_node(server, workflow_id, node_id, status, result \\ nil) do
     GenServer.call(server, {:update_node, workflow_id, node_id, status, result})
   end
@@ -64,21 +85,20 @@ defmodule Sw4rm.Workflow do
   def handle_call({:submit, def_}, _from, s) do
     wf_id = Map.get(def_, :workflow_id, Sw4rm.Envelope.generate_uuid())
 
-    nodes =
-      def_
-      |> Map.get(:nodes, [])
-      |> Enum.into(%{}, fn n ->
-        node = struct(Node, n)
-        {node.node_id, node}
-      end)
+    node_list = def_ |> Map.get(:nodes, []) |> Enum.map(&struct(Node, &1))
+    nodes = Map.new(node_list, &{&1.node_id, &1})
 
     edges =
       def_
       |> Map.get(:edges, [])
       |> Enum.map(&struct(Edge, &1))
 
-    # Validate no cycles (simple DFS)
-    case validate_dag(nodes, edges) do
+    valid =
+      if is_map_key(s.workflows, wf_id),
+        do: refuse(:already_exists, "workflow ID in use", [wf_id]),
+        else: validate(node_list, nodes, edges)
+
+    case valid do
       :ok ->
         workflow = %{
           workflow_id: wf_id,
@@ -115,11 +135,19 @@ defmodule Sw4rm.Workflow do
             {:reply, {:error, :node_not_found}, s}
 
           node ->
-            updated_node = %{node | status: status, result: result}
-            nodes = Map.put(wf.nodes, node_id, updated_node)
-            wf_status = compute_workflow_status(nodes)
-            wf = %{wf | nodes: nodes, status: wf_status}
-            {:reply, :ok, %{s | workflows: Map.put(s.workflows, wf_id, wf)}}
+            waiting = if status in [:running, :completed], do: waiting_for(wf, node_id), else: []
+
+            if waiting == [] do
+              nodes = Map.put(wf.nodes, node_id, %{node | status: status, result: result})
+              # A cancelled workflow stays cancelled.
+              wf_status =
+                if wf.status == :cancelled, do: :cancelled, else: compute_workflow_status(nodes)
+
+              wf = %{wf | nodes: nodes, status: wf_status}
+              {:reply, :ok, %{s | workflows: Map.put(s.workflows, wf_id, wf)}}
+            else
+              {:reply, {:error, not_ready(node, status, waiting)}, s}
+            end
         end
     end
   end
@@ -130,12 +158,15 @@ defmodule Sw4rm.Workflow do
         {:reply, {:error, :not_found}, s}
 
       wf ->
+        blocked =
+          for edge <- wf.edges,
+              wf.nodes[edge.from_node].status != :completed,
+              into: MapSet.new() do
+            edge.to_node
+          end
+
         ready =
-          wf.nodes
-          |> Map.values()
-          |> Enum.filter(fn node ->
-            node.status == :pending and all_deps_complete?(node.node_id, wf.edges, wf.nodes)
-          end)
+          for {id, node} <- wf.nodes, node.status == :pending, id not in blocked, do: node
 
         {:reply, {:ok, ready}, s}
     end
@@ -158,15 +189,19 @@ defmodule Sw4rm.Workflow do
 
   # -- Helpers --
 
-  defp all_deps_complete?(node_id, edges, nodes) do
-    edges
-    |> Enum.filter(&(&1.to_node == node_id))
-    |> Enum.all?(fn edge ->
-      case Map.get(nodes, edge.from_node) do
-        nil -> true
-        dep -> dep.status == :completed
-      end
-    end)
+  defp waiting_for(wf, node_id) do
+    for edge <- wf.edges,
+        edge.to_node == node_id,
+        wf.nodes[edge.from_node].status != :completed,
+        do: edge.from_node
+  end
+
+  defp not_ready(node, status, waiting) do
+    Sw4rm.Error.StateTransition.exception(
+      message: "node #{inspect(node.node_id)} still waits for #{inspect(waiting)}",
+      from_state: node.status,
+      to_state: status
+    )
   end
 
   defp compute_workflow_status(nodes) do
@@ -194,40 +229,50 @@ defmodule Sw4rm.Workflow do
     }
   end
 
-  defp validate_dag(nodes, edges) do
-    # Simple cycle detection via topological sort (Kahn's algorithm)
-    node_ids = Map.keys(nodes)
+  defp validate(node_list, nodes, edges) do
+    ids = Enum.map(node_list, & &1.node_id)
+    repeated = Enum.uniq(ids -- Map.keys(nodes))
 
-    in_degree =
-      Enum.reduce(node_ids, %{}, fn id, acc -> Map.put(acc, id, 0) end)
-      |> then(fn deg ->
-        Enum.reduce(edges, deg, fn edge, acc ->
-          Map.update(acc, edge.to_node, 1, &(&1 + 1))
-        end)
-      end)
+    missing =
+      for edge <- edges, id <- [edge.from_node, edge.to_node], not is_map_key(nodes, id), do: id
 
-    queue = Enum.filter(node_ids, fn id -> Map.get(in_degree, id, 0) == 0 end)
-    do_topo_sort(queue, edges, in_degree, 0, length(node_ids))
+    cond do
+      repeated != [] -> refuse(:already_exists, "node IDs used twice", repeated)
+      missing != [] -> refuse(:node_not_found, "edges to missing nodes", Enum.uniq(missing))
+      ids == [] -> refuse(:no_root_node, "a workflow needs at least one node", ids)
+      true -> validate_dag(ids, edges)
+    end
   end
 
-  defp do_topo_sort([], _edges, _in_degree, count, total) do
-    if count == total, do: :ok, else: {:error, :cycle_detected}
+  defp refuse(error, text, ids) do
+    Logger.warning("workflow refused: #{text}: #{inspect(ids)}")
+    {:error, error}
   end
 
-  defp do_topo_sort([node | rest], edges, in_degree, count, total) do
-    {new_queue, new_in_degree} =
-      edges
-      |> Enum.filter(&(&1.from_node == node))
-      |> Enum.reduce({rest, in_degree}, fn edge, {q, deg} ->
-        new_deg = Map.update!(deg, edge.to_node, &(&1 - 1))
+  # Kahn's algorithm: what is left when no node without incoming edges remains
+  # is in a cycle or behind one.
+  defp validate_dag(ids, edges) do
+    targets = Enum.group_by(edges, & &1.from_node, & &1.to_node)
+    incoming = Enum.frequencies_by(edges, & &1.to_node)
+    roots = Enum.reject(ids, &is_map_key(incoming, &1))
 
-        if Map.get(new_deg, edge.to_node) == 0 do
-          {q ++ [edge.to_node], new_deg}
-        else
-          {q, new_deg}
+    case remove_nodes(roots, targets, incoming) do
+      left when left == %{} -> :ok
+      left -> refuse(:cycle_detected, "nodes in or behind a cycle", Map.keys(left))
+    end
+  end
+
+  defp remove_nodes([], _targets, incoming), do: incoming
+
+  defp remove_nodes([id | rest], targets, incoming) do
+    {free, incoming} =
+      Enum.reduce(Map.get(targets, id, []), {rest, incoming}, fn target, {free, incoming} ->
+        case incoming[target] do
+          1 -> {[target | free], Map.delete(incoming, target)}
+          n -> {free, Map.put(incoming, target, n - 1)}
         end
       end)
 
-    do_topo_sort(new_queue, edges, new_in_degree, count + 1, total)
+    remove_nodes(free, targets, incoming)
   end
 end

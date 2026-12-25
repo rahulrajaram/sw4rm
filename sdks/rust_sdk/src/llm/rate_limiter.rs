@@ -275,7 +275,8 @@ static GLOBAL_BUCKET: Lazy<Mutex<TokenBucket>> =
 ///
 /// # Errors
 ///
-/// Returns [`LlmError::Timeout`] if the maximum wait time is exceeded.
+/// Returns [`LlmError::RateLimit`] at once if the request is larger than the
+/// whole budget, and [`LlmError::Timeout`] if the maximum wait time is exceeded.
 pub async fn acquire(estimated_tokens: u64) -> Result<f64, LlmError> {
     let start = Instant::now();
     let max_wait = {
@@ -291,6 +292,14 @@ pub async fn acquire(estimated_tokens: u64) -> Result<f64, LlmError> {
             let mut bucket = GLOBAL_BUCKET.lock().unwrap();
             if bucket.try_acquire(estimated_tokens) {
                 return Ok(start.elapsed().as_secs_f64());
+            }
+            // The bucket never holds more than this, so waiting cannot help.
+            let most = bucket.current_tpm * bucket.config.burst_allowance;
+            if estimated_tokens as f64 > most {
+                return Err(LlmError::RateLimit(format!(
+                    "Rate limiter: the request needs about {estimated_tokens} tokens, but the \
+                     budget is {most:.0} per minute; raise LLM_RATE_LIMIT_TOKENS_PER_MIN"
+                )));
             }
         }
 
@@ -484,11 +493,15 @@ mod tests {
         let original = std::mem::replace(&mut *GLOBAL_BUCKET.lock().unwrap(), limited(false));
         let disabled = acquire(1_000_000).await;
         *GLOBAL_BUCKET.lock().unwrap() = limited(true);
-        let enabled = acquire(1_000_000).await;
+        let too_large = acquire(1_000_000).await;
+        let first = acquire(1_000).await;
+        let second = acquire(1_000).await;
         *GLOBAL_BUCKET.lock().unwrap() = original;
 
         assert_eq!(disabled.unwrap(), 0.0);
-        assert!(matches!(enabled, Err(LlmError::Timeout(_))));
+        assert!(matches!(too_large, Err(LlmError::RateLimit(_))));
+        assert!(first.is_ok());
+        assert!(matches!(second, Err(LlmError::Timeout(_))));
     }
 
     #[test]
