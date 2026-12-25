@@ -39,40 +39,33 @@ function decodeAck(bytes: Uint8Array): Record<number, unknown> {
   return fields;
 }
 
-function parseJson(bytes: Uint8Array): Record<string, unknown> | undefined {
-  try {
-    return JSON.parse(Buffer.from(bytes).toString('utf8')) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The ACK inside a received envelope, or undefined if it holds none.
  *
- * The payload can be JSON or a protobuf `sw4rm.common.Ack`. An unknown stage or
- * error code becomes 0.
+ * The payload is JSON if the content type says so or if it starts with a brace,
+ * which no protobuf `sw4rm.common.Ack` does. The other routers tell them apart
+ * like this too. An unknown stage or error code becomes 0.
  */
 export function readAck(
-  envelope: { message_type: MessageType | string; payload?: Uint8Array },
+  envelope: { message_type: MessageType | string; content_type?: string; payload?: Uint8Array },
 ): Required<AckPayload> | undefined {
   const type = envelope.message_type;
   if (type !== MessageType.ACKNOWLEDGEMENT && type !== 'ACKNOWLEDGEMENT') return undefined;
   const bytes = envelope.payload ?? new Uint8Array(0);
   let id: unknown, stage: unknown, code: unknown, note: unknown;
-  const json = parseJson(bytes);
-  if (json) {
-    // Protobuf's own JSON encoders write lowerCamelCase names.
-    id = json.ack_for_message_id ?? json.ackForMessageId;
-    stage = json.ack_stage ?? json.ackStage;
-    code = json.error_code ?? json.errorCode;
-    note = json.note;
-  } else {
-    try {
+  try {
+    if (envelope.content_type?.toLowerCase().includes('json') || bytes[0] === 0x7b) { // {
+      const ack = JSON.parse(Buffer.from(bytes).toString('utf8'));
+      // Protobuf's own JSON encoders write lowerCamelCase names.
+      id = ack.ack_for_message_id ?? ack.ackForMessageId;
+      stage = ack.ack_stage ?? ack.ackStage;
+      code = ack.error_code ?? ack.errorCode;
+      note = ack.note;
+    } else {
       ({ 1: id, 2: stage, 3: code, 4: note } = decodeAck(bytes));
-    } catch {
-      return undefined;
     }
+  } catch {
+    return undefined;
   }
   if (typeof id !== 'string' || id === '') return undefined;
   return {

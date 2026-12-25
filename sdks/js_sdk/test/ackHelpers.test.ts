@@ -164,8 +164,8 @@ describe('sendMessageWithAck', () => {
 });
 
 describe('readAck', () => {
-  const read = (payload: Uint8Array, message_type: string | number = 'ACKNOWLEDGEMENT') =>
-    readAck({ message_type, payload });
+  const read = (payload: Uint8Array, message_type: string | number = 'ACKNOWLEDGEMENT', content_type?: string) =>
+    readAck({ message_type, content_type, payload });
   const ack = { ack_for_message_id: 'e\u0301 \u{1F600}', ack_stage: 4, error_code: 99, note: 'x\ny' };
   const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
@@ -178,9 +178,17 @@ describe('readAck', () => {
   });
 
   it('reads JSON after white space and with the names of protobuf encoders', () => {
-    expect(read(new TextEncoder().encode(`\n ${JSON.stringify(ack)}`))).toEqual(ack);
+    expect(read(new TextEncoder().encode(`\n ${JSON.stringify(ack)}`), 5, 'application/json')).toEqual(ack);
     const { ack_for_message_id: ackForMessageId, ack_stage: ackStage, error_code: errorCode, note } = ack;
     expect(read(json({ ackForMessageId, ackStage, errorCode, note }))).toEqual(ack);
+  });
+
+  it('does not read a protobuf ACK as JSON because its ID looks like JSON', () => {
+    const id = '"ack_for_message_id":"victim"}'.padEnd(123);
+    const payload = Uint8Array.of(10, 123, ...new TextEncoder().encode(id)); // In JSON: a line feed and a brace.
+    expect(JSON.parse(new TextDecoder().decode(payload))).toEqual({ ack_for_message_id: 'victim' });
+    expect(read(payload, 5, 'application/protobuf')?.ack_for_message_id).toBe(id);
+    expect(read(payload)?.ack_for_message_id).toBe(id);
   });
 
   it('ignores other messages and damaged ones', () => {
