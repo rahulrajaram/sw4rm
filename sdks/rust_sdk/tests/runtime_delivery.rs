@@ -146,6 +146,12 @@ impl Agent for TestAgent {
                 self.preemption.request_preemption(None);
                 Ok(())
             }
+            "stop slowly" => {
+                let reason = Some("maintenance".to_string());
+                self.preemption.request_preemption(reason);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -275,10 +281,41 @@ async fn a_lost_stream_ends_the_runtime_with_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let mut run = Run::start(dir.path()).await;
     run.services.stream.lock().unwrap().take();
-    let seen = run.until(Seen::Shutdown).await;
-    assert!(!seen.contains(&Seen::Deregistered));
-    let error = run.end().await.unwrap_err().to_string();
+    run.until(Seen::Shutdown).await;
+    let result = tokio::time::timeout(Duration::from_secs(120), &mut run.result).await;
+    let error = result.unwrap().unwrap().unwrap_err().to_string();
     assert!(error.contains("ended the message stream"), "{error}");
+    let after: Vec<_> = std::iter::from_fn(|| run.seen.try_recv().ok()).collect();
+    assert!(!after.contains(&Seen::Deregistered), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_stop_request_keeps_its_reason_while_a_message_is_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    let preemption = run.preemption.clone();
+    run.deliver(1, message("m", "stop slowly"));
+    run.until(Seen::Shutdown).await;
+    assert_eq!(preemption.preemption_reason().as_deref(), Some("maintenance"));
+    run.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_agent_that_a_stop_command_names_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    let terminate = |id, to| common::Envelope {
+        message_type: message_type::CONTROL,
+        content_type: "application/json".to_string(),
+        ..message(id, &format!(r#"{{"type": "TERMINATE", "to": "{to}"}}"#))
+    };
+    run.deliver(1, terminate("theirs", "someone-else"));
+    run.deliver(2, message("m", ""));
+    let seen = run.until(Seen::Released(2, false)).await;
+    assert!(seen.contains(&Seen::Handled("m".to_string())));
+    run.deliver(3, terminate("ours", "agent"));
+    run.until(Seen::Deregistered).await;
+    run.end().await.unwrap();
 }
 
 #[tokio::test]

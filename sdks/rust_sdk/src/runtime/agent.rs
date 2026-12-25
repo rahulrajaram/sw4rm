@@ -47,7 +47,12 @@ pub trait Agent: Send + Sync {
     async fn on_message(&mut self, envelope: EnvelopeData) -> Result<()>;
 
     /// Handle control messages (preemption, shutdown, etc.)
+    ///
+    /// The default ignores those that name another agent in `to`.
     async fn on_control(&mut self, envelope: EnvelopeData) -> Result<()> {
+        if is_for_another(&envelope, &self.config().agent_id) {
+            return Ok(());
+        }
         // Default implementation handles CONTROL requests related to preemption/shutdown
         if envelope.content_type == "application/json" {
             if let Ok(body) = envelope.json_payload::<HashMap<String, serde_json::Value>>() {
@@ -463,8 +468,12 @@ impl AgentRuntime {
                 release = &mut handling => (release?, false),
                 cause = &mut stop => {
                     tracing::info!("Stopping after message {}: {}", message_id, cause);
-                    self.preemption.request_preemption(Some(cause.to_string()));
-                    from_agent.request_preemption(Some(cause.to_string()));
+                    for manager in [&self.preemption, &from_agent] {
+                        // Keep the reason that a request came with.
+                        if manager.preemption_reason().is_none() {
+                            manager.request_preemption(Some(cause.to_string()));
+                        }
+                    }
                     match tokio::time::timeout(STOP_GRACE, handling).await {
                         Ok(release) => (release?, true),
                         Err(_) => {
