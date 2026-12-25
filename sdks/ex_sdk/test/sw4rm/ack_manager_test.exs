@@ -104,6 +104,12 @@ defmodule Sw4rm.AckManagerTest do
       AckManager.track_outgoing(am, :kept)
       for n <- [5, 3], do: AckManager.update(am, n, :fulfilled)
 
+      # A duplicate is refused before anything is removed.
+      assert {:error, {:already_tracked, 5}} = AckManager.track_outgoing(am, 5)
+      assert {:error, {:already_tracked, 3}} = AckManager.track_outgoing(am, 3)
+      assert {:error, {:already_tracked, 1}} = AckManager.track_outgoing(am, 1)
+      assert AckManager.count(am) == 10_000
+
       assert {:ok, _} = AckManager.track_outgoing(am, :a)
       assert {:ok, _} = AckManager.track_incoming(am, :b)
 

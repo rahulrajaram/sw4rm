@@ -142,9 +142,10 @@ defmodule Sw4rm.LLM.Anthropic do
 
     tokens = Client.estimate_tokens(prompt, parsed.system_prompt)
 
-    with {:ok, answer} <- Http.query(client, "Anthropic", headers, body, tokens) do
+    with {:ok, answer} <- Http.query(client, "Anthropic", headers, body, tokens),
+         {:ok, blocks} <- blocks(answer) do
       # Other blocks, such as thinking, can come first.
-      text = for %{"type" => "text", "text" => text} <- answer["content"] || [], do: text
+      text = for %{"type" => "text", "text" => text} when is_binary(text) <- blocks, do: text
 
       Http.response(String.trim(Enum.join(text)), answer["stop_reason"] == "max_tokens", %{
         model: answer["model"] || model,
@@ -159,6 +160,11 @@ defmodule Sw4rm.LLM.Anthropic do
   end
 
   # -- Private ---------------------------------------------------------------
+
+  defp blocks(%{"content" => blocks}) when is_list(blocks), do: {:ok, blocks}
+
+  defp blocks(_answer),
+    do: {:error, {:api_error, 200, "Anthropic sent an answer without content blocks"}}
 
   defp client_from_opts(opts) do
     case Keyword.get(opts, :client) do

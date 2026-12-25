@@ -137,6 +137,13 @@ defmodule Sw4rm.SecretsTest do
       :ok = FileBackend.set_secret(other, "two", "2")
       {:ok, third} = FileBackend.start_link(file_path: path)
       assert Enum.sort(FileBackend.list_secrets(third)) == ["one", "two"]
+
+      # The first backend loaded the file before "two" was in it.
+      assert FileBackend.delete_secret(fb, "two") == true
+      assert FileBackend.delete_secret(other, "two") == false
+      assert FileBackend.get_secret(other, "two") == nil
+      {:ok, fourth} = FileBackend.start_link(file_path: path)
+      assert FileBackend.list_secrets(fourth) == ["one"]
     end
 
     test "text comes back as it was", %{fb: fb, path: path} do

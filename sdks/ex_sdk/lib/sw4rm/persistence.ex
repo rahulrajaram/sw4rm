@@ -152,19 +152,34 @@ defmodule Sw4rm.Persistence.JsonFile do
   end
 
   def handle_call(:list_namespaces, _from, s) do
-    namespaces =
-      case File.ls(s.base_dir) do
-        {:ok, files} ->
-          for file <- files, String.ends_with?(file, ".json"), do: Path.rootname(file, ".json")
-
-        _ ->
-          []
-      end
-
-    {:reply, namespaces, s}
+    {:reply, namespaces(s.base_dir, ""), s}
   end
 
   # -- Helpers --
+
+  # A namespace such as "a/b" is a file in a directory.
+  defp namespaces(dir, prefix) do
+    files =
+      case File.ls(dir) do
+        {:ok, files} -> files
+        {:error, _reason} -> []
+      end
+
+    Enum.flat_map(files, fn file ->
+      path = Path.join(dir, file)
+
+      cond do
+        match?({:ok, %{type: :directory}}, File.lstat(path)) ->
+          namespaces(path, prefix <> file <> "/")
+
+        String.ends_with?(file, ".json") ->
+          [prefix <> Path.rootname(file, ".json")]
+
+        true ->
+          []
+      end
+    end)
+  end
 
   defp read(path) do
     with {:ok, content} <- File.read(path),

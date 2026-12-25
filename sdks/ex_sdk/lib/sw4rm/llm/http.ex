@@ -158,9 +158,14 @@ defmodule Sw4rm.LLM.Http do
   defp report(limiter, fun), do: if(running?(limiter), do: fun.(limiter))
 
   defp running?(nil), do: false
-  defp running?(name) when is_atom(name), do: Process.whereis(name) != nil
-  defp running?(pid) when is_pid(pid), do: Process.alive?(pid)
-  defp running?(_), do: false
+
+  defp running?(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) and node(pid) == node() -> Process.alive?(pid)
+      # nil, or a process of another node, which only a call can reach.
+      other -> other != nil
+    end
+  end
 
   @doc "Turn text and metadata into a response. An answer that was cut before any text is an error."
   @spec response(String.t(), boolean(), map()) :: {:ok, Client.response()} | {:error, term()}

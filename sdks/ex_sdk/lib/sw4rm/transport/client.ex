@@ -10,7 +10,8 @@ defmodule Sw4rm.Transport.Client do
     For a unary call, the profile of the RPC in `Sw4rm.TimeoutProfiles` gives the
     default and the limits. A stream has no limit by default, or with 0.
   - `:retry` - options for `Sw4rm.Transport.Retry`, such as `[max_attempts: 3]`.
-  - `:channel_manager` - a `Sw4rm.Transport.ChannelManager` of your own.
+  - `:channel_manager` - a `Sw4rm.Transport.ChannelManager` of your own, for
+    unary calls. A stream makes a connection of its own and does not use one.
 
   ## Errors
 

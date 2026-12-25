@@ -151,6 +151,29 @@ defmodule Sw4rm.LLM.HttpTest do
              Anthropic.query("x", client: client(Anthropic, port))
   end
 
+  test "an Anthropic answer without content blocks is an error" do
+    for body <- [~s({"content":"hello"}), ~s({"content":5}), ~s({"content":null}), "{}"] do
+      port = serve(200, body)
+
+      assert {:error, {:api_error, 200, _}} =
+               Anthropic.query("x", client: client(Anthropic, port))
+    end
+  end
+
+  test "a rate limiter with any kind of name is used" do
+    name = {:global, {__MODULE__, make_ref()}}
+    start_supervised!({RateLimiter, name: name, tokens_per_minute: 1})
+    port = serve(200, groq("text"))
+    client = %{client(Groq, port) | rate_limiter: name}
+    log = capture_log(fn -> assert {:error, {:timeout, _}} = Groq.query("x", client: client) end)
+    assert log =~ "larger than the budget"
+    refute_received {:request, ^port, _}
+
+    # One that is not running is not waited for.
+    client = %{client | rate_limiter: {:global, make_ref()}}
+    assert {:ok, %{content: "text"}} = Groq.query("x", client: client)
+  end
+
   test "every other answer is a typed error without the key" do
     for {status, kind} <- [
           {400, :api_error},

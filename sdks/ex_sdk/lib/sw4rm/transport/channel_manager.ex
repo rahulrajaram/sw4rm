@@ -6,7 +6,7 @@ defmodule Sw4rm.Transport.ChannelManager do
   clients use it. An address is connected on first use. A connection that was
   lost is made again by the next call.
 
-  Pass `channel_manager: other` to a client call to use a manager of your own.
+  Pass `channel_manager: other` to a unary call to use a manager of your own.
   """
   use GenServer
 

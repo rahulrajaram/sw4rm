@@ -378,6 +378,20 @@ defmodule Sw4rm.Transport.ClientTest do
       assert [{:ok, %{seq: 1}}, {:error, %GRPC.RPCError{status: 14}}] = items
     end
 
+    test "a message that is cut is an error even if the server reports success" do
+      peer =
+        GrpcPeer.start(@router, %{
+          stream_incoming: fn _request, call ->
+            send(call.connection, {{:push, <<0, 100::32, "abc">>}, call.id, self(), make_ref()})
+            :done
+          end
+        })
+
+      {:ok, stream} = Router.stream_incoming(%StreamRequest{}, endpoint: peer.address)
+      assert [{:error, %{message: message}}] = Enum.to_list(stream)
+      assert message =~ "cut"
+    end
+
     test "a refused stream is an error at once" do
       peer = GrpcPeer.start(@router, %{stream_incoming: fn _, _ -> {:error, 8, "limit"} end})
       opened = Router.stream_incoming(%StreamRequest{}, endpoint: peer.address)

@@ -94,10 +94,12 @@ defmodule Sw4rm.Secrets.FileBackend do
   end
 
   def handle_call({:delete, key}, _from, s) do
-    if Map.has_key?(s.cache.(), key) do
-      change(s, &Map.delete(&1, key), true)
+    with {:ok, current} <- load_from_file(s.file_path, s.cache.()) do
+      if Map.has_key?(current, key),
+        do: change(s, &Map.delete(&1, key), true),
+        else: {:reply, false, %{s | cache: fn -> current end}}
     else
-      {:reply, false, s}
+      {:error, _reason} = error -> {:reply, error, s}
     end
   end
 

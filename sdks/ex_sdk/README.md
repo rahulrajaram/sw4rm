@@ -188,7 +188,7 @@ end
 
 What to know before you build on this:
 
-- **Every agent gets every message.** An envelope has no recipient. Agents agree on
+- **Every agent but the sender gets every message.** An envelope has no recipient. Agents agree on
   a field in the payload, here `to`, and acknowledge what is not for them.
 - **Delivery is at least once.** Until you call `ack_delivery/3`, the router sends a
   message again when its lease ends, 30 seconds in the reference router
@@ -215,9 +215,10 @@ raise when a service is down. A response can also say no, so check fields such a
 | `Sw4rm.Error.RPC` | The service refused; `status_code` is the gRPC status |
 | `Sw4rm.Error.Validation` | The address or a value cannot be used; nothing was sent |
 
-Each RPC has a timeout profile (SW4-002, `Sw4rm.TimeoutProfiles`) with a default and
-limits. It covers the whole call with its retries. `timeout:` in milliseconds
-changes it within the limits. Streams have no deadline.
+Each unary RPC but `ack_delivery` has a timeout profile (SW4-002,
+`Sw4rm.TimeoutProfiles`) with a default and limits. `ack_delivery` has 30 seconds by
+default and no limits. The time covers the whole call with its retries. `timeout:` in milliseconds
+changes it within the limits. Streams have no deadline unless you pass `timeout:`.
 
 The SDK repeats a call that was not sent, or that is safe to repeat, such as a
 heartbeat. A sent message or tool call could take effect twice, so it is repeated
@@ -289,8 +290,9 @@ zero. The Borda strategy takes ranked lists of choices, unlike the Python one.
 
 ### Files
 
-`Sw4rm.Persistence.JsonFile` and `Sw4rm.Secrets.FileBackend` write plain-text JSON that
-only its owner can read. Both refuse a damaged file and leave it as it is. Use a
+`Sw4rm.Persistence.JsonFile` and `Sw4rm.Secrets.FileBackend` write plain-text JSON.
+Only the owner can read a new file. The secrets backend removes the access of others
+to an existing file; `JsonFile` keeps the permissions that it has. Both refuse a damaged file and leave it as it is. Use a
 file from one process at a time.
 
 ```elixir
@@ -326,7 +328,8 @@ Each provider looks for its key in this order and ignores blank values:
 `max_tokens` is 16000 by default. For a model that thinks before it answers, this
 includes the thinking. `temperature` is sent only if you set it, and
 `claude-sonnet-5-6` refuses it. Requests are not repeated and redirects are not
-followed. `stream_query/2` returns the whole answer as one chunk.
+followed. `stream_query/2` of these two returns the whole answer as one chunk. The
+mock returns one for each word.
 
 | Error | Meaning |
 |---|---|
@@ -336,7 +339,7 @@ followed. `stream_query/2` returns the whole answer as one chunk.
 | `{:api_error, status, msg}` | Other API error, or an answer that cannot be used |
 | `{:network, msg}` | Connection-level failure |
 
-All clients share one `Sw4rm.LLM.RateLimiter`. A 429 response lowers the budget to
+The Groq and Anthropic clients share one `Sw4rm.LLM.RateLimiter`. A 429 response lowers the budget to
 70%; after a pause and 20 successes it rises again in steps of 10%. A request that
 is larger than the whole budget fails at once. Pass `rate_limiter: nil` to a
 client to do without.

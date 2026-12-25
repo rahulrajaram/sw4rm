@@ -161,34 +161,32 @@ defmodule Sw4rm.AckManager do
 
   # -- Helpers --
 
+  defp track(s, mid, _direction, _stage) when is_map_key(s.pending, mid),
+    do: {:reply, {:error, {:already_tracked, mid}}, s}
+
   defp track(s, mid, direction, stage) do
     s = if map_size(s.pending) >= @max_records, do: drop_oldest_finished(s), else: s
 
-    cond do
-      Map.has_key?(s.pending, mid) ->
-        {:reply, {:error, {:already_tracked, mid}}, s}
+    if map_size(s.pending) >= @max_records do
+      error =
+        Sw4rm.Error.BufferFull.exception(
+          message: "#{@max_records} messages are tracked and none is finished",
+          current_size: map_size(s.pending),
+          max_size: @max_records
+        )
 
-      map_size(s.pending) >= @max_records ->
-        error =
-          Sw4rm.Error.BufferFull.exception(
-            message: "#{@max_records} messages are tracked and none is finished",
-            current_size: map_size(s.pending),
-            max_size: @max_records
-          )
+      {:reply, {:error, error}, s}
+    else
+      record = %Record{
+        message_id: mid,
+        stage: stage,
+        error_code: :unspecified,
+        direction: direction,
+        timestamp_ms: now(),
+        note: ""
+      }
 
-        {:reply, {:error, error}, s}
-
-      true ->
-        record = %Record{
-          message_id: mid,
-          stage: stage,
-          error_code: :unspecified,
-          direction: direction,
-          timestamp_ms: now(),
-          note: ""
-        }
-
-        {:reply, {:ok, record}, put(s, record)}
+      {:reply, {:ok, record}, put(s, record)}
     end
   end
 

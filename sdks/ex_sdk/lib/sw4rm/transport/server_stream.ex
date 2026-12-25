@@ -243,7 +243,8 @@ defmodule Sw4rm.Transport.ServerStream do
 
   defp response({:done, call}, %{call: call} = state) do
     case state.trailers && List.keyfind(state.trailers, "grpc-status", 0) do
-      {_, "0"} -> finish(state, :done)
+      {_, "0"} when state.buffer == "" -> finish(state, :done)
+      {_, "0"} -> finish(state, error(:internal, "the last message was cut"))
       {_, status} -> finish(state, refused(status, state.trailers))
       nil -> finish(state, unavailable(:closed))
     end

@@ -182,6 +182,13 @@ defmodule Sw4rm.PersistenceTest do
       assert {:ok, [2]} = JsonFile.load_records(store, namespace: "b")
     end
 
+    test "list_namespaces names those in directories", %{store: store} do
+      for name <- ["a", "a/b", "a/b/c"],
+          do: assert({:ok, 1} = JsonFile.save_records(store, [1], namespace: name))
+
+      assert Enum.sort(JsonFile.list_namespaces(store)) == ["a", "a/b", "a/b/c"]
+    end
+
     test "list_namespaces", %{store: store} do
       JsonFile.save_records(store, [1], namespace: "ns1")
       JsonFile.save_records(store, [2], namespace: "ns2")
