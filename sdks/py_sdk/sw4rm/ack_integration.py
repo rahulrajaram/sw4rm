@@ -4,7 +4,8 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional, Callable, List
+from collections import deque
+from typing import Any, Dict, Deque, Optional, Callable, List
 from dataclasses import dataclass
 
 from .clients.router import RouterClient
@@ -42,7 +43,8 @@ def _read_ack(payload: Any, content_type: Optional[str]) -> Dict[str, Any]:
     """Return the fields of an ``Ack`` payload."""
     if not isinstance(payload, bytes):
         return payload
-    if content_type is None or "json" in content_type:
+    # No protobuf Ack starts with a brace. The router tells them apart like this too.
+    if content_type is None or "json" in content_type.lower() or payload.startswith(b"{"):
         return json.loads(payload)
     from .protos import common_pb2
 
@@ -117,6 +119,8 @@ class ACKLifecycleManager:
         # Spec default ACK timeout is 10s; align with spec for symmetry
         self.ack_timeout_seconds = ack_timeout_seconds or 10
         self.error_mapper = error_mapper or DEFAULT_MAPPER
+        # Timed out, but not yet returned by reconcile_acks. Bounded, as nobody may call it.
+        self._timed_out: Deque[PersistentActivityRecord] = deque(maxlen=10_000)
 
     def send_message_with_ack(self, envelope: Dict[str, Any]) -> SendResult:
         """Send a message and track it until its receiver acknowledges it.
@@ -199,13 +203,18 @@ class ACKLifecycleManager:
         try:
             return self.buffer.record_outgoing(envelope)
         except BufferFullError:
-            if not self._time_out_overdue():
+            timed_out = self._time_out_overdue(self._limit_ms())
+            if not timed_out:
                 raise
+            self._timed_out.extend(timed_out)
             return self.buffer.record_outgoing(envelope)
 
-    def _time_out_overdue(self) -> List[PersistentActivityRecord]:
+    def _limit_ms(self) -> int:
+        """The time before which a message must have been sent to be overdue."""
+        return int(time.time() * 1000) - int(self.ack_timeout_seconds * 1000)
+
+    def _time_out_overdue(self, limit: int) -> List[PersistentActivityRecord]:
         """Mark sent messages TIMED_OUT that nobody received in time (spec 11)."""
-        limit = int(time.time() * 1000) - int(self.ack_timeout_seconds * 1000)
         overdue = [
             record for record in self.get_unacked_outgoing()
             if record.ack_stage == C.ACK_STAGE_UNSPECIFIED and record.ts_ms < limit
@@ -315,18 +324,13 @@ class ACKLifecycleManager:
         A sent message without RECEIVED in time becomes TIMED_OUT and is
         returned once. Call this regularly; nothing else runs the timer.
         """
-        now = int(time.time() * 1000)
-        timeout_ms = self.ack_timeout_seconds * 1000
-        
-        stale_records = []
-        for record in self.buffer.unacked():
-            age_ms = now - record.ts_ms
-            if age_ms > timeout_ms:
-                stale_records.append(record)
-
-        if self._time_out_overdue():
+        limit = self._limit_ms()
+        found = self._time_out_overdue(limit)
+        if found:
             self.buffer.flush()
-        return stale_records
+        while self._timed_out:
+            found.append(self._timed_out.popleft())
+        return found + [record for record in self.buffer.unacked() if record.ts_ms < limit]
 
     def auto_ack_received(self, envelope: Dict[str, Any]) -> SendResult:
         """Automatically send RECEIVED ACK for incoming message."""
@@ -404,6 +408,9 @@ class MessageProcessor:
             return SendResult(success=True, message_id=message_id, accepted=True, reason="ACK processed")
 
         token = envelope.get("idempotency_token", "")
+        repeated = self._repeat_outcome(message_id, token)
+        if repeated is not None:
+            return repeated
         keys = [key for key in (message_id and f"id:{message_id}", token and f"token:{token}") if key]
         with self._running_lock:
             first = next((self._running[key] for key in keys if key in self._running), None)
@@ -418,7 +425,7 @@ class MessageProcessor:
                 success=False, message_id=message_id, accepted=False,
                 reason=f"ALREADY_IN_PROGRESS: {first} is still being processed",
             )
-        try:
+        try:  # The first one may have finished since the check above.
             return self._repeat_outcome(message_id, token) or self._process_new(
                 envelope, message_type, message_id
             )

@@ -146,6 +146,56 @@ def test_sending_goes_on_when_nobody_acknowledges(tmp_path):
         agent.buffer.get(f"m{i}").ts_ms -= 11_000
 
 
+def test_what_a_full_buffer_timed_out_is_returned_once(tmp_path):
+    agent = make(tmp_path, max_items=1)
+    agent.manager.send_message_with_ack(message("lost"))
+    agent.buffer.get("lost").ts_ms -= 11_000
+    assert agent.manager.send_message_with_ack(message("next")).success
+    assert [(r.message_id, r.ack_stage) for r in agent.manager.reconcile_acks()] == [
+        ("lost", C.TIMED_OUT)
+    ]
+    assert agent.manager.reconcile_acks() == []
+
+
+def test_a_message_that_times_out_during_the_check_is_returned(tmp_path, monkeypatch):
+    agent = make(tmp_path)
+    agent.manager.send_message_with_ack(message())
+    sent = agent.buffer.get("m1").ts_ms
+    ticks = iter([sent + 10_000])  # at the limit, and then just past it
+    clock = SimpleNamespace(time=lambda: next(ticks, sent + 10_001) / 1000)
+    monkeypatch.setattr("sw4rm.ack_integration.time", clock)
+    found = agent.manager.reconcile_acks() + agent.manager.reconcile_acks()
+    assert [r.message_id for r in found] == ["m1"]
+
+
+@pytest.mark.parametrize("content_type", ["Application/JSON", "", "text/plain"])
+def test_a_json_ack_is_read_whatever_its_content_type(tmp_path, content_type):
+    agent = make(tmp_path)
+    agent.manager.send_message_with_ack(message())
+    ack = {**ack_for("m1", C.READ), "content_type": content_type}
+    assert agent.manager.process_incoming_ack(ack).ack_stage == C.READ
+
+
+def test_repeats_of_finished_work_at_the_same_time_get_its_outcome(tmp_path):
+    agent = make(tmp_path)
+    agent.processor.set_default_handler(lambda envelope: None)
+    agent.processor.process_message(message(idempotency_token="t"))
+    send, results = agent.manager.router.send_message, []
+
+    def send_message(envelope):
+        if not results:  # another repeat arrives while the first one is answered
+            results.append(None)
+            results.append(agent.processor.process_message(message("m3", idempotency_token="t")))
+        return send(envelope)
+
+    agent.manager.router.send_message = send_message
+    assert agent.processor.process_message(message("m2", idempotency_token="t")).success
+    assert results[1].success
+    assert {a["ack_for_message_id"]: a["ack_stage"] for a in agent.acks()} == {
+        "m1": F, "m2": F, "m3": F
+    }
+
+
 R, F = C.RECEIVED, C.FULFILLED
 
 
