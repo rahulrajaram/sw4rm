@@ -27,6 +27,11 @@
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
 
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
+
 (ql:quickload :sw4rm-sdk)
 
 (defpackage #:negotiation-debate-example
@@ -37,7 +42,7 @@
 ;;; ---------------------------------------------------------------------------
 ;;; In-Memory Negotiation Room Store
 ;;; ---------------------------------------------------------------------------
-;;; Since the negotiation-room-client uses gRPC stubs, we implement a local
+;;; The negotiation-room-client is not implemented, so this example has a local
 ;;; store to demonstrate the full negotiation lifecycle.
 
 (defvar *proposals* (make-hash-table :test 'equal)

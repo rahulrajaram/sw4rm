@@ -5,22 +5,21 @@ This directory contains runnable Common Lisp reference examples for the SW4RM SD
 ## Prerequisites
 
 - SBCL 2.3+ or a comparable Common Lisp implementation
-- Quicklisp installed
-- `sdks/cl_sdk` available on your ASDF source path
-- `ql:quickload :sw4rm-sdk` before running the examples
+- Quicklisp installed in `~/quicklisp`, and the system packages from the
+  [SDK README](../README.md#install). Each example loads the SDK it belongs to.
 
 ## Example Matrix
 
 | Example | What it shows | Fidelity |
 |---|---|---|
-| `echo-agent.lisp` | Basic agent lifecycle, envelope construction, and router call pattern | Stub transport demo |
-| `advanced-agent.lisp` | Three-ID envelopes, ACK tracking, activity buffer, persistence, worktree binding | Stub transport demo |
+| `echo-agent.lisp` | Basic agent lifecycle, envelope construction, and router call | Sends one message to a router; says so if none runs |
+| `advanced-agent.lisp` | Three-ID envelopes, ACK tracking, activity buffer, persistence, worktree binding | Local, except one call to a worktree service |
 | `handoff-example.lisp` | Handoff lifecycle and context preservation | Local in-memory demo |
 | `hitl-escalation.lisp` | HITL escalation flows and decision handling | Mock service demo |
 | `negotiation-debate.lisp` | Negotiation room flow with producer/critic/coordinator roles | Local in-memory demo |
 | `negotiation-voting.lisp` | Negotiation events and voting aggregation strategies | Local demo |
 | `secret-management.lisp` | File-backed secret storage and resolver behavior | Local demo |
-| `tool-streaming.lisp` | Tool registration, unary calls, streaming calls, cancellation | Stub transport demo |
+| `tool-streaming.lisp` | Tool registration, unary calls, streaming calls, cancellation | Calls connector and tool services; says so if none runs |
 | `workflow-orchestration.lisp` | DAG workflow planning and execution | Local engine demo |
 
 ## Quick Start
@@ -42,5 +41,4 @@ sbcl --load examples/workflow-orchestration.lisp
 ## Notes
 
 - `echo-agent.lisp` and `advanced-agent.lisp` are the best examples for understanding the agent runtime surface.
-- `tool-streaming.lisp` shows the client call shape even though the transport is stubbed in the example.
 - `secret-management.lisp` is completely local and is a good starting point for understanding the SDK extension layer.

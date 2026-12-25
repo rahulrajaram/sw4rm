@@ -226,15 +226,28 @@
    :updated-at (cdr (assoc :updated-at alist))
    :metadata (cdr (assoc :metadata alist))))
 
+(defparameter *policy-fields*
+  '(:policy-id :name :description :rules :enabled :created-at :updated-at :metadata))
+
 (defun read-policies (file-path)
   "Return the policies stored in FILE-PATH. Anything else in it is an error."
-  (with-open-file (stream file-path :direction :input)
-    (let ((policies (mapcar #'alist-to-policy (json:decode-json stream))))
-      (when (peek-char t stream nil)
-        (error "Unexpected text after the policies"))
-      (unless (every #'policy-policy-id policies)
-        (error "A policy has no ID"))
-      policies)))
+  (loop for entry in (%read-state-file file-path)
+        do (unless (and (consp entry) (every #'consp entry)
+                        (stringp (cdr (assoc :policy-id entry))))
+             (error "A policy has no ID"))
+           ;; Dropping an unknown field would lose it on the next save.
+           (dolist (field entry)
+             (unless (member (car field) *policy-fields*)
+               (error "Unknown policy field ~A. The file was written by a newer version"
+                      (car field))))
+        collect (alist-to-policy entry)))
+
+(defun %policy-table (file-path)
+  "Return the policies in FILE-PATH as a hash table, or NIL if there is no file."
+  (when (probe-file file-path)
+    (let ((table (make-hash-table :test 'equal)))
+      (dolist (policy (read-policies file-path) table)
+        (setf (gethash (policy-policy-id policy) table) policy)))))
 
 (defun load-policies-from-file (store)
   "Load policies from JSON file into cache.
@@ -248,36 +261,35 @@
    Signals:
      POLICY-STORE-ERROR: If the file cannot be read"
   (bt:with-lock-held ((store-lock store))
-    (let ((file-path (store-file-path store)))
-      (when (probe-file file-path)
-        (handler-case
-            (let ((policies (read-policies file-path)))
-              (clrhash (store-cache store))
-              (dolist (policy policies)
-                (setf (gethash (policy-policy-id policy) (store-cache store)) policy)))
-          (error (e)
-            (error 'policy-store-error
-                   :store store
-                   :operation :load
-                   :reason (format nil "~A: ~A" file-path e))))))))
-
-(defun save-policies-to-file (store)
-  "Save policies from cache to JSON file. The caller holds the store's lock.
-
-   Args:
-     store: json-file-policy-store instance"
-  (let ((file-path (store-file-path store))
-        (policies nil))
-    ;; Build list of policy alists
-    (maphash (lambda (id policy)
-               (declare (ignore id))
-               (push (policy-to-alist policy) policies))
-             (store-cache store))
-    ;; Write to file
     (handler-case
-        (progn
-          (ensure-directories-exist file-path)
-          (%atomic-json-write file-path policies))
+        (let ((table (%policy-table (store-file-path store))))
+          (when table
+            (setf (store-cache store) table)))
+      (error (e)
+        (error 'policy-store-error
+               :store store
+               :operation :load
+               :reason (format nil "~A: ~A" (store-file-path store) e))))))
+
+(defun %update-policies (store function)
+  "Apply FUNCTION to the policies now in the file. Save them if it returns true.
+
+The file is read again under a lock, so that changes by other processes are kept.
+The cache changes only after the save. A new file has mode 0600."
+  (bt:with-lock-held ((store-lock store))
+    (handler-case
+        (let ((path (store-file-path store)))
+          (%call-with-state-file-lock
+           path
+           (lambda ()
+             (let* ((table (or (%policy-table path)
+                               (alexandria:copy-hash-table (store-cache store))))
+                    (value (funcall function table)))
+               (when value
+                 (%atomic-json-write
+                  path (mapcar #'policy-to-alist (alexandria:hash-table-values table))))
+               (setf (store-cache store) table)
+               value))))
       (error (e)
         (error 'policy-store-error
                :store store
@@ -304,15 +316,14 @@
 
    Returns:
      The policy-id"
-  (bt:with-lock-held ((store-lock store))
-    (unless (policy-policy-id policy)
-      (setf (policy-policy-id policy)
-            (format nil "policy-~A-~A" (get-universal-time) (random 1000000))))
-
-    (setf (policy-updated-at policy) (get-universal-time))
-    (setf (gethash (policy-policy-id policy) (store-cache store)) policy)
-    (save-policies-to-file store)
-    (policy-policy-id policy)))
+  (unless (policy-policy-id policy)
+    (setf (policy-policy-id policy)
+          (format nil "policy-~A-~A" (get-universal-time) (random 1000000))))
+  (setf (policy-updated-at policy) (get-universal-time))
+  (%update-policies store
+                    (lambda (table)
+                      (setf (gethash (policy-policy-id policy) table) policy)
+                      (policy-policy-id policy))))
 
 (defmethod delete-policy ((store json-file-policy-store) policy-id)
   "Delete a policy from the JSON file store.
@@ -323,11 +334,7 @@
 
    Returns:
      T if deleted, NIL if not found"
-  (bt:with-lock-held ((store-lock store))
-    (let ((existed (remhash policy-id (store-cache store))))
-      (when existed
-        (save-policies-to-file store))
-      existed)))
+  (%update-policies store (lambda (table) (remhash policy-id table))))
 
 (defmethod list-policies ((store json-file-policy-store) &key (enabled-only nil))
   "List all policies in the JSON file store.
@@ -367,7 +374,7 @@
       (make-instance 'json-file-policy-store :file-path file-path)
       (make-instance 'json-file-policy-store)))
 
-(defun create-policy (&key policy-id name description rules enabled metadata)
+(defun create-policy (&key policy-id name description rules (enabled t) metadata)
   "Create a policy struct.
 
    Args:
@@ -386,5 +393,5 @@
    :name name
    :description description
    :rules rules
-   :enabled (if (null enabled) t enabled)
+   :enabled (and enabled t)
    :metadata metadata))

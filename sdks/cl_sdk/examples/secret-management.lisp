@@ -27,6 +27,11 @@
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
 
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
+
 (ql:quickload :sw4rm-sdk)
 
 (defpackage #:secret-management-example
@@ -125,10 +130,9 @@
 ;; the file backend is checked.
 (defvar *resolver* (make-instance 'secret-resolver))
 
-;; Backends are queried in the order they appear in the list.
-;; add-backend pushes to front, so we add file first, then env.
-(add-backend *resolver* *file-backend*)
+;; Backends are queried in the order they were added.
 (add-backend *resolver* *env-backend*)
+(add-backend *resolver* *file-backend*)
 
 (format t ";;   Resolver backends: env -> file~%")
 

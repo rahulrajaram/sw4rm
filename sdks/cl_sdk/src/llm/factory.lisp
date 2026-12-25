@@ -11,13 +11,16 @@
 ;;;; Factory Function
 ;;;; ====================================================================
 
+(defvar *mock-default-warned* nil
+  "True after the warning about the mock default was given.")
+
 (defun create-llm-client (&key client-type model api-key)
   "Create an LLM client based on environment or explicit type.
 
 This factory function creates the appropriate LLM client based on:
   1. Explicit CLIENT-TYPE parameter
   2. LLM_CLIENT_TYPE environment variable
-  3. Default to \"mock\"
+  3. Default to \"mock\", which returns canned text. A warning says so once.
 
 Environment variables:
   LLM_CLIENT_TYPE:    \"groq\", \"anthropic\", or \"mock\" (default: \"mock\")
@@ -50,12 +53,16 @@ Example:
   ;; Via environment variables
   ;; (setf (uiop:getenv \"LLM_CLIENT_TYPE\") \"anthropic\")
   (create-llm-client)"
-  (let* ((resolved-type (or client-type
-                            (uiop:getenv "LLM_CLIENT_TYPE")
-                            "mock"))
+  (declare (optimize (debug 0)))        ; keeps the key out of backtraces
+  (let* ((chosen-type (or (%non-empty client-type)
+                          (%non-empty (uiop:getenv "LLM_CLIENT_TYPE"))))
+         (resolved-type (or chosen-type "mock"))
          (type-lower (string-downcase resolved-type))
          (resolved-model (or model
-                             (uiop:getenv "LLM_DEFAULT_MODEL"))))
+                             (%non-empty (uiop:getenv "LLM_DEFAULT_MODEL")))))
+    (unless (or chosen-type *mock-default-warned*)
+      (setf *mock-default-warned* t)
+      (warn "LLM_CLIENT_TYPE is not set: using the mock client, which returns canned text"))
     (cond
       ((string= type-lower "mock")
        (make-mock-llm-client :model (or resolved-model "mock-model")))

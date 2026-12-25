@@ -107,6 +107,10 @@ Returns:
 
 ;;;; ACK Manager Class
 
+(defconstant +max-finished-acks+ 10000
+  "Finished records that an ACK-MANAGER keeps at most, about. Spec section 10.1
+lets it remove the oldest finished ones, never an unfinished one.")
+
 (defclass ack-manager ()
   ((pending-acks
     :accessor ack-manager-pending-acks
@@ -115,6 +119,10 @@ Returns:
     :documentation "Hash table mapping message-id (string) to ack-record.
                     Contains all messages currently being tracked for ACK lifecycle.")
 
+   (next-sweep
+    :initform +max-finished-acks+
+    :accessor ack-manager-next-sweep
+    :documentation "Number of records at which finished ones are removed.")
    (agent-id
     :initarg :agent-id
     :accessor ack-manager-agent-id
@@ -236,8 +244,9 @@ Signals:
   (:documentation "Update the ACK stage for a tracked message.
 
 Transitions the ack-record to the given stage, optionally setting an
-error code and annotation. Stage transitions are not validated against
-a state machine; callers are responsible for logical stage ordering.
+error code and annotation. The first final stage stays: a later ACK, one for
+an earlier stage and one with an unknown stage are logged with WARN and
+change nothing.
 
 Args:
   MANAGER: ACK-MANAGER instance.
@@ -270,8 +279,10 @@ Returns:
   (:documentation "Find messages that have exceeded the ACK timeout threshold.
 
 Scans all pending (non-terminal) ack-records and returns those whose
-age exceeds ACK-TIMEOUT-SECONDS. These records are candidates for
-retry, escalation, or TIMED_OUT stage transition.
+age exceeds ACK-TIMEOUT-SECONDS. An outgoing one for which no ACK has arrived
+moves to TIMED_OUT with +ACK-TIMEOUT+. These records are candidates for retry
+or escalation. No timer calls this function: the application has to, for
+example every second.
 
 Per spec section 11, the default timeout is 10 seconds.
 
@@ -313,6 +324,7 @@ then stores it in the pending-acks table keyed by message-id."
                                      :stage +ack-stage-unspecified+
                                      :direction :out)))
         (setf (gethash message-id table) record)
+        (%remove-finished-acks mgr)
         record))))
 
 (defmethod track-incoming ((mgr ack-manager) message-id)
@@ -331,6 +343,7 @@ the message has already been delivered by the transport layer."
                                      :stage +received+
                                      :direction :in)))
         (setf (gethash message-id table) record)
+        (%remove-finished-acks mgr)
         record))))
 
 (defmethod update-ack ((mgr ack-manager) message-id stage
@@ -347,12 +360,35 @@ or note are supplied, those fields are also updated."
         (error 'sw4rm-error
                :message (format nil "message-id ~S is not tracked" message-id)
                :error-code +internal-error+))
-      (setf (ack-record-stage record) stage)
-      (when error-code-supplied-p
-        (setf (ack-record-error-code record) error-code))
-      (when note-supplied-p
-        (setf (ack-record-note record) note))
+      (cond
+        ((not (typep stage `(integer ,+received+ ,+timed-out+)))
+         (warn "Ignored the unknown ACK stage ~S for message ~A" stage message-id))
+        ((or (terminal-ack-stage-p (ack-record-stage record))
+             (< stage (ack-record-stage record)))
+         (unless (= stage (ack-record-stage record))
+           (warn "Ignored a late ACK for message ~A at ~D: stage ~D after stage ~D"
+                 message-id (current-time-ms) stage (ack-record-stage record))))
+        (t
+         (setf (ack-record-stage record) stage)
+         (when error-code-supplied-p
+           (setf (ack-record-error-code record) error-code))
+         (when note-supplied-p
+           (setf (ack-record-note record) note))))
       record)))
+
+(defun %remove-finished-acks (manager)
+  "Remove the oldest finished records when there are too many. Hold the lock."
+  (let ((table (ack-manager-pending-acks manager)))
+    (when (>= (hash-table-count table) (ack-manager-next-sweep manager))
+      (let ((finished (sort (loop for record being the hash-values of table
+                                  when (terminal-ack-stage-p (ack-record-stage record))
+                                    collect record)
+                            #'< :key #'ack-record-timestamp-ms)))
+        (loop repeat (- (length finished) (floor +max-finished-acks+ 2))
+              for record in finished
+              do (remhash (ack-record-message-id record) table)))
+      (setf (ack-manager-next-sweep manager)
+            (+ (hash-table-count table) (floor +max-finished-acks+ 2))))))
 
 (defmethod get-unacked ((mgr ack-manager) &key (direction nil))
   "Get messages that have not yet reached a terminal ACK stage.
@@ -383,6 +419,10 @@ and returns all non-terminal ack-records older than that threshold."
                  (declare (ignore id))
                  (when (and (not (terminal-ack-stage-p (ack-record-stage record)))
                             (> (- now (ack-record-timestamp-ms record)) timeout-ms))
+                   (when (and (eq (ack-record-direction record) :out)
+                              (= (ack-record-stage record) +ack-stage-unspecified+))
+                     (setf (ack-record-stage record) +timed-out+
+                           (ack-record-error-code record) +ack-timeout+))
                    (push record stale)))
                (ack-manager-pending-acks mgr))
       stale)))

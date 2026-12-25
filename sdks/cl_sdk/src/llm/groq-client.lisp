@@ -17,7 +17,7 @@
 ;;;; Constants
 ;;;; ====================================================================
 
-(defparameter +groq-default-model+ "llama-3.3-70b-versatile"
+(defparameter +groq-default-model+ "openai/gpt-oss-120b"
   "Default Groq model used when no model is specified.")
 
 (defparameter +groq-api-url+ "https://api.groq.com/openai/v1/chat/completions"
@@ -34,6 +34,11 @@
     :initform 120
     :type integer
     :documentation "HTTP request timeout in seconds.")
+   (api-url
+    :accessor groq-client-api-url
+    :initform nil
+    :type (or string null)
+    :documentation "Address that requests are sent to, or NIL for +GROQ-API-URL+.")
    (rate-limiter
     :accessor groq-client-rate-limiter
     :documentation "Token-bucket rate limiter instance."))
@@ -54,7 +59,7 @@ Environment variables:
 Args:
   api-key: String or NIL, explicit API key.
   model:   String or NIL, default model (falls back to GROQ_DEFAULT_MODEL
-           env var, then to llama-3.3-70b-versatile).
+           env var, then to openai/gpt-oss-120b).
   timeout: Integer or NIL, HTTP timeout in seconds (default: 120).
 
 Returns:
@@ -62,13 +67,12 @@ Returns:
 
 Signals:
   llm-authentication-error: If no API key can be resolved."
+  (declare (optimize (debug 0)))        ; keeps the key out of backtraces
   (let* ((resolved-model (or model
-                             (uiop:getenv "GROQ_DEFAULT_MODEL")
+                             (%non-empty (uiop:getenv "GROQ_DEFAULT_MODEL"))
                              +groq-default-model+))
-         (env-key (let ((k (uiop:getenv "GROQ_API_KEY")))
-                    (when (and k (plusp (length k)))
-                      (string-trim '(#\Space #\Tab #\Newline #\Return) k))))
-         (resolved-key (or api-key
+         (env-key (%non-empty (uiop:getenv "GROQ_API_KEY")))
+         (resolved-key (or (%non-empty api-key)
                            env-key
                            (load-key-from-file ".groq")))
          (client (make-instance 'groq-client
@@ -98,13 +102,14 @@ Args:
 Returns:
   String, the JSON-encoded request body."
   (jojo:to-json
-   (list :|model| model
+   (list* :|model| model
          :|messages| (mapcar (lambda (msg)
                                (list :|role| (getf msg :role)
                                      :|content| (getf msg :content)))
                              messages)
          :|max_tokens| max-tokens
-         :|temperature| (coerce temperature 'single-float))))
+         (when temperature
+           (list :|temperature| (coerce temperature 'single-float))))))
 
 (defun %groq-parse-response (body)
   "Parse a Groq chat completion JSON response into an LLM response plist.
@@ -117,12 +122,12 @@ Returns:
 
 Signals:
   llm-error: If the response cannot be parsed or has no choices."
-  (let* ((parsed (jojo:parse body))
+  (let* ((parsed (%llm-parse-json "Groq" body))
          (choices (getf parsed :|choices|))
          (model (getf parsed :|model|)))
     (unless (and choices (listp choices) (plusp (length choices)))
       (error 'llm-error
-             :message (format nil "Groq API returned no choices: ~A" body)))
+             :message "Groq API returned no choices"))
     (let* ((choice (first choices))
            (message (getf choice :|message|))
            (content (or (getf message :|content|) ""))
@@ -142,13 +147,13 @@ Args:
   body:        String, the response body.
 
 Signals:
-  llm-authentication-error:  On 401 or 403.
+  llm-authentication-error:  On 401, 402 or 403.
   llm-rate-limit-error:      On 429.
   llm-timeout-error:         On 408 or 504.
   llm-context-length-error:  When error code is context_length_exceeded.
   llm-error:                 On all other error codes."
   (cond
-    ((or (= status-code 401) (= status-code 403))
+    ((member status-code '(401 402 403))
      (error 'llm-authentication-error
             :message (format nil "Groq auth failed (HTTP ~D): ~A" status-code body)))
     ((= status-code 429)
@@ -170,7 +175,7 @@ Signals:
 ;;;; ====================================================================
 
 (defmethod llm-query ((client groq-client) prompt
-                      &key system-prompt (max-tokens 4096) (temperature 1.0) model)
+                      &key system-prompt (max-tokens 4096) temperature model)
   "Send a query to the Groq API and return a complete response.
 
 Acquires tokens from the rate limiter before making the HTTP call.
@@ -182,14 +187,14 @@ Args:
   prompt:        String, the user prompt.
   system-prompt: String or NIL, optional system prompt.
   max-tokens:    Integer, maximum tokens to generate (default: 4096).
-  temperature:   Float, sampling temperature (default: 1.0).
+  temperature:   Number or NIL. It is sent only if it is given.
   model:         String or NIL, override the default model.
 
 Returns:
   A plist (:content ... :model ... :usage ...).
 
 Signals:
-  llm-authentication-error: On 401/403.
+  llm-authentication-error: On 401/402/403.
   llm-rate-limit-error:     On 429.
   llm-timeout-error:        On request timeout.
   llm-error:                On other API errors."
@@ -203,37 +208,15 @@ Signals:
          (request-body (%groq-build-request-body use-model messages max-tokens temperature)))
     ;; Acquire rate-limit tokens
     (acquire rate-limiter estimated)
-    ;; Make HTTP request -- catch network errors separately from HTTP errors
     (multiple-value-bind (body status-code)
-        (handler-case
-            (drakma:http-request +groq-api-url+
-                                 :method :post
-                                 :content-type "application/json"
-                                 :additional-headers
-                                 `(("Authorization" . ,(format nil "Bearer ~A"
-                                                               (llm-client-api-key client))))
-                                 :content request-body
-                                 :connection-timeout (groq-client-timeout client)
-                                 :want-stream nil)
-          (error (e)
-            ;; Network-level errors from drakma/usocket.
-            ;; Heuristic: if the printed condition mentions "timeout", treat
-            ;; it as a timeout; otherwise treat it as a generic LLM error.
-            (let ((msg (format nil "~A" e)))
-              (if (search "timeout" (string-downcase msg))
-                  (error 'llm-timeout-error
-                         :message (format nil "Groq request timed out: ~A" msg))
-                  (error 'llm-error
-                         :message (format nil "Groq network error: ~A" msg))))))
-      ;; Ensure body is a string
-      (let ((body-str (if (typep body '(simple-array (unsigned-byte 8) (*)))
-                          (babel:octets-to-string body :encoding :utf-8)
-                          (if (stringp body) body (format nil "~A" body)))))
-        (unless (= status-code 200)
-          ;; Record rate limit before signaling
-          (when (= status-code 429)
-            (record-rate-limit rate-limiter))
-          (%groq-handle-http-error status-code body-str))
-        ;; Success
-        (record-success rate-limiter)
-        (%groq-parse-response body-str)))))
+        (%llm-post client "Groq" (or (groq-client-api-url client) +groq-api-url+)
+                    (lambda ()
+                      `(("Authorization" . ,(format nil "Bearer ~A" (llm-client-api-key client)))))
+                    request-body (groq-client-timeout client))
+      (unless (= status-code 200)
+        ;; Record rate limit before signaling
+        (when (= status-code 429)
+          (record-rate-limit rate-limiter))
+        (%groq-handle-http-error status-code body))
+      (record-success rate-limiter)
+      (%groq-parse-response body))))

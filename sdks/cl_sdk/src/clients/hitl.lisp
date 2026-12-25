@@ -37,43 +37,29 @@ help the human make an informed decision.
 Args:
   client: The hitl-client instance.
   invocation: HITL invocation plist with:
-    :correlation-id (string) - Workflow/task correlation ID
-    :reason-type (keyword) - Reason for escalation (:low-confidence,
-                             :high-risk, :policy-required, :ambiguous)
-    :context (string) - Detailed context for the human reviewer
-    :options (list of plists) - Decision options, each with:
-      :option-id (string) - Unique option identifier
-      :label (string) - Human-readable label
-      :description (string) - Detailed description
-      :risk-level (keyword) - :low, :medium, :high
-    :metadata (alist, optional) - Additional metadata
-    :timeout-seconds (integer, optional) - Decision timeout
+    :reason-type (integer) - HitlReasonType, for example +SECURITY-APPROVAL+
+    :context (string or bytes) - Detailed context for the human reviewer
+    :proposed-actions (list of strings) - Actions to choose from
+    :priority (integer, optional) - Default 0
+    :timeout-seconds (integer, optional) - How long to wait for the decision.
+      Without it, the call waits for the timeout of the client: 30 seconds by
+      default, which is short for a person.
 
 Returns:
   Decision response plist with:
-    :decision-id (string) - Unique decision identifier
-    :selected-option (string) - Option ID selected by human
-    :notes (string, optional) - Human reviewer notes
-    :decided-by (string) - Human operator identifier
-    :decided-at (timestamp) - Decision timestamp
+    :action (string) - The action that was chosen
+    :decision-payload (bytes) - Additional data
+    :rationale (string) - Explanation of the reviewer
 
 Signals:
   RPC-ERROR: If escalation fails or times out.
 
 Example:
   (escalate client
-            (list :correlation-id \"task-123\"
-                  :reason-type :high-risk
+            (list :reason-type +security-approval+
                   :context \"About to delete production database table 'users'\"
-                  :options (list (list :option-id \"proceed\"
-                                       :label \"Proceed\"
-                                       :description \"Delete the table\"
-                                       :risk-level :high)
-                                 (list :option-id \"cancel\"
-                                       :label \"Cancel\"
-                                       :description \"Abort the operation\"
-                                       :risk-level :low))
-                  :timeout-seconds 300))"))
+                  :proposed-actions '(\"proceed\" \"cancel\")
+                  :timeout-seconds 3600))"))
 
 (defmethod escalate ((client hitl-client) invocation)
   (ensure-connected client)
@@ -83,7 +69,10 @@ Example:
                             (client-channel client)
                             "/sw4rm.hitl.HitlService/Decide"
                             request-bytes
-                            :deadline-ms (client-timeout-ms client))))
+                            :deadline-ms (let ((seconds (getf invocation :timeout-seconds)))
+                                           (if seconds
+                                               (* 1000 seconds)
+                                               (client-timeout-ms client))))))
       (decode-hitl-decision response-bytes))))
 
 (defgeneric respond (client decision-id selected-option &optional notes)

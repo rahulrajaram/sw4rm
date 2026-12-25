@@ -17,7 +17,7 @@
 ;;;; Constants
 ;;;; ====================================================================
 
-(defparameter +anthropic-default-model+ "claude-sonnet-4-20250514"
+(defparameter +anthropic-default-model+ "claude-sonnet-5-6"
   "Default Anthropic model used when no model is specified.")
 
 (defparameter +anthropic-api-url+ "https://api.anthropic.com/v1/messages"
@@ -37,6 +37,11 @@
     :initform 300
     :type integer
     :documentation "HTTP request timeout in seconds.")
+   (api-url
+    :accessor anthropic-client-api-url
+    :initform nil
+    :type (or string null)
+    :documentation "Address that requests are sent to, or NIL for +ANTHROPIC-API-URL+.")
    (rate-limiter
     :accessor anthropic-client-rate-limiter
     :documentation "Token-bucket rate limiter instance."))
@@ -57,7 +62,7 @@ Environment variables:
 Args:
   api-key: String or NIL, explicit API key.
   model:   String or NIL, default model (falls back to ANTHROPIC_DEFAULT_MODEL
-           env var, then to claude-sonnet-4-20250514).
+           env var, then to claude-sonnet-5-6).
   timeout: Integer or NIL, HTTP timeout in seconds (default: 300).
 
 Returns:
@@ -65,13 +70,12 @@ Returns:
 
 Signals:
   llm-authentication-error: If no API key can be resolved."
+  (declare (optimize (debug 0)))        ; keeps the key out of backtraces
   (let* ((resolved-model (or model
-                             (uiop:getenv "ANTHROPIC_DEFAULT_MODEL")
+                             (%non-empty (uiop:getenv "ANTHROPIC_DEFAULT_MODEL"))
                              +anthropic-default-model+))
-         (env-key (let ((k (uiop:getenv "ANTHROPIC_API_KEY")))
-                    (when (and k (plusp (length k)))
-                      (string-trim '(#\Space #\Tab #\Newline #\Return) k))))
-         (resolved-key (or api-key
+         (env-key (%non-empty (uiop:getenv "ANTHROPIC_API_KEY")))
+         (resolved-key (or (%non-empty api-key)
                            env-key
                            (load-key-from-file ".anthropic")))
          (client (make-instance 'anthropic-client
@@ -100,18 +104,19 @@ Args:
   model:         String, model identifier.
   messages:      List of (:role \"...\" :content \"...\") plists.
   max-tokens:    Integer, maximum tokens to generate.
-  temperature:   Number, sampling temperature.
+  temperature:   Number or NIL, sampling temperature. NIL leaves it out.
   system-prompt: String or NIL, system prompt (sent as top-level field).
 
 Returns:
   String, the JSON-encoded request body."
-  (let ((body (list :|model| model
+  (let ((body (list* :|model| model
                     :|messages| (mapcar (lambda (msg)
                                          (list :|role| (getf msg :role)
                                                :|content| (getf msg :content)))
                                        messages)
                     :|max_tokens| max-tokens
-                    :|temperature| (coerce temperature 'single-float))))
+                    (when temperature
+                      (list :|temperature| (coerce temperature 'single-float))))))
     (when system-prompt
       (setf body (append body (list :|system| system-prompt))))
     (jojo:to-json body)))
@@ -128,11 +133,15 @@ Returns:
   A plist (:content ... :model ... :usage ...).
 
 Signals:
-  llm-error: If the response cannot be parsed."
-  (let* ((parsed (jojo:parse body))
+  llm-error: If the response cannot be parsed, or if it reached the token limit
+             before the model wrote any text."
+  (let* ((parsed (%llm-parse-json "Anthropic" body))
          (model (getf parsed :|model|))
          (content-blocks (getf parsed :|content|))
+         (stop-reason (getf parsed :|stop_reason|))
          (usage-data (getf parsed :|usage|)))
+    (unless (listp content-blocks)
+      (error 'llm-error :message "Anthropic sent a reply without content blocks"))
     ;; Extract text from content blocks
     (let* ((text-parts
              (loop for block in (or content-blocks '())
@@ -151,9 +160,13 @@ Signals:
                               0))
            (usage (list :input-tokens input-tokens
                         :output-tokens output-tokens)))
+      (when (and (equal stop-reason "max_tokens") (string= content ""))
+        (error 'llm-error
+               :message "Anthropic reached max_tokens before it wrote any text. Raise :max-tokens"))
       (make-llm-response :content content
                          :model (or model "unknown")
-                         :usage usage))))
+                         :usage usage
+                         :metadata (list :stop-reason stop-reason)))))
 
 (defun %anthropic-handle-http-error (status-code body)
   "Signal the appropriate condition for an HTTP error from Anthropic.
@@ -163,14 +176,14 @@ Args:
   body:        String, the response body.
 
 Signals:
-  llm-authentication-error:  On 401 or 403, or billing-related errors.
+  llm-authentication-error:  On 401, 402 or 403, or billing-related errors.
   llm-rate-limit-error:      On 429.
   llm-timeout-error:         On 408 or 504.
   llm-context-length-error:  On invalid_request_error mentioning context/token limits.
   llm-error:                 On all other error codes."
   (let ((lower-body (string-downcase body)))
     (cond
-      ((or (= status-code 401) (= status-code 403))
+      ((member status-code '(401 402 403))
        (error 'llm-authentication-error
               :message (format nil "Anthropic auth failed (HTTP ~D): ~A" status-code body)))
       ((= status-code 429)
@@ -182,7 +195,7 @@ Signals:
       ;; Anthropic context length: invalid_request_error with context/token mention
       ((and (search "invalid_request_error" lower-body)
             (or (search "context" lower-body)
-                (search "token" lower-body)))
+                (search "prompt is too long" lower-body)))
        (error 'llm-context-length-error
               :message (format nil "Anthropic context length exceeded (HTTP ~D): ~A" status-code body)))
       ;; Check for billing errors in the body
@@ -199,7 +212,7 @@ Signals:
 ;;;; ====================================================================
 
 (defmethod llm-query ((client anthropic-client) prompt
-                      &key system-prompt (max-tokens 4096) (temperature 1.0) model)
+                      &key system-prompt (max-tokens 16000) temperature model)
   "Send a query to the Anthropic API and return a complete response.
 
 Acquires tokens from the rate limiter before making the HTTP call.
@@ -215,15 +228,16 @@ Args:
   client:        An anthropic-client instance.
   prompt:        String, the user prompt.
   system-prompt: String or NIL, optional system prompt (top-level field).
-  max-tokens:    Integer, maximum tokens to generate (default: 4096).
-  temperature:   Float, sampling temperature (default: 1.0).
+  max-tokens:    Integer, maximum tokens to generate, thinking included
+                 (default: 16000).
+  temperature:   Number or NIL. It is sent only if it is given.
   model:         String or NIL, override the default model.
 
 Returns:
   A plist (:content ... :model ... :usage ...).
 
 Signals:
-  llm-authentication-error: On 401/403 or billing errors.
+  llm-authentication-error: On 401/402/403 or billing errors.
   llm-rate-limit-error:     On 429.
   llm-timeout-error:        On request timeout.
   llm-error:                On other API errors."
@@ -235,37 +249,16 @@ Signals:
                         use-model messages max-tokens temperature system-prompt)))
     ;; Acquire rate-limit tokens
     (acquire rate-limiter estimated)
-    ;; Make HTTP request -- catch network errors separately from HTTP errors
     (multiple-value-bind (body status-code)
-        (handler-case
-            (drakma:http-request +anthropic-api-url+
-                                 :method :post
-                                 :content-type "application/json"
-                                 :additional-headers
-                                 `(("x-api-key" . ,(llm-client-api-key client))
-                                   ("anthropic-version" . ,+anthropic-api-version+))
-                                 :content request-body
-                                 :connection-timeout (anthropic-client-timeout client)
-                                 :want-stream nil)
-          (error (e)
-            ;; Network-level errors from drakma/usocket.
-            ;; Heuristic: if the printed condition mentions "timeout", treat
-            ;; it as a timeout; otherwise treat it as a generic LLM error.
-            (let ((msg (format nil "~A" e)))
-              (if (search "timeout" (string-downcase msg))
-                  (error 'llm-timeout-error
-                         :message (format nil "Anthropic request timed out: ~A" msg))
-                  (error 'llm-error
-                         :message (format nil "Anthropic network error: ~A" msg))))))
-      ;; Ensure body is a string
-      (let ((body-str (if (typep body '(simple-array (unsigned-byte 8) (*)))
-                          (babel:octets-to-string body :encoding :utf-8)
-                          (if (stringp body) body (format nil "~A" body)))))
-        (unless (= status-code 200)
-          ;; Record rate limit before signaling
-          (when (= status-code 429)
-            (record-rate-limit rate-limiter))
-          (%anthropic-handle-http-error status-code body-str))
-        ;; Success
-        (record-success rate-limiter)
-        (%anthropic-parse-response body-str)))))
+        (%llm-post client "Anthropic" (or (anthropic-client-api-url client) +anthropic-api-url+)
+                    (lambda ()
+                      `(("x-api-key" . ,(llm-client-api-key client))
+                        ("anthropic-version" . ,+anthropic-api-version+)))
+                    request-body (anthropic-client-timeout client))
+      (unless (= status-code 200)
+        ;; Record rate limit before signaling
+        (when (= status-code 429)
+          (record-rate-limit rate-limiter))
+        (%anthropic-handle-http-error status-code body))
+      (record-success rate-limiter)
+      (%anthropic-parse-response body))))

@@ -22,20 +22,24 @@
   ((address
     :initarg :address
     :accessor client-address
-    :type string
-    :documentation "gRPC service address (e.g., \"localhost:50051\").")
+    :initform nil
+    :type (or null string)
+    :documentation "Address of the service: HOST:PORT, or http://HOST:PORT. For TLS
+give https://HOST:PORT here and :channel (make-grpc-channel address :tls t).")
    (timeout-ms
     :initarg :timeout-ms
     :accessor client-timeout-ms
     :initform 30000
     :type (integer 1 *)
-    :documentation "Default timeout in milliseconds for RPC calls.")
+    :documentation "Time limit in milliseconds for a unary call, retries included.")
    (retry-max-attempts
     :initarg :retry-max-attempts
     :accessor client-retry-max-attempts
-    :initform 3
+    :initform 1
     :type (integer 1 *)
-    :documentation "Maximum number of retry attempts for transient failures.")
+    :documentation "Maximum number of attempts per call. The default, 1, never sends
+a call twice. With more, a call that failed as unavailable or timed out is sent
+again, although the first attempt may have taken effect.")
    (channel
     :initarg :channel
     :accessor client-channel
@@ -51,11 +55,7 @@ Provides common functionality for connection management, metadata handling,
 timeouts, and retry logic. All service-specific clients should inherit from
 this class.
 
-Implementation Note:
-Since Common Lisp gRPC libraries (cl-grpc, cl-protobufs) have limited
-availability and maturity, this base class defines the interface that
-concrete implementations must follow. Actual gRPC calls are stubbed out
-and should be implemented when a suitable gRPC library is integrated."))
+Calls use the gRPC C core, libgrpc. Without it, they signal RPC-ERROR."))
 
 ;;;; Connection Management
 
@@ -172,13 +172,25 @@ becomes \"correlation-id\").  Octet-vector values require a key with the
 ;;;; check elapsed time here as well: a response that has arrived would then be
 ;;;; reported as a timeout and an RPC that took effect would be sent again.
 
+(defun %call-with-retry (max-attempts backoff-ms backoff-multiplier function)
+  (let ((*call-budget* (list nil)))
+    (loop for attempt from 1
+          for delay = backoff-ms then (floor (* delay backoff-multiplier))
+          do (handler-case (return (funcall function))
+               ((or rpc-unavailable rpc-timeout) (e)
+                 (when (or (>= attempt max-attempts)
+                           (and (first *call-budget*)
+                                (<= (%remaining-ms (first *call-budget*)) delay)))
+                   (error e))
+                 (sleep (/ delay 1000.0)))))))
+
 (defmacro with-retry ((max-attempts &key (backoff-ms 100) (backoff-multiplier 2.0)) &body body)
   "Execute BODY with exponential backoff retry on transient failures.
 
 Attempts to execute BODY up to MAX-ATTEMPTS times. On transient RPC
 failures (unavailable, timeout), waits for BACKOFF-MS milliseconds
 before retrying, multiplying the backoff by BACKOFF-MULTIPLIER each
-attempt.
+attempt. The deadline of the first RPC in BODY limits all attempts together.
 
 Args:
   max-attempts: Maximum number of attempts (including initial try).
@@ -194,29 +206,7 @@ Returns:
 Example:
   (with-retry (3 :backoff-ms 200)
     (call-unreliable-service))"
-  (let ((attempt (gensym "ATTEMPT-"))
-        (delay (gensym "DELAY-"))
-        (last-error (gensym "LAST-ERROR-")))
-    `(let ((,attempt 0)
-           (,delay ,backoff-ms)
-           (,last-error nil))
-       (loop
-         (handler-case
-             (return (progn ,@body))
-           (rpc-unavailable (e)
-             (setf ,last-error e)
-             (incf ,attempt)
-             (when (>= ,attempt ,max-attempts)
-               (error ,last-error))
-             (sleep (/ ,delay 1000.0))
-             (setf ,delay (floor (* ,delay ,backoff-multiplier))))
-           (rpc-timeout (e)
-             (setf ,last-error e)
-             (incf ,attempt)
-             (when (>= ,attempt ,max-attempts)
-               (error ,last-error))
-             (sleep (/ ,delay 1000.0))
-             (setf ,delay (floor (* ,delay ,backoff-multiplier)))))))))
+  `(%call-with-retry ,max-attempts ,backoff-ms ,backoff-multiplier (lambda () ,@body)))
 
 ;;;; Utility Functions
 

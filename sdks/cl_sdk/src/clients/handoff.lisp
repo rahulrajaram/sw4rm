@@ -48,7 +48,11 @@
     :initform (make-hash-table :test 'equal)
     :accessor handoff-client-cancellation-flags
     :documentation "Map: correlation-id -> cancellation flag plist."))
-  (:documentation "In-memory handoff client with SW4-004/SW4-005 extensions."))
+  (:documentation "In-memory handoff client with SW4-004/SW4-005 extensions.
+
+Only code that shares this object sees its handoffs; :address is not contacted. For
+handoffs between processes, use PROTOCOL-CLIENT with the RPCs of
+sw4rm.handoff.HandoffService."))
 
 (defun %required-string (plist key)
   "Read KEY from PLIST and require a non-empty string value."
@@ -353,9 +357,23 @@ Returns two values: normalized-request and handoff-id."
 
     (values normalized handoff-id)))
 
+(defun %expire-handoff (client entry)
+  "Move a pending ENTRY to :EXPIRED once its :TIMEOUT-MS has passed (spec 17.6)."
+  (let* ((request (getf entry :request))
+         (response (getf entry :response))
+         (timeout-ms (getf request :timeout-ms)))
+    (when (and (eq (getf response :status) :pending)
+               (integerp timeout-ms) (plusp timeout-ms)
+               (> (%now-ms) (+ (getf request :created-at) timeout-ms)))
+      (setf (getf response :status) :expired
+            (getf response :accepted) nil)
+      (%remove-pending-id client (getf request :to-agent) (getf request :handoff-id))))
+  entry)
+
 (defun %get-handoff-entry-or-signal (client handoff-id)
   "Fetch a handoff entry or signal RPC-ERROR if it does not exist."
-  (or (gethash handoff-id (handoff-client-handoffs client))
+  (or (let ((entry (gethash handoff-id (handoff-client-handoffs client))))
+        (and entry (%expire-handoff client entry)))
       (error 'rpc-error
              :message (format nil "Handoff ~A not found" handoff-id)
              :status-code "NOT_FOUND"
@@ -500,6 +518,7 @@ Returns two values: normalized-request and handoff-id."
     (dolist (handoff-id pending-ids (nreverse results))
       (let ((entry (gethash handoff-id handoffs)))
         (when (and entry
+                   (%expire-handoff client entry)
                    (eq (getf (getf entry :response) :status) :pending))
           (push (%copy-plist (getf entry :request)) results))))))
 
@@ -510,7 +529,7 @@ Returns two values: normalized-request and handoff-id."
   (ensure-connected client)
   (let ((entry (gethash handoff-id (handoff-client-handoffs client))))
     (when entry
-      (%copy-plist (getf entry :response)))))
+      (%copy-plist (getf (%expire-handoff client entry) :response)))))
 
 (defgeneric register-child-delegation (client parent-correlation-id child-correlation-id)
   (:documentation "Link parent/child delegation IDs for cancellation cascade."))

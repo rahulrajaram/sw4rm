@@ -131,6 +131,17 @@
 
 ;;; Internal Transition Method
 
+(defun %check-worktree-transition (wsm to-state &optional (from-states (list (worktree-state wsm))))
+  "Signal unless WSM may move to TO-STATE from one of FROM-STATES. Changes nothing."
+  (let ((from-state (worktree-state wsm)))
+    (unless (and (member from-state from-states)
+                 (valid-worktree-transition-p from-state to-state))
+      (error 'worktree-state-error
+             :from-state from-state
+             :to-state to-state
+             :reason (format nil "No valid transition from ~A to ~A"
+                             from-state to-state)))))
+
 (defmethod %transition-worktree-state ((wsm worktree-state-machine) to-state &key metadata)
   "Internal method to perform state transition (assumes lock held).
 
@@ -145,13 +156,7 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (let ((from-state (worktree-state wsm)))
-    (unless (valid-worktree-transition-p from-state to-state)
-      (error 'worktree-state-error
-             :from-state from-state
-             :to-state to-state
-             :reason (format nil "No valid transition from ~A to ~A"
-                            from-state to-state)))
-
+    (%check-worktree-transition wsm to-state)
     ;; Perform transition
     (setf (worktree-state wsm) to-state)
 
@@ -187,6 +192,8 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (bt:with-lock-held ((state-lock wsm))
+    (when is-home
+      (%check-worktree-transition wsm :bound-home '(:unbound :bind-failed)))
     (let ((binding (make-binding-info
                     :worktree-id worktree-id
                     :repo-id repo-id
@@ -218,6 +225,7 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (bt:with-lock-held ((state-lock wsm))
+    (%check-worktree-transition wsm :unbound)
     (let ((old-binding (current-binding wsm)))
       (setf (current-binding wsm) nil)
       (setf (pending-switch wsm) nil)
@@ -244,6 +252,7 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (bt:with-lock-held ((state-lock wsm))
+    (%check-worktree-transition wsm :switch-pending)
     (let ((binding (make-binding-info
                     :worktree-id worktree-id
                     :repo-id repo-id
@@ -270,6 +279,7 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid or no pending switch"
   (bt:with-lock-held ((state-lock wsm))
+    (%check-worktree-transition wsm :bound-non-home)
     (unless (pending-switch wsm)
       (error 'worktree-state-error
              :from-state (worktree-state wsm)
@@ -303,10 +313,19 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (bt:with-lock-held ((state-lock wsm))
+    (%check-worktree-transition wsm :bound-home '(:switch-pending))
     (setf (pending-switch wsm) nil)
     (setf (current-binding wsm) (home-binding wsm))
     (%transition-worktree-state wsm :bound-home
                                :metadata (list :reason "switch-rejected"))))
+
+(defun %revert-to-home (wsm)
+  "Go back to the home binding. Hold the lock."
+  (%check-worktree-transition wsm :bound-home '(:switch-pending :bound-non-home))
+  (setf (current-binding wsm) (home-binding wsm)
+        (pending-switch wsm) nil)
+  (%transition-worktree-state wsm :bound-home
+                              :metadata (list :reason "reverted-to-home")))
 
 (defmethod revert-to-home ((wsm worktree-state-machine))
   "Revert from non-home binding to home binding.
@@ -322,9 +341,7 @@
    Signals:
      WORKTREE-STATE-ERROR: If transition is invalid"
   (bt:with-lock-held ((state-lock wsm))
-    (setf (current-binding wsm) (home-binding wsm))
-    (%transition-worktree-state wsm :bound-home
-                               :metadata (list :reason "reverted-to-home"))))
+    (%revert-to-home wsm)))
 
 (defmethod check-ttl-expiry ((wsm worktree-state-machine))
   "Check if the current non-home binding has expired.
@@ -341,7 +358,7 @@
                (current-binding wsm))
       (let ((expires-at (binding-info-expires-at (current-binding wsm))))
         (when (and expires-at (>= (get-universal-time) expires-at))
-          (revert-to-home wsm)
+          (%revert-to-home wsm)
           t)))))
 
 (defmethod get-current-worktree ((wsm worktree-state-machine))

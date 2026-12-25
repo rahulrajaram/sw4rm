@@ -262,7 +262,7 @@ Example:
           (error 'rpc-timeout
                  :message (format nil "Workflow ~S did not complete within ~As"
                                   workflow-id timeout-s)
-                 :code "DEADLINE_EXCEEDED")))
+                 :status-code "DEADLINE_EXCEEDED" :details "client side limit")))
 
       (sleep poll-interval-s))))
 

@@ -13,7 +13,14 @@
 ;;; -----------------------------------------------------------------------
 
 (defpackage :sw4rm-test
-  (:use :cl :fiveam :sw4rm-sdk))
+  (:use :cl :fiveam :sw4rm-sdk)
+  ;; Not public API
+  (:import-from :sw4rm-sdk
+                #:make-interceptor-chain #:add-interceptor #:process-request
+                #:process-response #:make-logging-interceptor #:policy #:create-policy
+                #:policy-name #:policy-rules #:get-policy #:set-policy #:delete-policy
+                #:make-json-file-policy-store #:policy-store-error #:close-persistence
+                #:*ambiguous-escapes*))
 
 (in-package :sw4rm-test)
 
@@ -486,71 +493,319 @@
            (is (= 1 (sw4rm-sdk:save-records backend '((:id 1)))))
            (is (= 1 (length (sw4rm-sdk:load-records backend))))
            (is (probe-file path))
-           (is (= 1 (length (uiop:directory-files dir)))))
+           (is (= 1 (length (%data-files dir)))))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+(defun %call-with-state-directory (function)
+  (let ((directory (uiop:ensure-directory-pathname
+                    (merge-pathnames (format nil "sw4rm-state-~36R"
+                                             (random (expt 36 12) (make-random-state t)))
+                                     (uiop:temporary-directory)))))
+    (ensure-directories-exist directory)
+    (unwind-protect (funcall function directory)
+      (sw4rm-sdk::%disown-state-files directory)
+      (uiop:delete-directory-tree directory :validate t))))
+
+(defmacro with-state-directory ((directory) &body body)
+  "Run BODY with DIRECTORY naming a new directory that is deleted afterwards."
+  `(%call-with-state-directory (lambda (,directory) ,@body)))
+
+(defun %write-text (path text)
+  (with-open-file (stream path :direction :output :if-exists :supersede
+                               :external-format :utf-8)
+    (write-string text stream))
+  path)
+
+(defun %data-files (directory)
+  "Return the files in DIRECTORY that are not lock files."
+  (remove "lock" (uiop:directory-files directory) :key #'pathname-type :test #'equal))
 
 #+sbcl
 (test persistence-save-keeps-permissions
   "Replacing a file keeps its mode, also while the new content is written."
-  (uiop:with-temporary-file (:pathname path :type "json")
-    (dolist (mode '(#o600 #o640 #o664))
-      (sb-posix:chmod (namestring path) mode)
-      (let* ((pattern (make-pathname :name :wild :type "tmp" :defaults path))
-             (before (directory pattern))
-             (modes nil))
-        (sw4rm-sdk::%atomic-json-write
-         path (list (make-instance
-                     '%write-hook
-                     :function (lambda ()
-                                 (setf modes
-                                       (mapcar #'%secret-file-mode
-                                               (remove-if-not
-                                                (lambda (file)
-                                                  (search (pathname-name path)
-                                                          (pathname-name file)))
-                                                (set-difference (directory pattern) before
-                                                                :test #'equal))))))))
-        (is (equal (list mode) modes))
-        (is (= mode (%secret-file-mode path)))))))
+  (with-state-directory (dir)
+    (let ((path (%write-text (merge-pathnames "records.json" dir) "[]"))
+          (sync #'sw4rm-sdk::%sync-output-stream))
+      (dolist (mode '(#o600 #o640 #o664))
+        (sb-posix:chmod (namestring path) mode)
+        (let ((modes nil))
+          (with-stubs ((sw4rm-sdk::%sync-output-stream
+                        (lambda (stream)
+                          (setf modes (mapcar #'%secret-file-mode
+                                              (remove path (%data-files dir) :test #'equalp)))
+                          (funcall sync stream))))
+            (sw4rm-sdk::%atomic-json-write path '("x")))
+          (is (equal (list mode) modes))
+          (is (= mode (%secret-file-mode path))))))))
 
-(defclass %write-hook () ((function :initarg :function))
-  (:documentation "A record that calls FUNCTION while it is being encoded."))
+#+sbcl
+(test new-state-files-are-private
+  "Records and policies can hold payloads. A new file is 0600 whatever the umask."
+  (with-state-directory (dir)
+    (let ((umask (sb-posix:umask #o022)))
+      (unwind-protect
+           (let ((policies (merge-pathnames "policies.json" dir)))
+             (save-records (make-json-file-persistence dir) '((:id 1)))
+             (set-policy (make-json-file-policy-store policies) (create-policy :policy-id "a"))
+             (dolist (path (uiop:directory-files dir))
+               (is (= #o600 (%secret-file-mode path)) "~A" path)))
+        (sb-posix:umask umask)))))
 
-(defmethod json:encode-json ((hook %write-hook) &optional (stream json:*json-output*))
-  (funcall (slot-value hook 'function))
-  (json:encode-json "hook" stream))
+(defclass %failing-record () ())
+
+(defmethod json:encode-json ((record %failing-record) &optional stream)
+  (declare (ignore stream))
+  (error "stop"))
 
 (test persistence-writers-do-not-share-a-temporary-file
   "A second writer that runs in the middle of a write must not damage it."
-  (let* ((dir (uiop:ensure-directory-pathname
-               (format nil "~Asw4rm-cl-test-~D" (uiop:temporary-directory)
-                       (random 1000000000))))
-         (outer (sw4rm-sdk:make-json-file-persistence dir))
-         (inner (sw4rm-sdk:make-json-file-persistence dir))
-         (filler (make-string 20000 :initial-element #\x))
-         (seen-by-inner nil))
-    (unwind-protect
-         (progn
-           (sw4rm-sdk:save-records
-            outer
-            (list filler
-                  (make-instance '%write-hook
-                                 :function (lambda ()
-                                             (sw4rm-sdk:save-records inner '("inner"))
-                                             (setf seen-by-inner
-                                                   (sw4rm-sdk:load-records inner))))
-                  "last"))
-           (is (equal '("inner") seen-by-inner))
-           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
-           (is (= 1 (length (uiop:directory-files dir))))
-           ;; A failed write keeps the old file and leaves nothing behind.
-           (signals error
-             (sw4rm-sdk:save-records
-              outer (list (make-instance '%write-hook
-                                         :function (lambda () (error "stop"))))))
-           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
-           (is (= 1 (length (uiop:directory-files dir)))))
-      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+  (with-state-directory (dir)
+    (let* ((outer (make-json-file-persistence dir))
+           (inner (make-json-file-persistence dir))
+           (records (list (make-string 20000 :initial-element #\x) "last"))
+           (sync #'sw4rm-sdk::%sync-output-stream)
+           (seen-by-inner nil))
+      (with-stubs ((sw4rm-sdk::%sync-output-stream
+                    (lambda (stream)
+                      (unless seen-by-inner
+                        (setf seen-by-inner t)
+                        (save-records inner '("inner"))
+                        (setf seen-by-inner (load-records inner)))
+                      (funcall sync stream))))
+        (save-records outer records))
+      (is (equal '("inner") seen-by-inner))
+      (is (equal records (load-records outer)))
+      ;; A failed write keeps the old file and leaves nothing behind.
+      (signals persistence-error
+        (save-records outer (list (make-instance '%failing-record))))
+      (is (equal records (load-records outer)))
+      (is (= 1 (length (%data-files dir)))))))
+
+(defparameter *odd-text*
+  (format nil "~C~C2 e~Cf 5~Cd~%\"\\u1f600\" ~C5 tab~C"
+          (code-char #x1F600) (code-char #x10FFFD) (code-char #x301)
+          (code-char #x2019) (code-char #x4E2D) #\Tab)
+  "Emoji, combining character, newline, and hex digits after other characters.")
+
+(test every-state-file-keeps-every-character
+  (with-state-directory (dir)
+    (let ((records (make-json-file-persistence dir))
+          (secrets (merge-pathnames "secrets.json" dir))
+          (policies (merge-pathnames "policies.json" dir)))
+      (save-records records (list (list :text *odd-text* :list (list *odd-text* 1))))
+      (is (equal `((:text . ,*odd-text*) (:list ,*odd-text* 1))
+                 (first (load-records records))))
+      (set-secret (make-file-backend secrets) *odd-text* *odd-text*)
+      (is (string= *odd-text* (get-secret (make-file-backend secrets) *odd-text*)))
+      (set-policy (make-json-file-policy-store policies)
+                  (create-policy :policy-id *odd-text* :name *odd-text*
+                                 :rules (list *odd-text*)))
+      (let ((policy (get-policy (make-json-file-policy-store policies) *odd-text*)))
+        (is (string= *odd-text* (policy-name policy)))
+        (is (equal (list *odd-text*) (policy-rules policy))))
+      ;; Every JSON reader must see the same text, so check the bytes as well.
+      (is (search "\\ud83d\\ude00\\udbff\\udffd\\u0032 e\\u0301\\u0066"
+                  (string-downcase (uiop:read-file-string secrets)))))))
+
+(test text-that-0.6.0-damaged-is-never-altered-silently
+  "0.6.0 wrote U+1F600 as \\u1f600, which JSON reads as U+1F60 and a zero."
+  (with-state-directory (dir)
+    (let* ((text "[{\"key\":\"k\",\"value\":\"\\u1f600\"}]")
+           (path (%write-text (merge-pathnames "s.json" dir) text)))
+      (signals secret-backend-error (make-file-backend path))
+      (is (string= text (uiop:read-file-string path)))
+      (let ((*ambiguous-escapes* :supplementary))
+        (signals warning (make-file-backend path))
+        (is (string= (string (code-char #x1F600))
+                     (get-secret (handler-bind ((warning #'muffle-warning))
+                                   (make-file-backend path))
+                                 "k"))))
+      (let ((*ambiguous-escapes* :standard))
+        (is (string= (format nil "~C0" (code-char #x1F60))
+                     (get-secret (make-file-backend path) "k")))))
+    ;; Only one reading is possible: a CJK character before a digit, U+1F7E0.
+    (let ((path (%write-text (merge-pathnames "t.json" dir)
+                             "[{\"key\":\"k\",\"value\":\"\\u4e2d5 \\u1f7e0\"}]")))
+      (is (string= (format nil "~C5 ~C" (code-char #x4E2D) (code-char #x1F7E0))
+                   (get-secret (handler-bind ((warning #'muffle-warning))
+                                 (make-file-backend path))
+                               "k"))))))
+
+(test damaged-records-file-is-reported-and-left-alone
+  (dolist (damaged '("" "   " "[{\"id\":1" "{\"id\":1}" "\"text\"" "5" "[] trailing"
+                     "nonsense"))
+    (with-state-directory (dir)
+      (let ((path (%write-text (merge-pathnames "default.json" dir) damaged))
+            (backend (make-json-file-persistence dir)))
+        (signals persistence-error (load-records backend))
+        (signals persistence-error (clear-records backend))
+        (is (string= damaged (uiop:read-file-string path)))))))
+
+(test files-of-0.6.0-load
+  "0.6.0 wrote a plist record as a flat list, and an empty list as null."
+  (with-state-directory (dir)
+    (let ((backend (make-json-file-persistence dir)))
+      (%write-text (merge-pathnames "a.json" dir) "[[\"id\",1],{\"userName\":\"x\"}]")
+      (%write-text (merge-pathnames "b.json" dir) "null")
+      (%write-text (merge-pathnames "my notes.json" dir) "[1]")
+      (is (equal '(("id" 1) ((:user-name . "x"))) (load-records backend :namespace "a")))
+      (is (null (load-records backend :namespace "b")))
+      (is (equal '(1) (load-records backend :namespace "my notes"))))))
+
+(test unknown-fields-are-refused-not-dropped
+  "Saving would otherwise lose what a newer version stored."
+  (with-state-directory (dir)
+    (let ((secrets (%write-text (merge-pathnames "s.json" dir)
+                                "[{\"key\":\"k\",\"value\":\"v\",\"expires\":1}]"))
+          (policies (%write-text (merge-pathnames "p.json" dir)
+                                 "[{\"policyId\":\"a\",\"scope\":\"x\"}]")))
+      (signals secret-backend-error (make-file-backend secrets))
+      (signals policy-store-error (make-json-file-policy-store policies)))))
+
+(test namespaces-stay-in-the-base-directory
+  (with-state-directory (parent)
+    (let* ((dir (merge-pathnames "store/" parent))
+           (backend (make-json-file-persistence dir))
+           (names (list "../escape" "/tmp/sw4rm-escape" "a/b" "a b" "A" "a" "*" ".." "~/x"
+                        "caf\\e" (string (code-char #x1F600)))))
+      (loop for name in names for index from 0
+            do (save-records backend (list index) :namespace name))
+      (loop for name in names for index from 0
+            do (is (equal (list index) (load-records backend :namespace name)) "~A" name))
+      (is (equal (sort (copy-list names) #'string<)
+                 (sort (list-namespaces backend) #'string<)))
+      (is (null (uiop:directory-files parent)))
+      (is (= (length names) (length (%data-files dir))))
+      (dolist (bad (list "" (string (code-char 0)) (make-string 300 :initial-element #\a)))
+        (signals validation-error (save-records backend nil :namespace bad))))))
+
+#+sbcl
+(defun %run-lisp (&rest forms)
+  "Run FORMS in a new Lisp process that has the SDK. Return its output and exit code."
+  (multiple-value-bind (output errors code)
+      (uiop:run-program
+   (append (list sb-ext:*runtime-pathname* "--noinform" "--non-interactive" "--no-userinit"
+                 "--eval" "(require :asdf)"
+                 "--eval" (format nil "(setf asdf:*central-registry* '~S)"
+                                  (remove nil (mapcar #'asdf:system-source-directory
+                                                      (asdf:already-loaded-systems))))
+                 "--eval" "(let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream))) (asdf:load-system :sw4rm-sdk))"
+                 "--eval" "(defpackage :sw4rm-test (:use :cl))")
+           (loop for form in forms
+                 collect "--eval"
+                 collect (let ((*package* (find-package :cl-user)) (*print-pretty* nil))
+                           (prin1-to-string form))))
+   :output :string :error-output :output :ignore-error-status t)
+    (declare (ignore errors))
+    (values output code)))
+
+#+sbcl
+(test a-second-process-cannot-overwrite-records
+  (with-state-directory (dir)
+    (let ((backend (make-json-file-persistence dir))
+          (save `(princ (handler-case
+                            (save-records (make-json-file-persistence ,(namestring dir)) '(2))
+                          (persistence-error (e) e)))))
+      (save-records backend '(1))
+      (is (search "Another process is writing" (%run-lisp save)))
+      (is (equal '(1) (load-records backend)))
+      (close-persistence backend)
+      (%run-lisp save)
+      (is (equal '(2) (load-records backend))))))
+
+#+sbcl
+(test concurrent-writers-keep-each-others-secrets
+  "Each change is applied to the file as it is, not to what was loaded earlier."
+  (with-state-directory (dir)
+    (let* ((path (merge-pathnames "s.json" dir))
+           (backend (make-file-backend path))
+           (thread (bt:make-thread
+                    (lambda ()
+                      (%run-lisp
+                       `(let ((backend (make-file-backend ,(namestring path))))
+                          (dotimes (i 5)
+                            (set-secret backend (format nil "theirs-~D" i) "v"))))))))
+      (dotimes (i 5)
+        (set-secret backend (format nil "ours-~D" i) "v")
+        (sleep 0.1))
+      (bt:join-thread thread)
+      (is (= 10 (length (list-secrets (make-file-backend path)))))
+      (let ((stale (make-file-backend path)))
+        (delete-secret backend "ours-0")
+        (set-secret stale "new" "v")
+        (is (null (get-secret (make-file-backend path) "ours-0")))))))
+
+(test temporary-files-of-killed-writers-are-removed
+  (with-state-directory (dir)
+    (let ((path (merge-pathnames "s.json" dir)))
+      (%write-text (merge-pathnames ".s-0F0E0D0C-0000-4000-8000-000000000000.tmp" dir) "secret")
+      (%write-text (merge-pathnames ".s-mine.tmp" dir) "keep")
+      (set-secret (make-file-backend path) "k" "v")
+      (is (= 2 (length (%data-files dir)))))))
+
+(test a-failed-save-does-not-change-or-reveal-a-secret
+  (with-state-directory (dir)
+    (let* ((path (merge-pathnames "s.json" dir))
+           (backend (make-file-backend path))
+           (trace nil))
+      (set-secret backend "k" "old")
+      (%write-text path "damaged")
+      (block failed
+        (handler-bind ((error (lambda (e)
+                                (setf trace (with-output-to-string (out)
+                                              (princ e out)
+                                              (uiop:print-backtrace :stream out)))
+                                (return-from failed))))
+          (set-secret backend "k" (concatenate 'string "LEAK" "MARK"))))
+      (is (search "SET-SECRET" (string-upcase trace)))
+      (is (null (search "LEAKMARK" trace)))
+      (is (string= "old" (get-secret backend "k")))
+      (is (string= "damaged" (uiop:read-file-string path))))))
+
+#+sbcl
+(test wrong-arguments-do-not-reveal-a-secret
+  "The backtrace of an uncaught error must not show a key that a function received."
+  (dolist (form '((create-llm-client :client-type "claude" :api-key (secret))
+                  (create-llm-client :client-type "groq" :api-key (list (secret)))
+                  (make-anthropic-client :api-key (list (secret)))
+                  (make-groq-client :api-key (list (secret)))
+                  (set-secret (make-file-backend "/nonexistent/s.json") :name (secret))
+                  (set-secret (make-file-backend "/nonexistent/s.json") "k" (list (secret)))
+                  (set-secret (make-env-backend) "k" (secret))
+                  (store-secret (make-instance 'secret-resolver) "k" (secret))))
+    (multiple-value-bind (output code)
+        (%run-lisp '(defun secret () (concatenate 'string "LEAK" "MARK"))
+                   ;; Compiled, so that the caller's own frame holds no secret.
+                   `(defun caller () ,form (values))
+                   '(compile 'caller)
+                   '(caller))
+      (is (= 1 code) "~S did not fail" form)
+      (is (search "Unhandled" output))
+      (is (search "CALLER" output))
+      (is (null (search "LEAKMARK" output)) "~S shows the secret" form))))
+
+#+sbcl
+(test activity-entries-can-be-saved
+  (with-state-directory (dir)
+    (let ((buffer (make-instance 'activity-buffer))
+          (backend (make-json-file-persistence dir)))
+      (upsert-activity buffer :task-id "t" :repo-id "r" :description "d")
+      (is (= 1 (save-records backend (list-buffer-activities buffer))))
+      (let ((record (first (load-records backend))))
+        (is (equal '("t" "r" nil "d")
+                   (mapcar (lambda (key) (cdr (assoc key record)))
+                           '(:task-id :repo-id :branch :description))))
+        (is (integerp (cdr (assoc :timestamp record)))))
+      ;; A structure of Lisp itself is no record.
+      (signals persistence-error (save-records backend (list #p"x")))
+      (is (= 1 (length (load-records backend)))))))
+
+(test default-resolver-asks-the-environment-first
+  (let* ((first (make-env-backend "A_")) (second (make-env-backend "B_"))
+         (resolver (make-instance 'secret-resolver)))
+    (add-backend resolver first)
+    (add-backend resolver second)
+    (is (equal (list first second) (sw4rm-sdk::resolver-backends resolver)))))
 
 
 ;;; =======================================================================
@@ -1148,7 +1403,7 @@
                            :address "localhost:50051")))
     (is (string= "localhost:50051" (sw4rm-sdk::client-address c)))
     (is (= 30000 (sw4rm-sdk::client-timeout-ms c)))
-    (is (= 3 (sw4rm-sdk::client-retry-max-attempts c)))
+    (is (= 1 (sw4rm-sdk::client-retry-max-attempts c)))
     (is (null (sw4rm-sdk::client-channel c)))))
 
 (test base-client-connect-disconnect
@@ -2220,7 +2475,7 @@
            (set-secret (make-file-backend path) "k" "v")
            (set-secret (make-file-backend path) "k" "w")
            (is (equal "w" (get-secret (make-file-backend path) "k")))
-           (is (= 1 (length (uiop:directory-files directory)))))
+           (is (= 1 (length (%data-files directory)))))
       (uiop:delete-directory-tree directory :validate t :if-does-not-exist :ignore))))
 
 
@@ -2465,21 +2720,185 @@
 
 (test policies-survive-a-restart
   (with-policy-file (path)
-    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
+    (let ((store (make-json-file-policy-store path)))
       (dolist (id '("a" "b"))
-        (is (string= id (sw4rm-sdk::set-policy
-                         store (sw4rm-sdk::create-policy :policy-id id :name "first")))))
-      (is-true (sw4rm-sdk::delete-policy store "b")))
-    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
-      (is (string= "first" (sw4rm-sdk::policy-name (sw4rm-sdk::get-policy store "a"))))
-      (is (null (sw4rm-sdk::get-policy store "b"))))))
+        (is (string= id (set-policy
+                         store (create-policy :policy-id id :name "first")))))
+      (is-true (delete-policy store "b")))
+    (let ((store (make-json-file-policy-store path)))
+      (is (string= "first" (policy-name (get-policy store "a"))))
+      (is (null (get-policy store "b"))))))
 
 (test damaged-policy-file-is-reported-and-left-alone
   (dolist (damaged '("" "[{\"policyId\":\"a\"" "[{\"name\":\"a\"}]" "[] trailing" "5" "[1]"))
     (with-policy-file (path)
       (with-open-file (stream path :direction :output)
         (write-string damaged stream))
-      (signals sw4rm-sdk::policy-store-error
-        (sw4rm-sdk::set-policy (sw4rm-sdk::make-json-file-policy-store path)
-                               (sw4rm-sdk::create-policy :policy-id "b")))
+      (signals policy-store-error
+        (set-policy (make-json-file-policy-store path)
+                               (create-policy :policy-id "b")))
       (is (string= damaged (uiop:read-file-string path))))))
+
+
+;;; =======================================================================
+;;;  Local state, configuration and errors
+;;; =======================================================================
+
+(in-suite sw4rm-suite)
+
+(defmacro counting-warnings (&body body)
+  "Return the number of warnings of BODY."
+  (let ((count (gensym)))
+    `(let ((,count 0))
+       (handler-bind ((warning (lambda (w) (incf ,count) (muffle-warning w))))
+         ,@body)
+       ,count)))
+
+(test the-first-final-ack-stays
+  (let ((manager (make-ack-manager "a")))
+    (flet ((stage () (sw4rm-sdk::ack-record-stage (ack-manager-get manager "m"))))
+      (track-outgoing manager "m")
+      (update-ack manager "m" +read+)
+      (is (= 1 (counting-warnings (update-ack manager "m" +received+))))
+      (is (= 1 (counting-warnings (update-ack manager "m" 42))))
+      (is (= +read+ (stage)))
+      (update-ack manager "m" +fulfilled+)
+      (is (= 1 (counting-warnings (update-ack manager "m" +failed+ :error-code +internal-error+))))
+      (is (= +fulfilled+ (stage)))
+      (is (= +error-code-unspecified+
+             (sw4rm-sdk::ack-record-error-code (ack-manager-get manager "m")))))))
+
+(test a-message-without-an-ack-times-out
+  (let ((manager (make-ack-manager "a")))
+    (dolist (id '("silent" "slow"))
+      (track-outgoing manager id)
+      (decf (sw4rm-sdk::ack-record-timestamp-ms (ack-manager-get manager id)) 60000))
+    (update-ack manager "slow" +received+)
+    (is (= 2 (length (sw4rm-sdk::reconcile-stale manager))))
+    (is (= +timed-out+ (sw4rm-sdk::ack-record-stage (ack-manager-get manager "silent"))))
+    (is (= +ack-timeout+ (sw4rm-sdk::ack-record-error-code (ack-manager-get manager "silent"))))
+    (is (= +received+ (sw4rm-sdk::ack-record-stage (ack-manager-get manager "slow"))))))
+
+(test finished-ack-records-are-bounded
+  (let ((manager (make-ack-manager "a")))
+    (track-outgoing manager "open")
+    (dotimes (i 25000)
+      (track-outgoing manager (princ-to-string i))
+      (update-ack manager (princ-to-string i) +fulfilled+))
+    (is (<= (sw4rm-sdk::ack-manager-count manager) 10001))
+    (is-true (ack-manager-get manager "24999"))
+    (is-true (ack-manager-get manager "open"))))
+
+(test refused-worktree-transitions-change-nothing
+  (let ((machine (make-instance 'sw4rm-sdk::worktree-state-machine :switch-ttl 0)))
+    (flet ((refused (function &rest arguments)
+             (let ((before (list (sw4rm-sdk::worktree-state machine)
+                                 (sw4rm-sdk::current-binding machine)
+                                 (sw4rm-sdk::home-binding machine)
+                                 (sw4rm-sdk::pending-switch machine))))
+               (signals sw4rm-sdk::worktree-state-error (apply function machine arguments))
+               (is (equal before (list (sw4rm-sdk::worktree-state machine)
+                                       (sw4rm-sdk::current-binding machine)
+                                       (sw4rm-sdk::home-binding machine)
+                                       (sw4rm-sdk::pending-switch machine)))))))
+      (refused 'sw4rm-sdk::request-switch "w2" "r" "b")
+      (refused 'sw4rm-sdk::reject-switch-local)
+      (sw4rm-sdk::bind-worktree machine "home" "r" "b")
+      (refused 'sw4rm-sdk::bind-worktree "other" "r" "b")
+      (sw4rm-sdk::request-switch machine "w2" "r" "b")
+      (refused 'sw4rm-sdk::unbind-worktree)
+      (sw4rm-sdk::approve-switch-local machine)
+      (refused 'sw4rm-sdk::request-switch "w3" "r" "b"))
+    ;; Spec section 16: when the time of a switch ends, the agent goes home.
+    (is-true (sw4rm-sdk::check-ttl-expiry machine))
+    (is (eq :bound-home (sw4rm-sdk::worktree-state machine)))
+    (is (equal "home" (sw4rm-sdk::binding-info-worktree-id
+                       (sw4rm-sdk::get-current-worktree machine))))))
+
+(test unknown-agent-states-are-transition-errors
+  (signals state-transition-error
+    (sw4rm-sdk::transition-to (make-instance 'sw4rm-sdk::agent-state-machine) 0)))
+
+(test votes-outside-their-range-are-refused
+  (let ((store (make-instance 'sw4rm-sdk::in-memory-negotiation-room-store))
+        (nan #+sbcl (sb-kernel:make-double-float -524288 0) #-sbcl "NaN"))
+    (sw4rm-sdk::save-proposal store '(:artifact-id "a"))
+    (loop for (score confidence) in `((-1 1) (10.1 1) (5 1.2) (5 -0.1) (,nan 1) (5 ,nan))
+          for vote = (list :artifact-id "a" :critic-id "c" :score score :confidence confidence)
+          do (signals validation-error (sw4rm-sdk::aggregate-votes (list vote)))
+             (signals validation-error (sw4rm-sdk::add-vote store vote)))
+    (is (= 10 (sw4rm-sdk::score-summary-mean
+               (sw4rm-sdk::aggregate-votes '((:score 10 :confidence 0))))))))
+
+(test descriptions-are-counted-in-words
+  (let ((buffer (make-instance 'activity-buffer)))
+    (signals error
+      (upsert-activity buffer :task-id "t" :description (format nil "~{~A~%~}"
+                                                                (loop repeat 201 collect "w"))))))
+
+(test sequence-numbers-count-per-producer
+  (flet ((next (producer)
+           (getf (make-envelope :producer-id producer :message-type +data+) :sequence-number)))
+    (is (equal '(1 2 1 3) (list (next "seq-a") (next "seq-a") (next "seq-b") (next "seq-a"))))))
+
+(test envelopes-work-with-both-clients
+  (let ((envelope (make-envelope :producer-id "a" :message-type +data+)))
+    (is (plusp (length (encode-protocol-message "sw4rm.common.Envelope" envelope))))))
+
+#+sbcl
+(test configuration-variables-are-checked
+  (unwind-protect
+       (progn
+         (sb-posix:setenv "SW4RM_ROUTER_ADDR" "" 1)
+         (sb-posix:setenv "SW4RM_TIMEOUT_MS" "" 1)
+         (is (equal "http://localhost:50051" (endpoints-router (make-default-endpoints))))
+         (is (= 30000 (agent-config-timeout-ms (load-config-from-env))))
+         (sb-posix:setenv "SW4RM_TIMEOUT_MS" "30s" 1)
+         (signals validation-error (load-config-from-env)))
+    (sb-posix:unsetenv "SW4RM_ROUTER_ADDR")
+    (sb-posix:unsetenv "SW4RM_TIMEOUT_MS")))
+
+(test error-handling-restarts-work
+  (let ((attempts 0) (seen nil))
+    (is (eq :done
+            (with-sw4rm-error-handling
+                (:default-handler (lambda (e)
+                                    (push e seen)
+                                    (invoke-sw4rm-restart 'retry-operation)))
+              (when (< (incf attempts) 3)
+                (error 'validation-error :message "m" :field "f" :constraint "c"))
+              :done)))
+    (is (= 3 attempts))
+    (is (= 2 (length seen)))
+    (signals validation-error
+      (with-sw4rm-error-handling ()
+        (error 'validation-error :message "m" :field "f" :constraint "c")))))
+
+(test an-expired-handoff-cannot-be-accepted
+  (let ((client (make-instance 'handoff-client :address "unused" :channel :none)))
+    (initiate-handoff client '(:request-id "h" :from-agent "a" :to-agent "b" :reason "r"
+                               :timeout-ms 1000 :created-at 1))
+    (is (null (get-pending-handoffs client "b")))
+    (is (eq :expired (getf (get-handoff-status client "h") :status)))
+    (signals rpc-error (accept-handoff client "h"))))
+
+;;; =======================================================================
+;;;  Interceptors
+;;; =======================================================================
+
+(in-suite sw4rm-suite)
+
+(test logging-interceptor-hides-content
+  (let* ((lines nil)
+         (request '(:message-id "m-1" :producer-id "a" :payload "LEAKMARK" :note "LEAKMARK"))
+         (table (alexandria:plist-hash-table request))
+         (logger (lambda (time level message)
+                   (declare (ignore time level))
+                   (push message lines)))
+         (chain (make-interceptor-chain)))
+    (add-interceptor chain (make-logging-interceptor :logger logger))
+    (dolist (data (list request table (alexandria:plist-alist request)))
+      (is (eq data (process-request chain data)))
+      (process-response chain data)
+      (is (search "m-1" (first lines))))
+    (is (notany (lambda (line) (search "LEAKMARK" line)) lines))))

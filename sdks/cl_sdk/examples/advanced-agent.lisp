@@ -9,7 +9,6 @@
 ;;;;
 ;;;; Prerequisites:
 ;;;;   - Quicklisp installed (https://www.quicklisp.org/)
-;;;;   - SW4RM SDK on ASDF load path (e.g., symlink sdks/cl_sdk/ into ~/quicklisp/local-projects/)
 ;;;;
 ;;;; Run:
 ;;;;   sbcl --load examples/advanced-agent.lisp
@@ -23,6 +22,11 @@
 (let ((quicklisp-init (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
+
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
 
 (ql:quickload :sw4rm-sdk)
 
@@ -42,7 +46,7 @@
    :agent-id "reviewer-1"
    :name "CodeReviewAgent"
    :description "Reviews code changes and provides feedback."
-   :version "0.6.0"
+   :version "0.7.0"
    :capabilities '("code-review" "static-analysis" "security-audit")
    :endpoints (make-default-endpoints)
    :timeout-ms 30000
@@ -96,18 +100,18 @@
   (format t ";;   Tracking outgoing: ~A~%" msg-id)
 
   ;; Simulate receiving ACKs from the recipient.
-  (update-ack *ack-mgr* msg-id :received :note "Router delivered")
+  (update-ack *ack-mgr* msg-id +received+ :note "Router delivered")
   (format t ";;   ACK stage -> :RECEIVED~%")
 
-  (update-ack *ack-mgr* msg-id :read :note "Recipient opened")
+  (update-ack *ack-mgr* msg-id +read+ :note "Recipient opened")
   (format t ";;   ACK stage -> :READ~%")
 
   ;; Check unacked messages (should still show since not terminal).
-  (let ((unacked (get-unacked *ack-mgr* :direction :outgoing)))
+  (let ((unacked (get-unacked *ack-mgr* :direction :out)))
     (format t ";;   Unacked messages: ~D~%" (length unacked)))
 
   ;; Complete the ACK cycle.
-  (update-ack *ack-mgr* msg-id :fulfilled :note "Review processed")
+  (update-ack *ack-mgr* msg-id +fulfilled+ :note "Review processed")
   (format t ";;   ACK stage -> :FULFILLED (terminal)~%")
 
   ;; Verify terminal state.
@@ -127,7 +131,7 @@
 (format t "~&~%;; === Part C: Activity Buffer ===~%")
 
 (defvar *activity-buf*
-  (make-instance 'activity-buffer :capacity 100))
+  (make-instance 'activity-buffer :max-items 100))
 
 ;; Record review activities.
 (upsert-activity *activity-buf*
@@ -156,7 +160,10 @@
             (activity-entry-branch entry))))
 
 ;; Reconcile: mark pr-42 as completed so it gets purged.
-(reconcile *activity-buf* '(("review-pr-42" . :completed)))
+(let ((task-states (make-hash-table :test 'equal)))
+  (setf (gethash "review-pr-42" task-states) :completed
+        (gethash "review-pr-43" task-states) :running)
+  (reconcile *activity-buf* task-states))
 (format t ";;   After reconcile (pr-42 completed): ~D entries~%" (current-size *activity-buf*))
 
 ;;; ---------------------------------------------------------------------------
@@ -196,27 +203,20 @@
 
 (format t "~&~%;; === Part E: Worktree Binding ===~%")
 
-;; Create a worktree client (uses stub transport like other clients).
+;; The Worktree Service owns the bindings. PROTOCOL-CLIENT calls it.
 (defvar *wt-client*
-  (make-instance 'worktree-client
+  (make-instance 'protocol-client
                  :address (endpoints-worktree (agent-config-endpoints *config*))))
 
 (format t ";;   Worktree service: ~A~%" (endpoints-worktree (agent-config-endpoints *config*)))
 
-;; Demonstrate the worktree state machine.
-;; In production these RPCs go to a live Worktree Service.
-;; Here we show the call pattern and handle the expected stub errors.
-(format t ";;   Demonstrating worktree binding pattern:~%")
-(format t ";;     1. bind(agent-id, repo-id, worktree-id)  -> :bound-home~%")
-(format t ";;     2. switch-request(agent-id, target-wt)   -> :switch-pending~%")
-(format t ";;     3. approve-switch(agent-id, target-wt)   -> :bound-non-home~%")
-(format t ";;     4. unbind(agent-id)                      -> :unbound~%")
-
-(with-sw4rm-error-handling ()
-  (handler-case
-      (bind *wt-client* "reviewer-1" "myorg/backend" "wt-reviewer-1")
-    (error (e)
-      (format t ";;   [expected] bind stub: ~A~%" e))))
+(handler-case
+    (format t ";;   Bind: ~S~%"
+            (call-protocol-rpc *wt-client* "/sw4rm.worktree.WorktreeService/Bind"
+                               '(:agent-id "reviewer-1" :repo-id "myorg/backend"
+                                 :worktree-id "wt-reviewer-1")))
+  (rpc-error (e)
+    (format t ";;   No answer from a worktree service: ~A~%" e)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Summary
@@ -229,4 +229,4 @@
 (format t ";;   - make-ack-manager / track-outgoing / update-ack for ACK lifecycle~%")
 (format t ";;   - activity-buffer / upsert-activity / reconcile for work tracking~%")
 (format t ";;   - json-file-persistence or in-memory-persistence for state~%")
-(format t ";;   - worktree-client / bind / switch-request for workspace isolation~%")
+(format t ";;   - protocol-client for calls to the Worktree Service~%")

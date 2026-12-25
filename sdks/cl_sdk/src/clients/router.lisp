@@ -38,11 +38,17 @@ Args:
     :payload (bytes) - Message payload
     :correlation-id (string, optional) - Correlation/trace ID
 
+If the client may retry (:retry-max-attempts above 1), each retry is a new
+transmission of the same operation: a new :message-id, the same
+:idempotency-token, and :retry-count increased by one.
+
 Returns:
-  Send response plist with :accepted boolean and :reason string.
+  Send response plist with :accepted boolean, :reason string, and :message-id,
+  the ID of the attempt that the router answered. A refused message is a
+  normal return with :accepted NIL.
 
 Signals:
-  RPC-ERROR: If send fails.
+  RPC-ERROR: If send fails. The router may still have taken the message.
 
 Example:
   (send-envelope client
@@ -53,16 +59,25 @@ Example:
                        :payload #(72 101 108 108 111)
                        :correlation-id \"wf-123\"))"))
 
+(defun %retry-envelope (envelope)
+  "Return ENVELOPE as a new transmission of the same operation (spec 11.2)."
+  (let ((retry (copy-list envelope)))
+    (setf (getf retry :message-id) (generate-uuid)
+          (getf retry :retry-count) (1+ (or (getf envelope :retry-count) 0)))
+    retry))
+
 (defmethod send-envelope ((client router-client) envelope)
   (ensure-connected client)
-  (with-retry ((client-retry-max-attempts client))
-    (let* ((request-bytes (encode-send-message-request envelope))
-           (response-bytes (grpc-unary-call
-                            (client-channel client)
-                            "/sw4rm.router.RouterService/SendMessage"
-                            request-bytes
-                            :deadline-ms (client-timeout-ms client))))
-      (decode-send-message-response response-bytes))))
+  (let ((attempt nil))
+    (with-retry ((client-retry-max-attempts client))
+      (setf attempt (if attempt (%retry-envelope attempt) envelope))
+      (let ((response-bytes (grpc-unary-call
+                             (client-channel client)
+                             "/sw4rm.router.RouterService/SendMessage"
+                             (encode-send-message-request attempt)
+                             :deadline-ms (client-timeout-ms client))))
+        (append (decode-send-message-response response-bytes)
+                (list :message-id (getf attempt :message-id)))))))
 
 (defgeneric open-stream (client agent-id handler-fn)
   (:documentation "Open a server-streaming connection for message delivery.
@@ -76,12 +91,16 @@ Args:
   agent-id: Unique identifier of the agent opening the stream.
   handler-fn: Function called for each incoming message. Takes one argument:
               the envelope plist, or NIL once when the stream ends normally.
+              If it signals an error, the SDK warns and goes on with the next
+              message. The failed one is not acknowledged, so the router
+              delivers it again.
 
 Returns:
-  Stream handle (implementation-specific) that can be used to close the stream.
+  Stream handle. The stream does not reconnect: WAIT-FOR-STREAM returns or
+  signals RPC-ERROR when it is over, and the caller opens a new one.
 
 Signals:
-  RPC-ERROR: If stream establishment fails.
+  VALIDATION-ERROR: If AGENT-ID is empty.
 
 Example:
   (defun handle-incoming (envelope)
@@ -95,12 +114,27 @@ Example:
     ;; Close stream when done
     (close-stream stream))
 
-Implementation Note:
-Server streaming in gRPC requires thread/async handling for the
-incoming message loop. The actual implementation will depend on the
-chosen gRPC library's streaming API."))
+The handler runs in a thread of the stream."))
+
+(defun %require-agent-id (agent-id)
+  (unless (and (stringp agent-id) (plusp (length agent-id)))
+    (error 'validation-error :message "An agent ID is required" :field "agent-id"
+                             :constraint "must be a non-empty string")))
+
+(defun %deliver-stream-item (bytes handler-fn)
+  "Hand one StreamItem to HANDLER-FN. An error in it does not end the stream."
+  (let ((envelope nil))
+    (handler-case
+        (when (setf envelope (decode-stream-item bytes))
+          (funcall handler-fn envelope))
+      (serious-condition (e)
+        (warn "Delivery ~A (message ~A) failed and was not acknowledged: ~A"
+              (or (getf envelope :delivery-seq)
+                  (ignore-errors (field-int (decode-fields bytes) 2 0)))
+              (or (getf envelope :message-id) "unreadable") e)))))
 
 (defmethod open-stream ((client router-client) agent-id handler-fn)
+  (%require-agent-id agent-id)
   (ensure-connected client)
   (let ((request-bytes (encode-stream-request agent-id)))
     (grpc-server-stream
@@ -109,11 +143,7 @@ chosen gRPC library's streaming API."))
      request-bytes
      (lambda (response-bytes)
        (if response-bytes
-             (let ((envelope (decode-stream-item response-bytes)))
-             (when envelope
-               ;; The envelope includes :DELIVERY-SEQ, copied from the
-               ;; StreamItem so the consumer can ACK after side effects.
-               (funcall handler-fn envelope)))
+           (%deliver-stream-item response-bytes handler-fn)
            ;; Stream ended — notify handler with NIL
            (funcall handler-fn nil))))))
 

@@ -213,6 +213,6 @@ Returns:
 Returns:
   ISO 8601 formatted timestamp string (e.g., \"2026-02-11T10:30:00Z\")."
   (multiple-value-bind (sec min hour day month year)
-      (get-decoded-time)
+      (decode-universal-time (get-universal-time) 0)
     (format nil "~4,'0D-~2,'0D-~2,'0DT~2,'0D:~2,'0D:~2,'0DZ"
             year month day hour min sec)))

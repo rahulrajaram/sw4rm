@@ -265,30 +265,36 @@ Provides three standard restarts:
 - DEFAULT-HANDLER: Custom error handler for unhandled conditions
 
 Example:
-  (with-sw4rm-error-handling (:default-handler #'log-and-continue)
+  (with-sw4rm-error-handling (:default-handler #'print)
     (send-message envelope))"
-  (let ((retry-sym (gensym "RETRY-"))
-        (condition-sym (gensym "CONDITION-")))
-    `(restart-case
-         (handler-bind
-             ((sw4rm-error
-               (lambda (,condition-sym)
-                 (when (fboundp ',default-handler)
-                   (funcall ',default-handler ,condition-sym)))))
-           ,@body)
-       (,retry-restart ()
-         :report "Retry the failed operation"
-         (,retry-sym))
-       (,abort-restart ()
-         :report "Abort the operation"
-         (error "Operation aborted by user")))))
+  (let ((handler (if (symbolp default-handler) `',default-handler default-handler)))
+    (with-gensyms (block function condition)
+      `(block ,block
+         (let ((,function ,handler))
+           (loop
+             (restart-case
+                 (return-from ,block
+                   (handler-bind
+                       ((sw4rm-error
+                         (lambda (,condition)
+                           (when (or (functionp ,function) (fboundp ,function))
+                             (funcall ,function ,condition)))))
+                     ,@body))
+               (,retry-restart ()
+                 :report "Retry the failed operation")
+               (,abort-restart ()
+                 :report "Abort the operation"
+                 (error "Operation aborted by user")))))))))
 
 (defun invoke-sw4rm-restart (restart-name &rest args)
   "Invoke a SW4RM restart by name with optional arguments.
 
 Example:
   (invoke-sw4rm-restart 'retry-operation)"
-  (let ((restart (find-restart restart-name)))
+  (let ((restart (or (find-restart restart-name)
+                     ;; The caller's package may have its own symbol of this name.
+                     (find restart-name (compute-restarts)
+                           :key #'restart-name :test #'string=))))
     (if restart
         (apply #'invoke-restart restart args)
         (error "No restart named ~A found" restart-name))))

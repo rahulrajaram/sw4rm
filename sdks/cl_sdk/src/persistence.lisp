@@ -3,10 +3,6 @@
 
 (in-package :sw4rm-sdk)
 
-#+sbcl
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-posix))
-
 ;;; Condition Types
 
 (define-condition persistence-error (error)
@@ -69,125 +65,77 @@
 (defun get-namespace-path (backend namespace)
   "Get the file path for a namespace.
 
+   The name is encoded, so the file is always in the base directory. A file that
+   SDK 0.6.0 made in or below that directory under the plain name stays in use.
+
    Args:
      backend: json-file-persistence instance
      namespace: Namespace name (string)
 
    Returns:
-     Pathname for the namespace file"
-  (let ((filename (format nil "~A.json" (or namespace "default"))))
-    (merge-pathnames filename (base-directory backend))))
+     Pathname for the namespace file
 
-(defun %sync-output-stream (stream)
-  "Flush STREAM to the operating system, including its file descriptor on SBCL.
+   Signals:
+     VALIDATION-ERROR: If the name is empty, too long or has control characters"
+  (let ((name (or namespace "default")))
+    (unless (and (stringp name) (plusp (length name))
+                 (notany (lambda (char) (< (char-code char) 32)) name)
+                 (<= (length (%encode-file-name name)) 200))
+      (error 'validation-error
+             :message "Invalid namespace"
+             :field "namespace"
+             :constraint "1 to 200 bytes after encoding, no control characters"))
+    (let ((encoded (uiop:parse-native-namestring
+                    (format nil "~A~A.json"
+                            (uiop:native-namestring (base-directory backend))
+                            (%encode-file-name name)))))
+      (if (string= name (%encode-file-name name))
+          encoded
+          (or (and (not (probe-file encoded)) (%legacy-namespace-path backend name))
+              encoded)))))
 
-The SBCL path provides the same file durability guarantee as the Python and
-Elixir backends. Other implementations still get a flushed stream and retain
-the atomic rename guarantee, but cannot claim power-loss durability without a
-portable fsync API."
-  (force-output stream)
-  #+sbcl
-  (sb-posix:fsync (sb-sys:fd-stream-fd stream))
-  #-sbcl
-  t)
+(defun %legacy-namespace-path (backend name)
+  "Return the file that SDK 0.6.0 used for NAME if it exists below the base directory."
+  (ignore-errors
+   (let ((relative (parse-namestring (format nil "~A.json" name))))
+     (when (and (not (wild-pathname-p relative))
+                (or (null (pathname-directory relative))
+                    (and (eq (first (pathname-directory relative)) :relative)
+                         (every #'stringp (rest (pathname-directory relative))))))
+       (let ((path (merge-pathnames relative (base-directory backend))))
+         (and (probe-file path) path))))))
 
-(defun %sync-directory (directory)
-  "Sync DIRECTORY after a rename when the host exposes POSIX fsync."
-  #+sbcl
-  (let ((fd (sb-posix:open (namestring directory) sb-posix:o-rdonly)))
-    (unwind-protect
-         (sb-posix:fsync fd)
-      (sb-posix:close fd)))
-  #-sbcl
-  (declare (ignore directory)))
+(defun close-persistence (backend)
+  "Let other processes write the files of BACKEND, a json-file-persistence instance.
 
-#+sbcl
-(defun %file-mode (file)
-  "Return the permission bits of FILE, a native name or a file descriptor."
-  (logand #o7777 (sb-posix:stat-mode (if (integerp file)
-                                         (sb-posix:fstat file)
-                                         (sb-posix:stat file)))))
+   The first save to a namespace makes this process its only writer. Without this
+   call that lasts until the process ends."
+  (%disown-state-files (base-directory backend))
+  backend)
 
-(defun %create-private-file (path &optional mode)
-  "Create PATH, readable and writable only by its owner, and return its stream.
-If MODE is given, the still empty file is then changed to MODE.
-Return NIL if PATH exists. Signal an error if the mode cannot be guaranteed."
-  #+sbcl
-  (let ((name (sb-ext:native-namestring (merge-pathnames path)))
-        (stream nil))
-    (let ((fd (handler-case
-                  (sb-posix:open name (logior sb-posix:o-wronly sb-posix:o-creat
-                                              sb-posix:o-excl)
-                                 #o600)
-                (sb-posix:syscall-error (e)
-                  (if (= (sb-posix:syscall-errno e) sb-posix:eexist)
-                      (return-from %create-private-file nil)
-                      (error e))))))
-      (unwind-protect
-           (progn
-             (cond (mode
-                    (unless (= mode (%file-mode fd))
-                      (sb-posix:fchmod fd mode)))
-                   ;; Some filesystems accept a mode and ignore it.
-                   ((plusp (logand #o077 (%file-mode fd)))
-                    (error "The filesystem does not keep ~A private to its owner" name)))
-             (setf stream (sb-sys:make-fd-stream fd :output t :buffering :full
-                                                    :external-format :default
-                                                    :file name)))
-        (unless stream
-          (sb-posix:close fd)
-          (sb-posix:unlink name)))))
-  #-sbcl
-  (declare (ignore mode))
-  #-sbcl
-  (error "Cannot create ~A with private permissions on ~A"
-         path (lisp-implementation-type)))
+(defun %plist-record-p (record)
+  "Return true if RECORD is a plist with keyword keys."
+  (and (consp record)
+       (null (cdr (last record)))
+       (evenp (length record))
+       (loop for key in record by #'cddr always (keywordp key))))
 
-(defun %open-temporary-sibling (path private)
-  "Create a new file with a unique name next to PATH. Return its stream and path.
-Unless PRIVATE, it has the permissions of an existing PATH (on SBCL)."
-  (let* ((target (probe-file path))
-         (mode #+sbcl (and target (not private)
-                           (%file-mode (sb-ext:native-namestring target)))
-               #-sbcl (progn target nil)))
-    (loop
-      (let* ((name (format nil ".~A-~A" (pathname-name path) (uuid:make-v4-uuid)))
-             (tmp (merge-pathnames (make-pathname :name name :type "tmp") path))
-             (stream (if (or private mode)
-                         (%create-private-file tmp mode)
-                         (open tmp :direction :output
-                                   :if-exists nil :if-does-not-exist :create))))
-        (when stream
-          (return (values stream tmp)))))))
-
-(defun %atomic-json-write (path records &key private)
-  "Write RECORDS through a synced sibling and atomic rename.
-
-Each call has its own sibling, so writers in other processes cannot mix their
-output with this one; the last rename wins. If PRIVATE, the file is created
-with mode 0600, and the write fails if that is not possible."
-  (multiple-value-bind (stream tmp) (%open-temporary-sibling path private)
-    (let ((renamed nil))
-      (unwind-protect
-           (progn
-             (with-open-stream (stream stream)
-               (json:encode-json records stream)
-               (%sync-output-stream stream))
-             ;; RENAME-FILE would give a target without a type the type "tmp".
-             (rename-file tmp (make-pathname :type (or (pathname-type path) :unspecific)
-                                             :defaults path))
-             (setf renamed t))
-        (unless renamed
-          (uiop:delete-file-if-exists tmp))))
-    (%sync-directory (make-pathname :name nil :type nil :defaults path))
-    t))
+(defun %record-for-json (record)
+  "Return RECORD in the form that is written as a JSON object."
+  (if (%plist-record-p record)
+      (loop for (key value) on record by #'cddr collect (cons key value))
+      record))
 
 (defmethod save-records ((backend json-file-persistence) records &key (namespace nil))
   "Save records to a JSON file.
 
+   One process can write a namespace. The first save claims it, and a save from
+   another process is refused. See CLOSE-PERSISTENCE. A new file has mode 0600.
+
    Args:
      backend: json-file-persistence instance
-     records: List of records (plists, hash tables, or structs)
+     records: List of records (plists with keyword keys, alists, hash tables or,
+       on SBCL, structures such as activity entries), each stored as a JSON object. LOAD-RECORDS returns them as alists.
      namespace: Optional namespace (default 'default')
 
    Returns:
@@ -199,8 +147,8 @@ with mode 0600, and the write fails if that is not possible."
     (let ((file-path (get-namespace-path backend namespace)))
       (handler-case
           (progn
-            (ensure-directories-exist file-path)
-            (%atomic-json-write file-path records)
+            (%own-state-file file-path)
+            (%atomic-json-write file-path (mapcar #'%record-for-json records))
             (length records))
         (error (e)
           (error 'persistence-error
@@ -216,16 +164,16 @@ with mode 0600, and the write fails if that is not possible."
      namespace: Optional namespace (default 'default')
 
    Returns:
-     List of records (plists)
+     List of records. A record saved as a plist, alist or hash table is an alist
+     with keyword keys. NIL if the namespace does not exist.
 
    Signals:
-     PERSISTENCE-ERROR: If load fails"
+     PERSISTENCE-ERROR: If the file is damaged. It is left as it is."
   (bt:with-lock-held ((persistence-lock backend))
     (let ((file-path (get-namespace-path backend namespace)))
       (if (probe-file file-path)
           (handler-case
-              (with-open-file (stream file-path :direction :input)
-                (json:decode-json stream))
+              (%read-state-file file-path)
             (error (e)
               (error 'persistence-error
                      :backend backend
@@ -248,10 +196,8 @@ with mode 0600, and the write fails if that is not possible."
       (when (probe-file file-path)
         (handler-case
             (progn
-              ;; Load to count records
-              (with-open-file (stream file-path :direction :input)
-                (let ((records (json:decode-json stream)))
-                  (setf count (length records))))
+              (%own-state-file file-path)
+              (setf count (length (%read-state-file file-path)))
               ;; Delete file
               (delete-file file-path))
           (error (e)
@@ -271,8 +217,8 @@ with mode 0600, and the write fails if that is not possible."
      List of namespace names (strings)"
   (let ((namespaces nil))
     (dolist (path (uiop:directory-files (base-directory backend)))
-      (when (string= (pathname-type path) "json")
-        (push (pathname-name path) namespaces)))
+      (when (equal (pathname-type path) "json")
+        (push (%decode-file-name (pathname-name path)) namespaces)))
     namespaces))
 
 ;;; In-Memory Persistence Backend (for testing)

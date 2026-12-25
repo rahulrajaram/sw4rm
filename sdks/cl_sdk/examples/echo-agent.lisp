@@ -9,7 +9,6 @@
 ;;;;
 ;;;; Prerequisites:
 ;;;;   - Quicklisp installed (https://www.quicklisp.org/)
-;;;;   - SW4RM SDK on ASDF load path (e.g., symlink sdks/cl_sdk/ into ~/quicklisp/local-projects/)
 ;;;;
 ;;;; Run:
 ;;;;   sbcl --load examples/echo-agent.lisp
@@ -21,7 +20,7 @@
 ;;;;   SW4RM_ROUTER_ADDR         - Router service address (default: "localhost:50051")
 ;;;;   SW4RM_REGISTRY_ADDR       - Registry service address (default: "localhost:50052")
 ;;;;   SW4RM_TIMEOUT_MS          - Default operation timeout (default: 30000)
-;;;;   SW4RM_RETRY_MAX_ATTEMPTS  - Retry attempts on transient failure (default: 3)
+;;;;   SW4RM_RETRY_MAX_ATTEMPTS  - Value of agent-config-retry-max-attempts (default: 3)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Step 0: Ensure Quicklisp is available, then load the SDK
@@ -32,6 +31,11 @@
 (let ((quicklisp-init (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
   (when (probe-file quicklisp-init)
     (load quicklisp-init)))
+
+;; Load the SDK that this file belongs to
+(push (uiop:pathname-parent-directory-pathname
+       (uiop:pathname-directory-pathname *load-truename*))
+      asdf:*central-registry*)
 
 (ql:quickload :sw4rm-sdk)
 
@@ -62,7 +66,7 @@
    :agent-id "echo-1"
    :name "EchoAgent"
    :description "Echoes incoming DATA messages back through the router."
-   :version "0.6.0"
+   :version "0.7.0"
    :capabilities '("echo" "text/plain" "application/json")
    :endpoints (make-default-endpoints)   ; honours SW4RM_*_ADDR env vars
    :timeout-ms 30000
@@ -105,7 +109,7 @@
 (defvar *correlation-id* "workflow-echo-demo-001"
   "A stable correlation ID for grouping related messages in this demo.")
 
-;; Build an idempotency token to enable exactly-once semantics.
+;; Build an idempotency token so that the receiver can recognize a resend.
 ;; Format: {producer_id}:{operation_type}:{deterministic_hash}
 (defvar *idem-hash*
   (compute-deterministic-hash
@@ -142,28 +146,24 @@
 (format t ";;   hlc_timestamp    : ~A~%" (getf *envelope* :hlc-timestamp))
 
 ;;; ---------------------------------------------------------------------------
-;;; Step 4: Simulate sending via router and receiving ACK
+;;; Step 4: Send the envelope through the router
 ;;; ---------------------------------------------------------------------------
-;;; In production, you would create a router-client and call send-envelope.
-;;; The gRPC transport layer is currently stubbed, so we demonstrate the
-;;; error-handling pattern using with-sw4rm-error-handling and simulate the
-;;; ACK cycle by updating envelope state manually.
 
-(format t "~&;; Attempting to send envelope via router...~%")
+(format t "~&;; Sending the envelope to the router...~%")
 
-;; Demonstrate the error handling macro with restarts.
-;; In a real deployment the router-client would be connected to a live service.
-(with-sw4rm-error-handling ()
-  (handler-case
-      (let ((client (make-instance 'router-client
-                                   :address (endpoints-router
-                                             (agent-config-endpoints *echo-config*)))))
-        ;; send-envelope is a stub that signals rpc-error (UNIMPLEMENTED).
-        ;; We catch it here to show the error handling pattern.
-        (send-envelope client *envelope*))
-    (error (e)
-      (format t ";;   [expected] Router call failed: ~A~%" e)
-      (format t ";;   (In production, this connects to a live gRPC router service.)~%"))))
+(handler-case
+    (let* ((client (make-instance 'router-client
+                                  :address (endpoints-router
+                                            (agent-config-endpoints *echo-config*))))
+           (answer (send-envelope client *envelope*)))
+      (if (getf answer :accepted)
+          (format t ";;   The router accepted message ~A~%" (getf answer :message-id))
+          (format t ";;   The router refused the message: ~A~%" (getf answer :reason))))
+  (rpc-error (e)
+    (format t ";;   No answer from a router: ~A~%" e)
+    (format t ";;   To start one, in a clone of the repository:~%")
+    (format t ";;     cd sdks/py_sdk/reference-services && bash start_services.sh --local~%")
+    (format t ";;   The rest of this example is local.~%")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Step 5: Simulate ACK lifecycle -- state transitions

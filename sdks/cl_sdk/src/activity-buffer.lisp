@@ -33,8 +33,7 @@
   ;; Description must be <= 200 words per spec §10
   (when (activity-entry-description entry)
     (let* ((desc (activity-entry-description entry))
-           (word-count (length (remove-if #'(lambda (s) (string= s ""))
-                                         (split-sequence:split-sequence #\Space desc)))))
+           (word-count (length (cl-ppcre:all-matches-as-strings "\\S+" desc))))
       (when (> word-count 200)
         (error "Activity description exceeds 200 word limit (got ~D words)" word-count))))
 

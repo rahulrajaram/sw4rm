@@ -36,7 +36,7 @@ Args:
     :agent-id (string) - Unique agent identifier
     :name (string) - Human-readable agent name
     :capabilities (list of strings) - Agent capabilities/skills
-    :communication-class (string) - Communication preference (e.g., \"async\")
+    :communication-class (integer) - +PRIVILEGED+, +STANDARD+ or +BULK+
     :metadata (alist) - Additional key-value metadata
 
 Returns:
@@ -50,10 +50,11 @@ Example:
                   (list :agent-id \"agent-1\"
                         :name \"Code Generator\"
                         :capabilities '(\"code-generation\" \"python\")
-                        :communication-class \"async\"
-                        :metadata '((:version . \"1.0\"))))"))
+                        :communication-class +standard+
+                        :metadata '((\"version\" . \"1.0\"))))"))
 
 (defmethod register-agent ((client registry-client) agent-descriptor)
+  (%require-agent-id (getf agent-descriptor :agent-id))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
     (let* ((request-bytes (encode-register-agent-request agent-descriptor))
@@ -164,7 +165,7 @@ Example:
   (discover-agents client :capability \"python\")
 
   ;; Find all async communication agents
-  (discover-agents client :communication-class \"async\")"))
+  (discover-agents client :communication-class +standard+)"))
 
 (defmethod discover-agents ((client registry-client) &key capability communication-class)
   (ensure-connected client)

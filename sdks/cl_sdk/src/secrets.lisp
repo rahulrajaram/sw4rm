@@ -3,10 +3,6 @@
 
 (in-package :sw4rm-sdk)
 
-#+sbcl
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (require :sb-posix))
-
 ;;; Condition Types
 
 (define-condition secret-not-found (error)
@@ -112,57 +108,82 @@ and refusing to read it would protect nothing."
   (warn "Cannot check that ~A is private to its owner on ~A"
         path (lisp-implementation-type)))
 
+(defun %read-secrets (file-path)
+  "Return the secrets in FILE-PATH as a hash table, or NIL if there is no file."
+  (when (probe-file file-path)
+    ;; An older file may be readable by others.
+    (%tighten-secret-permissions (probe-file file-path))
+    (let ((secrets (make-hash-table :test 'equal)))
+      (dolist (entry (%read-state-file file-path) secrets)
+        ;; Do not quote the entry: it is secret.
+        (unless (and (consp entry) (every #'consp entry)
+                     (every (lambda (field) (member (car field) '(:key :value))) entry)
+                     (stringp (cdr (assoc :key entry)))
+                     (typep (cdr (assoc :value entry)) '(or string null)))
+          (%state-file-error file-path "An entry is not a key and a value. The file is ~
+damaged or was written by a newer version"))
+        (setf (gethash (cdr (assoc :key entry)) secrets)
+              (cdr (assoc :value entry)))))))
+
 (defun load-secrets-from-file (backend)
   "Load secrets from JSON file into cache.
 
    Args:
      backend: file-backend instance"
   (bt:with-recursive-lock-held ((backend-lock backend))
-    (let ((file-path (backend-file-path backend)))
-      (when (probe-file file-path)
-        ;; An older file may be readable by others.
-        (%tighten-secret-permissions (probe-file file-path))
-        (handler-case
-            (with-open-file (stream file-path :direction :input)
-              (let ((json-data (json:decode-json stream)))
-                (clrhash (backend-cache backend))
-                (dolist (entry json-data)
-                  (let ((key (cdr (assoc :key entry)))
-                        (value (cdr (assoc :value entry))))
-                    (setf (gethash key (backend-cache backend)) value)))))
-          (error (e)
-            ;; Going on with no secrets would erase the file on the next write.
-            (error 'secret-backend-error
-                   :backend backend
-                   :operation :load
-                   :reason (format nil "~A" e))))))))
+    (handler-case
+        (let ((secrets (%read-secrets (backend-file-path backend))))
+          (when secrets
+            (setf (backend-cache backend) secrets)))
+      (error (e)
+        ;; Going on with no secrets would erase the file on the next write.
+        (error 'secret-backend-error
+               :backend backend
+               :operation :load
+               :reason (format nil "~A" e))))))
+
+(defun %update-secrets (backend function)
+  "Apply FUNCTION to the secrets now in the file, save them and return its value.
+
+The file is read again under a lock, so that changes by other processes are kept.
+The cache changes only after the save."
+  (bt:with-recursive-lock-held ((backend-lock backend))
+    (let ((failure nil) (value nil))
+      (handler-case
+          (let ((path (backend-file-path backend)))
+            (%call-with-state-file-lock
+             path
+             (lambda ()
+               (let ((secrets (or (%read-secrets path)
+                                  (alexandria:copy-hash-table (backend-cache backend)))))
+                 (setf value (funcall function secrets))
+                 (when value
+                   ;; The file is private from the moment it is created.
+                   (%atomic-json-write
+                    path
+                    (loop for key being the hash-keys of secrets using (hash-value secret)
+                          collect (list (cons :key key) (cons :value secret)))
+                    :private t))
+                 (setf (backend-cache backend) secrets)))))
+        (error (e) (setf failure (format nil "~A" e))))
+      ;; Signal here, not in the handler: no frame below holds a secret.
+      (when failure
+        (error 'secret-backend-error
+               :backend backend
+               :operation :save
+               :reason failure))
+      value)))
 
 (defun save-secrets-to-file (backend)
-  "Save secrets from cache to JSON file.
+  "Save secrets from cache to JSON file, over those of the same name in it.
 
    Args:
      backend: file-backend instance"
-  (bt:with-recursive-lock-held ((backend-lock backend))
-    (let ((file-path (backend-file-path backend))
-          (entries nil))
-
-      ;; Build list of entries
-      (maphash (lambda (key value)
-                 (push (list (cons :key key)
-                           (cons :value value))
-                       entries))
-               (backend-cache backend))
-
-      ;; The file is private from the moment it is created.
-      (handler-case
-          (progn
-            (ensure-directories-exist file-path)
-            (%atomic-json-write file-path entries :private t))
-        (error (e)
-          (error 'secret-backend-error
-                 :backend backend
-                 :operation :save
-                 :reason (format nil "~A" e)))))))
+  (let ((cached (backend-cache backend)))
+    (%update-secrets backend
+                     (lambda (secrets)
+                       (maphash (lambda (key value) (setf (gethash key secrets) value)) cached)
+                       t))))
 
 (defmethod get-secret ((backend file-backend) key)
   "Get a secret from the file backend.
@@ -185,10 +206,18 @@ and refusing to read it would protect nothing."
 
    Returns:
      T"
-  (bt:with-recursive-lock-held ((backend-lock backend))
-    (setf (gethash key (backend-cache backend)) value)
-    (save-secrets-to-file backend)
-    t))
+  (declare (optimize (debug 0)))        ; keeps the value out of backtraces
+  (check-type key string)
+  (let ((secret value))
+    ;; The debugger shows the arguments of this frame if the save fails.
+    (setf value nil)
+    (unless (stringp secret)
+      (error 'secret-backend-error :backend backend :operation :set
+                                   :reason "The value is not a string"))
+    (%update-secrets backend
+                     (lambda (secrets)
+                       (setf (gethash key secrets) (shiftf secret nil))
+                       t))))
 
 (defmethod delete-secret ((backend file-backend) key)
   "Delete a secret from the file backend.
@@ -199,11 +228,7 @@ and refusing to read it would protect nothing."
 
    Returns:
      T if deleted, NIL if not found"
-  (bt:with-recursive-lock-held ((backend-lock backend))
-    (let ((existed (remhash key (backend-cache backend))))
-      (when existed
-        (save-secrets-to-file backend))
-      existed)))
+  (%update-secrets backend (lambda (secrets) (remhash key secrets))))
 
 (defmethod list-secrets ((backend file-backend))
   "List all secret keys in the file backend.
@@ -248,7 +273,7 @@ and refusing to read it would protect nothing."
 
 (defmethod set-secret ((backend env-backend) key value)
   "Environment backend is read-only."
-  (declare (ignore key value))
+  (declare (ignore key value) (optimize (debug 0)))
   (error 'secret-backend-error
          :backend backend
          :operation :set
@@ -296,7 +321,8 @@ and refusing to read it would protect nothing."
    Args:
      resolver: secret-resolver instance
      backend: Secret backend to add"
-  (pushnew backend (resolver-backends resolver) :test #'eq))
+  (setf (resolver-backends resolver)
+        (append (remove backend (resolver-backends resolver) :test #'eq) (list backend))))
 
 (defmethod remove-backend ((resolver secret-resolver) backend)
   "Remove a backend from the resolver.
@@ -344,6 +370,7 @@ and refusing to read it would protect nothing."
 
    Signals:
      ERROR: If backend-index is out of range"
+  (declare (optimize (debug 0)))        ; keeps the value out of backtraces
   (let ((backends (resolver-backends resolver)))
     (when (>= backend-index (length backends))
       (error "Backend index ~A out of range (have ~A backends)"
