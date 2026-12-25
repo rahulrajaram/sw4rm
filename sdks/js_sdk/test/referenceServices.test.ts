@@ -223,6 +223,28 @@ function routerRules(router: (env?: Record<string, string>) => Promise<Service>)
     await current.received(1);
   });
 
+  it('keeps a delivery whose acknowledgement has an unknown outcome', async () => {
+    const { address } = await router();
+    const a = await subscribe(address, 'a');
+    const b = await subscribe(address, 'b');
+    await a.client.sendMessage(message('a'));
+    await b.received(1);
+    const { seq } = b.items[0];
+    const definitions = protoLoader.loadSync('router.proto', {
+      includeDirs: [at('../../../protos')], keepCase: true, defaults: true });
+    const Raw = grpc.makeClientConstructor(
+      definitions['sw4rm.router.RouterService'] as grpc.ServiceDefinition, 'Router');
+    const raw = new Raw(address, grpc.credentials.createInsecure());
+    cleanups.push(() => raw.close());
+    // The SDK's own client cannot send this outcome.
+    const reply = await new Promise((resolve, reject) => {
+      raw.AckDelivery({ agent_id: 'b', seq, outcome: 7 },
+        (error: Error | null, answer: unknown) => (error ? reject(error) : resolve(answer)));
+    });
+    expect(reply).toEqual({ recorded: false });
+    expect(await b.client.ackDelivery('b', seq)).toEqual({ recorded: true });
+  });
+
   it('says how many recipients it skipped, and refuses when all queues are full', async () => {
     const { address, output } = await router({ REFERENCE_ROUTER_MAX_QUEUE_SIZE: '1' });
     const a = await subscribe(address, 'a');
@@ -262,6 +284,36 @@ function routerRules(router: (env?: Record<string, string>) => Promise<Service>)
 }
 
 describe('the JavaScript reference router', { timeout: 60_000 }, () => {
+  it('does not repeat what the current stream has when an older one ends', async () => {
+    const { address, output } = await router();
+    const a = await subscribe(address, 'a');
+    const older = await subscribe(address, 'c');
+    const newer = await subscribe(address, 'c');
+    await a.client.sendMessage(message('a'));
+    await newer.received(1);
+    await leave(output, older.stream);
+    const later = message('a');
+    await a.client.sendMessage(later);
+    await newer.received(2);
+    expect(newer.items[1].msg.message_id).toBe(later.message_id);
+  });
+
+  it('stops delivering to an agent that acknowledges nothing', async () => {
+    const { address } = await router({ REFERENCE_ROUTER_MAX_QUEUE_SIZE: '1' });
+    const a = await subscribe(address, 'a');
+    const b = await subscribe(address, 'b');
+    for (let i = 0; i < 1000; i += 1) await a.client.sendMessage(message('a'));
+    await b.received(1000);
+    const last = message('a');
+    expect(await a.client.sendMessage(last)).toMatchObject({ accepted: true });
+    expect(await a.client.sendMessage(message('a'))).toMatchObject({
+      accepted: false, reason: expect.stringContaining('BUFFER_FULL') });
+    expect(b.items).toHaveLength(1000);
+    await b.client.ackStreamItem('b', b.items[0]);
+    await b.received(1001);
+    expect(b.items[1000].msg.message_id).toBe(last.message_id);
+  });
+
   it('refuses a message without a producer, and keeps request text on one log line', async () => {
     const { address, output } = await router();
     const a = await subscribe(address, 'a');

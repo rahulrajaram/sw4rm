@@ -20,6 +20,9 @@ const service = loadService('router.proto', SERVICE);
 const MAX_ITEM_BYTES = 4 * 1024 * 1024;
 const MAX_SEQ = '9223372036854775807';
 
+/** How many deliveries an agent can leave unacknowledged before it gets no more. */
+const MAX_IN_FLIGHT = 1000;
+
 /** How many messages the router remembers the producer of, for their ACKs. */
 const MAX_REMEMBERED_PRODUCERS = 100_000;
 
@@ -146,7 +149,7 @@ class RouterServiceImpl {
     if (!stream) return;
     const now = Date.now();
     for (const [seq, message] of agent.waiting) {
-      if (stream.writableNeedDrain) return;
+      if (stream.writableNeedDrain || agent.inFlight.size >= MAX_IN_FLIGHT) return;
       if (message.expiresAt <= now) continue; // The next sweep reports it.
       agent.waiting.delete(seq);
       agent.inFlight.set(seq, { message, leaseEnds: now + this.leaseMs });
@@ -224,8 +227,9 @@ class RouterServiceImpl {
       if (!open) return;
       open = false;
       console.log(`Stream ended for agent: ${quoted(agentId)}`);
+      const wasCurrent = agent.streams.at(-1) === call;
       agent.streams.splice(agent.streams.indexOf(call), 1);
-      this.redeliver(agentId);
+      if (wasCurrent) this.redeliver(agentId);
     };
     call.on('cancelled', closed);
     call.on('close', closed);
@@ -241,13 +245,15 @@ class RouterServiceImpl {
   ackDelivery(call: grpc.ServerUnaryCall<any, any>, callback: grpc.sendUnaryData<any>): void {
     const { agent_id: agentId, seq, outcome } = call.request;
     const inFlight = this.agents.get(agentId)?.inFlight;
-    const item = inFlight?.get(Number(seq));
+    // An outcome that the router does not know arrives as a number.
+    const item = typeof outcome === 'string' ? inFlight?.get(Number(seq)) : undefined;
     if (item) {
       inFlight!.delete(Number(seq));
       item.message.copies -= 1;
       if (outcome === 'DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE') {
         console.warn(`Agent ${quoted(agentId)} gave up on message ${quoted(item.message.envelope.message_id)}`);
       }
+      this.deliver(agentId);
     }
     callback(null, { recorded: item !== undefined });
   }
