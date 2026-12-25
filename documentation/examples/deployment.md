@@ -4,8 +4,9 @@ This guide is a pragmatic, step-by-step walkthrough for deploying SW4RM-based sy
 
 Important defaults used by the Python SDK (see `sdks/py_sdk/sw4rm/constants.py`):
 
-- Router address env var: `SW4RM_ROUTER_ADDR` (default `http://localhost:50051`)
-- Registry address env var: `SW4RM_REGISTRY_ADDR` (default `http://localhost:50052`)
+- Router address env var: `SW4RM_ROUTER_ADDR` (default `localhost:50051`)
+- Registry address env var: `SW4RM_REGISTRY_ADDR` (default `localhost:50052`)
+- Python accepts these with or without `http://`; its configuration removes the prefix. The Rust clients need the full URL.
 - Optional: `AGENT_ID`, `AGENT_NAME` for client identity; sensible defaults apply.
 
 Tip: After setup, validate SDK wiring:
@@ -92,17 +93,26 @@ Option A — Python SDK only (connect to an existing control plane):
 **Option B — Start local control plane via Docker Compose**:
 
 
-1. Create `docker-compose.yml` with the example below (adjust tags/paths as needed).
-2. Start the stack:
+1. Start the stack from the repository root. It includes the A2A gateway, so
+   Compose stops with an error unless `A2A_API_KEY` is set.
     ```bash
-    docker compose up -d
+    export A2A_API_KEY="$(openssl rand -hex 32)"
+    docker compose up --build -d
     ```
-3. Verify ports are open (router and registry):
+2. Check that Router and Registry are listening:
     ```bash
-    grpcurl -plaintext localhost:50051 list || true
-    grpcurl -plaintext localhost:50052 list || true
+    grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
+    grpcurl -plaintext localhost:50052 grpc.health.v1.Health/Check
     ```
-4. Point SDK to local endpoints via environment variables (see the env block below).
+3. Point the SDK at them with the environment variables below.
+
+To run without Docker, start the same three services as local processes. Keep the
+virtual environment from Option A active:
+
+```bash
+cd sdks/py_sdk/reference-services
+./start_services.sh --local
+```
 
 ### 4.3.2.1 Python: connecting to Router and Registry
 
@@ -116,109 +126,110 @@ The example below demonstrates:
 
 
 - Reading endpoints from env via `sw4rm.config.from_env()`.
-- Creating gRPC channels with an optional correlation-id interceptor.
-- Registering an agent, sending a message, and starting an incoming stream.
+- Creating gRPC channels.
+- Registering an agent, sending a message, and reading an incoming stream.
+
+The reference Router delivers a message to every other agent that has opened a
+stream. If there is none, it answers `accepted=False`.
 
 ```python
-import os
-from sw4rm.config import from_env
-from sw4rm.interceptors import channel_with_interceptors, CorrelationIdClientInterceptor
-from sw4rm.clients.router import RouterClient
+import grpc
+from sw4rm import constants as C
 from sw4rm.clients.registry import RegistryClient
+from sw4rm.clients.router import RouterClient
+from sw4rm.config import from_env
+from sw4rm.envelope import build_envelope
 
-# Optionally set env vars before import or in your shell:
-# export SW4RM_ROUTER_ADDR=http://localhost:50051
-# export SW4RM_REGISTRY_ADDR=http://localhost:50052
+# Optionally set these in your shell first:
+# export SW4RM_ROUTER_ADDR=localhost:50051
+# export SW4RM_REGISTRY_ADDR=localhost:50052
 # export AGENT_ID=agent-1
 # export AGENT_NAME="Agent One"
 
 cfg = from_env()
 
-# Create channels (plaintext for local dev). Use secure=True with proper TLS creds in production.
-router_ch = channel_with_interceptors(
-    cfg.endpoints.router_addr,
-    CorrelationIdClientInterceptor(correlation_id="local-dev-123"),
-    secure=False,
-)
-registry_ch = channel_with_interceptors(cfg.endpoints.registry_addr, secure=False)
+# Plaintext for local use. In production, use grpc.secure_channel with credentials.
+registry = RegistryClient(grpc.insecure_channel(cfg.endpoints.registry_addr))
+router = RouterClient(grpc.insecure_channel(cfg.endpoints.router_addr))
 
-router = RouterClient(router_ch)
-registry = RegistryClient(registry_ch)
-
-# Register the agent (shape must match your .proto definition)
-agent_desc = {
+registered = registry.register({
     "agent_id": cfg.agent_id,
     "name": cfg.name,
     "description": "Local dev agent",
-}
-try:
-    registry.register(agent_desc)
-    print("Registered agent:", agent_desc["agent_id"])
-except Exception as e:
-    print("Register failed; is Registry running?", e)
+})
+print("Registered:", registered.accepted, registered.reason)
 
-# Send a test message to the Router (shape must match Envelope in your .proto)
-envelope = {
-    "message_type": 1,  # CONTROL (see sw4rm.constants)
-    "source": cfg.agent_id,
-    "destination": "router",
-    "payload": b"hello from local dev",
-}
-try:
-    router.send_message(envelope)
-    print("Message sent")
-except Exception as e:
-    print("Send failed; is Router running?", e)
+envelope = build_envelope(
+    producer_id=cfg.agent_id,
+    message_type=C.DATA,
+    content_type="text/plain",
+    payload=b"hello from local dev",
+    correlation_id="local-dev-123",
+)
+sent = router.send_message(envelope)
+print("Sent:", sent.accepted, sent.reason)
 
-# Stream incoming messages for this agent (runs until interrupted)
+# Read messages for this agent until interrupted.
 try:
-    for msg in router.stream_incoming(cfg.agent_id):
-        print("incoming:", msg)
+    for item in router.stream_incoming(cfg.agent_id):
+        print("incoming:", item.msg.payload)
+        router.ack_delivery(cfg.agent_id, item.seq, item.msg.message_id)
 except KeyboardInterrupt:
     pass
-except Exception as e:
-    print("Stream failed; is Router running?", e)
 ```
 
 ## 4.3.3 Build Your Own Images (Local Development)
 
-If you don't have published container images yet, the repository ships ready-made
-Dockerfiles and a Compose file for the Python reference services:
+The repository has no published container images. It ships Dockerfiles and four
+Compose stacks. Run every command from the repository root. The images generate
+their own protobuf files. The stacks were tested on amd64 only.
 
-```text
-sdks/py_sdk/reference-services/docker/Dockerfile.router
-sdks/py_sdk/reference-services/docker/Dockerfile.registry
-sdks/py_sdk/reference-services/docker/Dockerfile.scheduler
-sdks/py_sdk/reference-services/docker/docker-compose.yml
-```
+| Stack | Services | State | Metrics |
+|---|---|---|---|
+| Root | Python Router, Registry and Scheduler, and the A2A gateway | Named volumes | 9100-9102 |
+| Python | Router, Registry and Scheduler | Named volumes | 9100-9102 |
+| JavaScript | Router, Registry and Scheduler | In memory | None |
+| Rust | Router, Registry and Scheduler | In memory | None |
 
-Build and start the canonical stack from the repository root:
+All four publish Router on `50051`, Registry on `50052` and Scheduler on
+`50053`, so run one at a time. Metrics are on `9100` for Registry, `9101` for
+Router and `9102` for Scheduler. A restart of the JavaScript or Rust services
+loses their registrations and messages.
+
+Root stack:
 
 ```bash
-cd sdks/py_sdk/reference-services/docker
-docker compose up -d --build
+export A2A_API_KEY="$(openssl rand -hex 32)"
+docker compose up --build -d
 ```
 
-This publishes router (`50051`), registry (`50052`), and scheduler (`50053`)
-plus one metrics port each (`9100`–`9102`), and persists state to Docker
-volumes. (`sdks/js_sdk/reference-services/docker` and
-`sdks/rust_sdk/reference-services/docker` ship equivalent stacks for their
-SDKs.)
+Compose needs `A2A_API_KEY` for every command on this stack, including stopping
+it. Keep it set, or put it in an untracked `.env` file. The gateway serves HTTP
+on `8080`; see the
+[gateway README](https://github.com/rahulrajaram/sw4rm/blob/master/a2a_gateway/README.md).
 
-If instead you are bringing your own service images, the minimal shape is:
+Python stack, without the gateway:
 
-```yaml
-services:
-  router:
-    build: ./                 # path to your router source
-    image: sw4rm-router:dev
-    ports: ["50051:50051"]
-    restart: unless-stopped
+```bash
+docker compose -f sdks/py_sdk/reference-services/docker/docker-compose.yml up --build -d
 ```
 
-For a service implementation that is not supplied by this repository, the
-equivalent local image can be built from a small Python service image and
-mounted state volume:
+JavaScript stack:
+
+```bash
+docker compose -f sdks/js_sdk/reference-services/docker/docker-compose.yml up --build -d
+```
+
+Rust stack:
+
+```bash
+docker compose -f sdks/rust_sdk/reference-services/docker/docker-compose.yml up --build -d
+```
+
+To stop a stack, use the same command with `down` in place of `up --build -d`.
+Named volumes are kept unless you add `-v`.
+
+To run your own service image instead, adapt this Dockerfile and Compose file:
 
 ```dockerfile
 FROM python:3.11-slim
@@ -295,7 +306,7 @@ Checklist:
 
 ## 4.3.6 Kubernetes Reference Manifests
 
-The snippet below targets a minimal, non-mTLS dev cluster. Replace image tags with your approved versions. For production, add PodSecurity, NetworkPolicy, Secrets for TLS, resource quotas, and PodDisruptionBudgets.
+The snippet below targets a minimal, non-mTLS dev cluster. The `emptyDir` volume is deleted with the Pod; use a PersistentVolumeClaim to keep Router state, and set the Pod's `securityContext.fsGroup` to `10001`, because the images run as that user. Replace image tags with your approved versions. For production, add PodSecurity, NetworkPolicy, Secrets for TLS, resource quotas, and PodDisruptionBudgets.
 
 ```yaml
 apiVersion: v1
@@ -318,6 +329,9 @@ spec:
       containers:
         - name: router
           image: localhost:5000/sw4rm-router:dev
+          env:
+            - name: REFERENCE_SERVICE_DB_DIR
+              value: /var/lib/sw4rm
           ports:
             - containerPort: 50051
           volumeMounts:
@@ -412,6 +426,11 @@ spec:
       containers:
         - name: scheduler
           image: localhost:5000/sw4rm-scheduler:dev
+          env:
+            - name: ROUTER_HOST
+              value: router
+            - name: REGISTRY_HOST
+              value: registry
           ports:
             - containerPort: 50053
           readinessProbe:
@@ -446,8 +465,8 @@ Client configuration inside the cluster (Python SDK):
 
 ```bash
 # If your app runs in the cluster, target the ClusterIP services
-export SW4RM_ROUTER_ADDR=http://router.sw4rm.svc.cluster.local:50051
-export SW4RM_REGISTRY_ADDR=http://registry.sw4rm.svc.cluster.local:50052
+export SW4RM_ROUTER_ADDR=router.sw4rm.svc.cluster.local:50051
+export SW4RM_REGISTRY_ADDR=registry.sw4rm.svc.cluster.local:50052
 ```
 
 Health checks:
@@ -494,11 +513,12 @@ Client-side (Python SDK) would set `secure=True` when creating the channel and l
 For dev clusters without published images, build and push images to a local registry, then reference them in the manifests:
 
 ```bash
-# Example: build and tag
-docker build -t localhost:5000/sw4rm-router:dev ./examples/reference-services/
-docker push localhost:5000/sw4rm-router:dev
-
-# Update Deployment image: localhost:5000/sw4rm-router:dev
+# From the repository root
+for service in router registry scheduler; do
+  docker build -t "localhost:5000/sw4rm-$service:dev" \
+    -f "sdks/py_sdk/reference-services/docker/Dockerfile.$service" .
+  docker push "localhost:5000/sw4rm-$service:dev"
+done
 ```
 
 ## 4.3.8 Environment Configuration Cheatsheet
@@ -507,8 +527,8 @@ Common environment variables used by the Python SDK and examples:
 
 ```bash
 # Endpoints
-export SW4RM_ROUTER_ADDR=http://localhost:50051
-export SW4RM_REGISTRY_ADDR=http://localhost:50052
+export SW4RM_ROUTER_ADDR=localhost:50051
+export SW4RM_REGISTRY_ADDR=localhost:50052
 
 # Agent identity (used by sdks/py_sdk/sw4rm/config.py)
 export AGENT_ID=agent-1

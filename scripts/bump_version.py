@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bump every spec/SDK/export/lockfile version without changing dependencies."""
+"""Bump every spec/SDK/export/lockfile version and the spec date, not dependencies."""
 import argparse
 import subprocess
 

@@ -1,4 +1,5 @@
 """Release gates must detect real package/version/schema drift."""
+import datetime as dt
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from release_contract import (CARRIERS, bump, inventory,
                               protocol_copy_errors, reference_document, resolve_base_ref,
-                              rpc_inventory, schema_document, staged_base_version_errors,
+                              requires_bump, rpc_inventory, schema_document, staged_base_version_errors,
                               version_errors)  # noqa: E402
 
 
@@ -45,6 +46,49 @@ def test_bump_covers_all_sdks_exports_and_locks_without_changing_dependencies(re
     assert all(v == '0.8.0' for _, v in inventory(lambda p: (release_tree / p).read_text()))
     assert {k: v for k, v in json.loads(package.read_text())['packages'].items() if k} == {k: v for k, v in before_js.items() if k}
     assert [p for p in tomllib.loads(rust.read_text())['package'] if p['name'] != 'sw4rm-sdk'] == [p for p in before_rs if p['name'] != 'sw4rm-sdk']
+
+
+def test_bump_updates_the_spec_date(release_tree):
+    spec = release_tree / 'documentation/protocol/spec.md'
+    before = spec.read_text()
+    days = [dt.date.today().isoformat()]
+    bump(release_tree, '0.8.0')
+    days.append(dt.date.today().isoformat())  # The test may run across midnight.
+    header = next(line for line in spec.read_text().splitlines() if line.startswith('Version: '))
+    assert header in {f'Version: 0.8.0 ({day})' for day in days}
+    assert len(spec.read_text().splitlines()) == len(before.splitlines())
+
+
+@pytest.mark.parametrize(('path', 'expected'), [
+    ('protos/router.proto', True),
+    ('sdks/js_sdk/src/index.ts', True),
+    ('documentation/protocol/spec.md', True),
+    ('documentation/protocol/extensions/v0.6.0.md', True),
+    ('documentation/protocol/extensions/SW4-003-observability.md', False),
+    ('documentation/protocol/extensions/index.md', False),
+    ('documentation/protocol/index.md', True),
+    ('documentation/overview.md', False),
+])
+def test_only_normative_paths_require_a_bump(path, expected):
+    assert requires_bump(path) is expected
+
+
+def test_staged_draft_and_catalog_edits_need_no_bump(tmp_path):
+    _git(tmp_path, 'init', '-b', 'master')
+    _git(tmp_path, 'config', 'user.email', 'tests@example.invalid')
+    _git(tmp_path, 'config', 'user.name', 'Release tests')
+    extensions = tmp_path / 'documentation/protocol/extensions'
+    extensions.mkdir(parents=True)
+    (extensions.parent / 'spec.md').write_text('Version: 0.7.0\n')
+    _git(tmp_path, 'add', '.')
+    _git(tmp_path, 'commit', '-m', 'base')
+    for name in ('SW4-099-draft.md', 'index.md'):
+        (extensions / name).write_text('draft\n')
+    _git(tmp_path, 'add', '.')
+    assert staged_base_version_errors(tmp_path, 'HEAD') == ()
+    (extensions / 'v0.7.0.md').write_text('shipped\n')
+    _git(tmp_path, 'add', '.')
+    assert staged_base_version_errors(tmp_path, 'HEAD')
 
 
 def test_missing_carrier_fails_before_writing(release_tree):

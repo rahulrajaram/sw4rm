@@ -113,7 +113,7 @@ The architecture comprises several key components that work together to provide 
 
 All inter-component communication operates over gRPC protocols, providing strong typing, efficient serialization, and robust error handling. This choice enables reliable communication patterns while supporting both unary request-response interactions and streaming data flows as needed for different operational scenarios.
 
-The current Python reference routing profile broadcasts to eligible known queues except the producer. The core Envelope has no general destination field. Addressed handoff and delegation use their own contracts; applications MUST NOT assume that Router.SendMessage performs unicast task routing.
+The Python, JavaScript, and Rust reference routers send each message to every known Agent except the producer. The core Envelope has no general destination field. Addressed handoff and delegation use their own contracts; applications MUST NOT assume that Router.SendMessage performs unicast task routing.
 
 ### State Management and Consistency
 
@@ -423,7 +423,7 @@ Purpose: The Activity Buffer provides operators and automation with a consistent
 Implementations MAY enforce size limits on the Activity Buffer to prevent unbounded memory growth. When size limits are enforced:
 
 - Implementations SHOULD default to a maximum of 10,000 active entries per Scheduler instance.
-- Implementations MUST NOT silently drop entries when limits are reached; instead, implementations MUST reject new activity registrations with `error_code=activity_buffer_full`.
+- Implementations MUST NOT silently drop entries when limits are reached; instead, implementations MUST reject new activity registrations with `error_code=buffer_full`.
 - As a documented exception for message activity records, an implementation MAY make room by removing the oldest finished records (FULFILLED, REJECTED, FAILED, or TIMED_OUT). It MUST NOT remove unfinished records, and MUST still reject the registration when only unfinished records remain. An acknowledgement that arrives after its record was removed matches nothing.
 - Rejecting a message activity record MUST NOT prevent the message from being handled or acknowledged. Implementations SHOULD log that it was not tracked.
 - Implementations SHOULD emit warning metrics when the Activity Buffer exceeds 80% capacity.
@@ -540,7 +540,9 @@ Result: m2 deduplicated by token; returns cached result from m1.
 
 ## 12. Addressing and Modalities
 
-Implementations MUST support unicast message delivery only in this protocol version. All message payloads MUST declare `content_type` using standard MIME type conventions. Implementations MUST support `application/json` and `application/protobuf` content types, SHOULD support `text/plain`, and MAY support `image/*` and `audio/*` content types. The Router MUST enforce Agent modality declarations and MUST reject messages with content types not supported by the target Agent.
+This protocol version does not define a destination field in the Envelope, or group or multicast addressing. A message sent with `Router.SendMessage` can reach Agents other than the intended one (see section 4, Communication Protocols). Where one recipient matters, use application filtering or a contract that names the recipient, such as handoff.
+
+All message payloads MUST declare `content_type` using standard MIME type conventions. Implementations MUST support `application/json` and `application/protobuf` content types, SHOULD support `text/plain`, and MAY support `image/*` and `audio/*` content types. The Router MUST enforce Agent modality declarations and MUST reject messages with content types not supported by the target Agent.
 
 ## 13. Buffers and Back-Pressure
 
@@ -1216,8 +1218,8 @@ flowchart LR
   RE --- Inference
   SM --- LOG
 
-  R -->|unicast| A_in
-  R -->|unicast| B_in
+  R -->|deliver| A_in
+  R -->|deliver| B_in
   A_exec --> A_tools
   B_exec --> B_tools
   A_tools --> T1
@@ -1268,6 +1270,7 @@ stateDiagram-v2
     SUSPENDED --> FAILED: suspend_timeout
     RESUMED --> RUNNING
     RUNNING --> COMPLETED
+    COMPLETED --> RUNNABLE
     RUNNING --> FAILED
     RUNNING --> SHUTTING_DOWN
     SHUTTING_DOWN --> FAILED: agent_shutdown_timeout
@@ -1316,7 +1319,7 @@ stateDiagram-v2
 
 ## Appendix D - Sequence Diagrams (Mermaid) and JSON Examples
 
-Below are canonical flows. All messages are **unicast** and include the RFC envelope fields.
+Below are canonical flows. Each diagram shows only the intended recipient of a message; the Router may also deliver it to other Agents (see section 12). All messages include the RFC envelope fields.
 
 ### D.1 Task submission success
 

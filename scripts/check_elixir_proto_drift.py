@@ -24,7 +24,6 @@ from __future__ import annotations
 import re
 
 from generate_sdk_wire_contract import ROOT, descriptors, nested_messages
-from google.protobuf.descriptor import FieldDescriptor
 
 ELIXIR_PROTO_DIR = ROOT / "sdks/ex_sdk/lib/sw4rm/proto"
 
@@ -111,14 +110,7 @@ def parse_bindings() -> dict:
 
 def field_pairs(message) -> list:
     """Canonical (name, number) pairs for a message's direct fields."""
-    pairs: list = []
-    for field in message.fields:
-        if field.label == FieldDescriptor.LABEL_REPEATED and \
-                field.message_type and \
-                field.message_type.GetOptions().map_entry:
-            continue  # map entries are inlined as map fields in the DSL
-        pairs.append((field.name, field.number))
-    return pairs
+    return [(field.name, field.number) for field in message.fields]
 
 
 def check_canonical(bindings: dict, failures: list) -> int:

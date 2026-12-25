@@ -146,7 +146,7 @@ The service exposes two RPCs:
 
 === "Rust"
     ```rust
-    use sw4rm_sdk::clients::{ConnectorClient, ToolDescriptor};
+    use sw4rm_sdk::clients::connector::{ConnectorClient, ToolDescriptor};
 
     #[tokio::main]
     async fn main() -> sw4rm_sdk::Result<()> {

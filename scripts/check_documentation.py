@@ -32,16 +32,19 @@ _FENCE_RE = re.compile(r"^\s*```([^\s`]*)\s*$")
 _LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)", re.MULTILINE)
 _REF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.MULTILINE)
 _EXTERNAL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
+_PROTO_NOISE_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_PROTO_STATEMENT_RE = re.compile(r"([^{};]*)([{};])")
+_DECLARATION_RE = re.compile(r"(message|enum)\s+(\w+)$")
 _FIELD_RE = re.compile(
-    r"^(?:(?:optional|required|repeated)\s+)?"
+    r"(?:(?P<label>optional|required|repeated)\s+)?"
     r"(?P<type>[.A-Za-z_][\w.]*(?:\s*<[^>]+>)?)\s+"
-    r"(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<tag>-?\d+)\s*(?:\[|;|$)"
+    r"(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<tag>-?\d+)\s*(?:\[|$)"
 )
-_MAP_FIELD_RE = re.compile(
-    r"^map\s*<(?P<key>[.A-Za-z_]\w*),\s*(?P<value>[.A-Za-z_]\w*)>\s+"
-    r"(?P<name>[A-Za-z_]\w*)\s*=\s*(?P<tag>-?\d+)"
-)
-_ENUM_VALUE_RE = re.compile(r"^(?P<name>[A-Z][A-Z0-9_]*)\s*=\s*(?P<value>-?\d+)")
+_ENUM_VALUE_RE = re.compile(r"(?P<name>[A-Z][A-Z0-9_]*)\s*=\s*(?P<value>-?\d+)")
+
+# Message fields map to (type with any label, tag); enum values map to a number.
+Fields = dict[str, tuple[str, int]]
+Values = dict[str, int]
 
 # These are deliberately narrow.  An extension draft may describe a future
 # schema, so it is not evidence about the current public protobuf surface.
@@ -119,54 +122,44 @@ def check_local_links(root: Path) -> list[Issue]:
     return issues
 
 
-def _strip_proto_comment(line: str) -> str:
-    return line.split("//", 1)[0].strip()
-
-
-def _parse_proto(path: Path) -> tuple[dict[str, dict[str, tuple[str, int]]], dict[str, dict[str, int]]]:
-    messages: dict[str, dict[str, tuple[str, int]]] = {}
-    enums: dict[str, dict[str, int]] = {}
-    stack: list[tuple[str, str, int]] = []
-    depth = 0
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = _strip_proto_comment(raw)
-        if not line:
-            depth += raw.count("{") - raw.count("}")
-            while stack and depth < stack[-1][2]:
-                stack.pop()
-            continue
-        declaration = re.match(r"(?:message|enum)\s+(\w+)\s*\{", line)
-        if declaration:
-            kind = "message" if line.startswith("message") else "enum"
-            name = declaration.group(1)
-            entry_depth = depth + 1
-            stack.append((kind, name, entry_depth))
-            if kind == "message":
-                messages.setdefault(name, {})
+def _proto_declarations(text: str) -> tuple[list[tuple[str, Fields]], list[tuple[str, Values]]]:
+    """Read message fields and enum values from a .proto file or snippet."""
+    messages: list[tuple[str, Fields]] = []
+    enums: list[tuple[str, Values]] = []
+    # Comments and strings may contain braces that are not block delimiters.
+    source = _PROTO_NOISE_RE.sub(lambda match: '""' if match.group().startswith('"') else " ", text)
+    blocks: list[tuple[str, dict]] = []
+    for raw, end in _PROTO_STATEMENT_RE.findall(source):
+        # Snippets may elide members with "...".
+        statement = " ".join(raw.split()).lstrip(".\u2026 ")
+        if end == "{":
+            declaration = _DECLARATION_RE.search(statement)
+            if declaration:
+                kind, name = declaration.groups()
+                members: dict = {}
+                (messages if kind == "message" else enums).append((name, members))
+                blocks.append((kind, members))
             else:
-                enums.setdefault(name, {})
-        elif stack:
-            kind, name, entry_depth = stack[-1]
-            content = line.rstrip(";").strip()
-            field = _MAP_FIELD_RE.match(content) or _FIELD_RE.match(content)
-            if kind == "message" and field:
-                if "key" in field.groupdict():
-                    field_type = f"map<{field.group('key')},{field.group('value')}>"
-                else:
-                    field_type = field.group("type").replace(" ", "")
-                messages[name][field.group("name")] = (field_type, int(field.group("tag")))
-            elif kind == "enum":
-                value = _ENUM_VALUE_RE.match(content)
-                if value:
-                    enums[name][value.group("name")] = int(value.group("value"))
-        depth += raw.count("{") - raw.count("}")
-        while stack and depth < stack[-1][2]:
-            stack.pop()
+                # The fields of a oneof belong to the message around it.
+                blocks.append(blocks[-1] if blocks and statement.startswith("oneof ") else ("other", {}))
+            continue
+        if blocks:
+            kind, members = blocks[-1]
+            field = _FIELD_RE.match(statement) if kind == "message" else None
+            value = _ENUM_VALUE_RE.match(statement) if kind == "enum" else None
+            if field:
+                label = f"{field['label']} " if field["label"] else ""
+                members[field["name"]] = (label + field["type"].replace(" ", ""), int(field["tag"]))
+            elif value:
+                members[value["name"]] = int(value["value"])
+        if end == "}" and blocks:
+            blocks.pop()
     return messages, enums
 
 
 def _normal_type(value: str) -> str:
-    return value.strip().lstrip(".").split(".")[-1]
+    """Drop package qualifiers, including those inside map<...>."""
+    return re.sub(r"\.?(?:\w+\.)*(\w+)", r"\1", value)
 
 
 def _proto_blocks(text: str) -> Iterable[tuple[int, str, str]]:
@@ -196,61 +189,11 @@ def _snippet_is_illustrative(text: str, start: int, body: str = "") -> bool:
     return bool(re.search(r"\b(?:illustrative|custom schema|pseudocode|not canonical|for illustration)\b", marker))
 
 
-def _snippet_declarations(body: str) -> tuple[list[tuple[str, dict[str, tuple[str, int]]]], list[tuple[str, dict[str, int]]]]:
-    messages: list[tuple[str, dict[str, tuple[str, int]]]] = []
-    enums: list[tuple[str, dict[str, int]]] = []
-    lines = body.splitlines()
-    # Reuse the same small parser as .proto files by writing no temporary file.
-    stack: list[tuple[str, str, int]] = []
-    depth = 0
-    for raw in lines:
-        line = _strip_proto_comment(raw)
-        if not line:
-            depth += raw.count("{") - raw.count("}")
-            while stack and depth < stack[-1][2]:
-                stack.pop()
-            continue
-        declaration = re.match(r"(?:message|enum)\s+(\w+)\s*\{", line)
-        if declaration:
-            kind = "message" if line.startswith("message") else "enum"
-            name = declaration.group(1)
-            stack.append((kind, name, depth + 1))
-            if kind == "message":
-                messages.append((name, {}))
-            else:
-                enums.append((name, {}))
-        elif stack:
-            kind, name, _ = stack[-1]
-            content = line.rstrip(";").strip()
-            field = _MAP_FIELD_RE.match(content) or _FIELD_RE.match(content)
-            if kind == "message" and field:
-                field_type = (
-                    f"map<{field.group('key')},{field.group('value')}>"
-                    if "key" in field.groupdict()
-                    else field.group("type").replace(" ", "")
-                )
-                for existing_name, fields in reversed(messages):
-                    if existing_name == name:
-                        fields[field.group("name")] = (field_type, int(field.group("tag")))
-                        break
-            elif kind == "enum":
-                value = _ENUM_VALUE_RE.match(content)
-                if value:
-                    for existing_name, values in reversed(enums):
-                        if existing_name == name:
-                            values[value.group("name")] = int(value.group("value"))
-                            break
-        depth += raw.count("{") - raw.count("}")
-        while stack and depth < stack[-1][2]:
-            stack.pop()
-    return messages, enums
-
-
 def check_proto_snippets(root: Path) -> list[Issue]:
-    canonical_messages: dict[str, dict[str, tuple[str, int]]] = {}
-    canonical_enums: dict[str, dict[str, int]] = {}
+    canonical_messages: dict[str, Fields] = {}
+    canonical_enums: dict[str, Values] = {}
     for path in sorted((root / "protos").glob("*.proto")):
-        messages, enums = _parse_proto(path)
+        messages, enums = _proto_declarations(path.read_text(encoding="utf-8"))
         canonical_messages.update(messages)
         canonical_enums.update(enums)
 
@@ -262,7 +205,7 @@ def check_proto_snippets(root: Path) -> list[Issue]:
         for start, _language, body in _proto_blocks(text):
             if _snippet_is_illustrative(text, start, body):
                 continue
-            messages, enums = _snippet_declarations(body)
+            messages, enums = _proto_declarations(body)
             for name, fields in messages:
                 if name not in canonical_messages:
                     continue  # A local/custom schema is valid documentation.
@@ -303,7 +246,7 @@ def check_proto_snippets(root: Path) -> list[Issue]:
                 canonical = canonical_enums[name]
                 for value_name, value in values.items():
                     expected = canonical.get(value_name)
-                    if expected is not None and value != expected:
+                    if value != expected:
                         line = start + next(
                             (index for index, line_text in enumerate(body.splitlines(), 1) if value_name in line_text),
                             1,
@@ -313,7 +256,9 @@ def check_proto_snippets(root: Path) -> list[Issue]:
                                 _relative(path, root),
                                 line,
                                 "protobuf",
-                                f"{name}.{value_name} is {value}; canonical definition is {expected}",
+                                f"{name}.{value_name} is not present in the canonical definition"
+                                if expected is None
+                                else f"{name}.{value_name} is {value}; canonical definition is {expected}",
                             )
                         )
     return issues
@@ -351,22 +296,74 @@ def check_claims(root: Path) -> list[Issue]:
     return issues
 
 
-_PYTHON_CALLS: dict[str, set[str]] = {
-    "register": {"agent"},
-    "send_message": {"envelope"},
-    "ack_delivery": {"agent_id", "seq", "message_id", "permanent_failure"},
-    "build_envelope": {"producer_id", "message_type", "content_type", "payload", "idempotency_token", "correlation_id"},
+# Calls whose keywords are checked, with the SDK function that defines them.
+_PYTHON_CALLS: dict[str, tuple[str, str]] = {
+    "register": ("clients/registry.py", "RegistryClient.register"),
+    "send_message": ("clients/router.py", "RouterClient.send_message"),
+    "ack_delivery": ("clients/router.py", "RouterClient.ack_delivery"),
+    "build_envelope": ("envelope.py", "build_envelope"),
 }
 
 
-def _local_python_module_exists(root: Path, module: str) -> bool:
-    """Resolve first-party imports without importing or executing them."""
-    if not module == "sw4rm" and not module.startswith("sw4rm."):
-        return True
-    package_root = root / "sdks" / "py_sdk"
-    parts = module.split(".")
-    candidate = package_root.joinpath(*parts)
-    return (candidate.with_suffix(".py")).is_file() or (candidate / "__init__.py").is_file()
+def _sdk_keywords(root: Path, function: str) -> Optional[set[str]]:
+    """Read a function's keyword names from the SDK source, without importing it."""
+    source, qualified_name = _PYTHON_CALLS[function]
+    path = root / "sdks/py_sdk/sw4rm" / source
+    if not path.is_file():
+        return None
+    node: ast.AST = ast.parse(path.read_text(encoding="utf-8"))
+    for name in qualified_name.split("."):
+        found = next((child for child in ast.iter_child_nodes(node)
+                      if isinstance(child, (ast.ClassDef, ast.FunctionDef)) and child.name == name), None)
+        if found is None:
+            return None
+        node = found
+    assert isinstance(node, ast.FunctionDef)
+    return {argument.arg for argument in node.args.args + node.args.kwonlyargs} - {"self"}
+
+
+def _is_first_party(module: str) -> bool:
+    return module == "sw4rm" or module.startswith("sw4rm.")
+
+
+def _local_python_module(root: Path, module: str) -> Optional[Path]:
+    """Resolve a first-party module to its source without importing it."""
+    candidate = (root / "sdks" / "py_sdk").joinpath(*module.split("."))
+    return next((path for path in (candidate.with_suffix(".py"), candidate / "__init__.py") if path.is_file()), None)
+
+
+def _module_binds(path: Path, name: str) -> bool:
+    """Whether a module binds a name at its top level, including in if/try blocks."""
+    pending: list[ast.AST] = [ast.parse(path.read_text(encoding="utf-8"))]
+    while pending:
+        for node in ast.iter_child_nodes(pending.pop()):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name == name:
+                    return True
+                continue  # Names inside are not module names.
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names):
+                    return True
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == name:
+                return True
+            pending.append(node)
+    return False
+
+
+def _missing_imports(root: Path, node: ast.AST) -> list[str]:
+    """First-party modules and names an import statement cannot resolve."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names
+                if _is_first_party(alias.name) and _local_python_module(root, alias.name) is None]
+    if not isinstance(node, ast.ImportFrom) or node.level or not node.module or not _is_first_party(node.module):
+        return []
+    source = _local_python_module(root, node.module)
+    if source is None:
+        return [node.module]
+    return [f"{node.module}.{alias.name}" for alias in node.names
+            if alias.name != "*"
+            and _local_python_module(root, f"{node.module}.{alias.name}") is None
+            and not _module_binds(source, alias.name)]
 
 
 def check_first_agent_python(root: Path) -> list[Issue]:
@@ -391,19 +388,17 @@ def check_first_agent_python(root: Path) -> list[Issue]:
                     issues.append(Issue(_relative(path, root), start + (error.lineno or 1), "python", f"example does not parse: {error.msg}"))
                 else:
                     for node in ast.walk(tree):
-                        module = node.module if isinstance(node, ast.ImportFrom) else None
-                        if isinstance(node, ast.ImportFrom) and node.level == 0 and module and not _local_python_module_exists(root, module):
-                            issues.append(Issue(_relative(path, root), start + (node.lineno or 1), "python", f"first-party import does not exist: {module}"))
-                        if isinstance(node, ast.Import):
-                            for alias in node.names:
-                                if not _local_python_module_exists(root, alias.name):
-                                    issues.append(Issue(_relative(path, root), start + (node.lineno or 1), "python", f"first-party import does not exist: {alias.name}"))
+                        for missing in _missing_imports(root, node):
+                            issues.append(Issue(_relative(path, root), start + node.lineno, "python", f"first-party import does not exist: {missing}"))
                     for node in ast.walk(tree):
                         if not isinstance(node, ast.Call):
                             continue
                         function = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else ""
-                        allowed = _PYTHON_CALLS.get(function)
+                        if function not in _PYTHON_CALLS:
+                            continue
+                        allowed = _sdk_keywords(root, function)
                         if allowed is None:
+                            issues.append(Issue(_relative(path, root), start + node.lineno, "python", f"cannot find the SDK definition of {function}"))
                             continue
                         unknown = [keyword.arg for keyword in node.keywords if keyword.arg and keyword.arg not in allowed]
                         if unknown:

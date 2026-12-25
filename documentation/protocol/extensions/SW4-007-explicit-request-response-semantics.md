@@ -59,7 +59,7 @@ message Envelope {
 message ResponsePolicy {
   uint64 response_timeout_ms = 1;   // 0 => effective default 30000
   uint32 max_request_attempts = 2;  // 0 => effective default 1
-  bool fail_on_timeout = 3;         // default true
+  optional bool fail_on_timeout = 3; // unset => effective default true
 }
 
 message ResponseLink {
@@ -103,11 +103,11 @@ For a request that requires a response:
 
 ### 5.1 Entry
 
-For SW4-007 requests, the sender MUST NOT enter `WAITING` at send time. The sender enters `WAITING` only after the request has been acknowledged at `ack_stage=RECEIVED` and only if the request has not already been terminally rejected.
+For SW4-007 requests, the sender MUST NOT enter `WAITING` at send time. The sender enters `WAITING` only after the request has been acknowledged at `ack_stage=RECEIVED` and only if that attempt has not already been rejected.
 
 The sender MUST NOT enter `WAITING` when:
 
-- the request is rejected with `BUFFER_FULL`, `NO_ROUTE`, `VALIDATION_ERROR`, or any other terminal rejection
+- the request is rejected with `BUFFER_FULL`, `NO_ROUTE`, `VALIDATION_ERROR`, or any other error (§8 says which rejections may be retried)
 - the request times out before reaching `RECEIVED`
 - the request is cancelled locally before acceptance
 
@@ -141,23 +141,22 @@ stateDiagram-v2
         ack_stage=RECEIVED; never at send time
     end note
     Sending --> WAITING: ack_stage=RECEIVED received
-    Sending --> Rejected: terminal rejection (BUFFER_FULL,<br/>NO_ROUTE, VALIDATION_ERROR, ...)
+    Sending --> Rejected: rejected and not retried<br/>(see §8)
+    Sending --> Retrying: retryable rejection (NO_ROUTE,<br/>AGENT_UNAVAILABLE), attempts remaining
     Sending --> Cancelled: cancelled locally before acceptance
     WAITING --> Fulfilled: valid terminal response accepted
-    WAITING --> TimedOut: response deadline exceeded
+    WAITING --> TimedOut: response deadline exceeded,<br/>not retried
     WAITING --> Cancelled: logical request cancelled
-    WAITING --> Retrying: timeout, retry budget remaining<br/>(new message_id, preserved correlation_id<br/>and idempotency_token)
-    Retrying --> Sending
+    WAITING --> Retrying: timeout, attempts remaining
+    Retrying --> Sending: new message_id, preserved<br/>correlation_id and idempotency_token
     Fulfilled --> [*]
     Rejected --> [*]
     TimedOut --> [*]
     Cancelled --> [*]
-    WAITING --> LateResponse: response arrives after terminal state
-    note right of LateResponse
-        dedupe if matching pending record;
-        otherwise integrity warning / firewall policy
+    note right of TimedOut
+        a late response is recorded but
+        never reopens the request (§7.3)
     end note
-    LateResponse --> [*]
 ```
 
 Leaving `WAITING` MUST remove or terminalize the pending-response entry.

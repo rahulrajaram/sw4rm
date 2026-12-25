@@ -78,6 +78,10 @@ plugins:
 exclude_docs: |
   README.md
 
+# Published, but left out of the navigation on purpose
+not_in_nav: |
+  /assets/favicon-config.md
+
 nav:
   - Home: index.md
   - Overview: overview.md

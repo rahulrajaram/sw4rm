@@ -154,7 +154,8 @@ def sample_message(descriptor: Descriptor, variant: str, depth: int = 0):
         if field.message_type and field.message_type.GetOptions().map_entry:
             value_field = field.message_type.fields_by_name["value"]
             for index in range(elements):
-                key = "" if variant == "presence" else f"key-{index}"
+                # One default (empty) key; the second must differ or it overwrites the first.
+                key = "" if variant == "presence" and index == 0 else f"key-{index}"
                 if value_field.message_type:
                     getattr(message, field.name)[key].CopyFrom(
                         sample_message(value_field.message_type, "empty" if variant == "presence" else variant, depth + 1))

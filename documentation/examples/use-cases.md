@@ -15,16 +15,16 @@ The core flow: a pipeline agent receives each stage as a router delivery, runs t
 
 ## 4.2 Data Processing and ETL Pipeline Management
 
-Build resilient streaming and batch pipelines with checkpointing, schema evolution, and quality monitoring. Agents process records with idempotent handlers, route dead letters, and maintain data lineage for governance.
+Build resilient streaming and batch pipelines with checkpointing, schema evolution, and quality monitoring. Agents process records with idempotent handlers, keep failed records for review, and maintain data lineage for governance.
 
-The core flow: records arrive as at-least-once router deliveries, an idempotency token (or a persisted activity buffer) suppresses reprocessing of completed work, and records that exhaust retries are abandoned with a permanent-failure acknowledgement so the router can surface them for operator inspection.
+The core flow: records arrive as at-least-once router deliveries, an idempotency token (or a persisted activity buffer) suppresses reprocessing of completed work, and records that exhaust retries are saved to your own failure store and then released with a permanent-failure acknowledgement. The reference routers have no dead letter queue, so an unsaved record is lost.
 
-- Key capabilities: checkpoint-based recovery, schema evolution handling, real-time quality checks, dead letter queues.
+- Key capabilities: checkpoint-based recovery, schema evolution handling, real-time quality checks, a failure store you supply.
 - Architectural reference: delivery and redelivery in the [Router client](../clients/router.md), deduplication in the [Activity buffer](../protocol/activity-buffer.md), operator-side DLQ rules in [Error Handling Patterns](../clients/error-handling.md).
 
 ## 4.3 Where to Start
 
 
-- Run example agents locally: see [Running the Examples](./index.md) and `sdks/py_sdk/examples/` (equivalents in `sdks/js_sdk/`, `sdks/rust_sdk/`, `sdks/cl/`, `sdks/ex/`).
+- Run example agents locally: see [Running the Examples](./index.md) and `sdks/py_sdk/examples/` (equivalents in `sdks/js_sdk/`, `sdks/rust_sdk/`, `sdks/cl_sdk/`, `sdks/ex_sdk/`).
 - Map requirements to primitives: approvals (HITL), repository context (Worktree), durable delivery (Router/ACK), and observability (audit/tracing).
 - For production rollouts, review [Deployment Patterns](./deployment.md).

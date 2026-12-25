@@ -21,12 +21,12 @@ The core specification (`spec.md`) is a static document: only the version number
 
 The repository distinguishes between tracked extension proposal drafts and shipped protocol releases:
 
-- `documentation/protocol/extensions/SW4-*.md` files are tracked draft or rejected proposal documents. They may evolve without changing the core protocol version by themselves.
+- `documentation/protocol/extensions/SW4-*.md` files are tracked draft or rejected proposal documents. They are proposals, so editing one does not change the core protocol.
 - `documentation/protocol/extensions/v0.N.0.md` files are shipped release summaries. Updating one is a normative protocol release action and must accompany a version bump.
 - `documentation/protocol/spec.md` and `protos/` remain version-gated normative surfaces.
-- `documentation/protocol/extensions/index.md` is catalog and policy documentation; updating it does not, by itself, trigger a protocol version bump.
+- `documentation/protocol/extensions/index.md` is catalog and policy documentation; updating it does not change the protocol.
 
-This policy matches the pre-commit hook: proposal drafts stay reviewable in version control, while shipped release files and core normative surfaces remain semver-gated.
+The pre-commit hook is stricter than these categories. It runs `scripts/release_contract.py --staged`, which compares the branch with its base. If anything under `documentation/protocol/`, `protos/`, or `sdks/` changed, including a draft or this index, the version must be higher than the base version. One bump covers all the changes on a branch.
 
 ## Extension Index
 

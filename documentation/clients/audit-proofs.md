@@ -81,7 +81,14 @@ payload is empty and a missing integer is `0`. A missing timestamp is two empty
 parts, which differs from a timestamp of zero. `message_type` is its number.
 
 Elixir and Common Lisp store the result as lowercase hex, the others as bytes.
-The kinds are named `simple_hash` and `hmac_sha256`; Elixir and Common Lisp call
-the first `sha256_hash`. The
+Each SDK names the kinds in its own way:
+
+| SDK | Simple | Keyed |
+|---|---|---|
+| Python, JavaScript, Rust | `"simple_hash"` | `"hmac_sha256"` |
+| Elixir | `:sha256_hash` | `:hmac_sha256` |
+| Common Lisp | `:sha256-hash` | `:hmac-sha256` |
+
+The
 [shared vectors](https://github.com/rahulrajaram/sw4rm/blob/master/tests/conformance_vectors/audit_proof_vectors.json)
 give worked examples.

@@ -9,14 +9,19 @@ wire contract; this page describes implementation boundaries for the 0.7.0 targe
 
 | Service | Python reference implementation | Scope |
 |---|---|---|
-| Registry | `reference-services/hive/registry_service.py` | Agent registration, heartbeat, SQLite state |
-| Router | `reference-services/hive/router_service.py` | Per-recipient queues, SQLite pending rows, consumer ACK and lease redelivery |
-| Scheduler | `reference-services/hive/scheduler_service.py` | Task scheduling/preemption and persisted task/activity state; demo orchestration is separate |
-| NegotiationRoom | `reference-services/coordination/negotiation_room_service.py` | SQLite/WAL proposal, vote, and decision storage and startup replay |
-| Activity, Connector, Handoff, HITL, Logging, Negotiation, ReasoningProxy, SchedulerPolicy, Tool, Workflow, Worktree | No reference server | Wire contracts; some SDKs provide local helpers or examples |
+| Registry | `sdks/py_sdk/reference-services/hive/registry_service.py` | Agent registration, heartbeat, SQLite state |
+| Router | `sdks/py_sdk/reference-services/hive/router_service.py` | Per-recipient queues, SQLite pending rows, consumer ACK and lease redelivery |
+| Scheduler | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Task scheduling/preemption and persisted task/activity state; demo orchestration is separate |
+| NegotiationRoom | `sdks/py_sdk/reference-services/coordination/negotiation_room_service.py` | SQLite/WAL proposal, vote, and decision storage and startup replay |
+| Handoff | `sdks/py_sdk/reference-services/coordination/handoff_service.py` | In-memory handoff requests and status, lost on restart; `CancelDelegation` is not implemented |
+| Workflow | `sdks/py_sdk/reference-services/coordination/workflow_service.py` | In-memory definitions and node state, lost on restart; it does not run nodes |
+| Activity, Connector, HITL, Logging, Negotiation, ReasoningProxy, SchedulerPolicy, Tool, Worktree | No reference server | Wire contracts; some SDKs provide local helpers or examples |
 
 The usual Docker Compose stack runs Registry, Router, Scheduler, and the A2A
-gateway. NegotiationRoom is a separate service. JavaScript and Rust also contain
+gateway. NegotiationRoom, Handoff, and Workflow run together in a separate
+coordination server (`coordination/server.py`). It listens on port 50060 by default, which is also the
+SDKs' default logging port; change one of them (for example with
+`COORDINATION_PORT`) to run both on one machine. JavaScript and Rust also contain
 reference/demo servers; those do not inherit the Python router's durability
 implementation. Use the Python reference router when testing the delivery
 contract described in this release.
@@ -62,8 +67,10 @@ operational requirements beyond the reference stack. In particular:
 - The reference router is a single-process SQLite-backed service. It has no
   replicated consensus, high-availability failover, or arbitrary exactly-once
   side-effect guarantee.
-- The reference routing profile broadcasts to known eligible queues except the
-  producer. It does not implement general recipient addressing, durable offline
+- The Python, JavaScript, and Rust reference routers send each message to every
+  known agent except the producer. They accept `ACKNOWLEDGEMENT` envelopes but do
+  not forward them. This profile does not implement general recipient
+  addressing, durable offline
   actor activation, or per-recipient authorization.
 - Consumer identity fields are not authentication. TLS, access policy,
   isolation, and deployment supervision require application/operator work.

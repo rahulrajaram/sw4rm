@@ -28,7 +28,7 @@ except RuntimeError as e:
 def check_protos_available() -> bool:
     """Check if protobuf stubs are available."""
     try:
-        from sw4rm_proto import common_pb2, router_pb2
+        from sw4rm.protos import common_pb2, router_pb2
         return True
     except ImportError:
         return False
@@ -485,14 +485,16 @@ except RuntimeError as e:
 
 ## Dead Letter Queue (DLQ)
 
-DLQ is a router-side facility, not a client-side error-handling pattern: when
-messages exhaust their retry budget or encounter terminal errors, the Router
-moves them to a Dead Letter Queue for operator triage per spec §21.1 (move
-conditions, entry contents, requeue/export operator requirements, and
-retention policy are specified there). The reference router exposes triage via
-its operator tooling, not a `RouterClient` method.
+A DLQ is a router-side facility, not a client-side error-handling pattern. Spec
+§21.1 says when a router moves a message there, what each entry holds, and what
+operators can do with it.
 
-Applications surface DLQ-failure signals to operators by observing the terminal
+The reference routers have no DLQ: no service, no operator tool and no
+`RouterClient` method. A permanent-failure acknowledgement discards the
+delivery. If you need to inspect failed messages, save them in your own storage
+before you acknowledge. See [Acknowledgements](../protocol/acks.md#dead-letter-queue).
+
+Applications can report terminal failures to operators by watching the terminal
 ACK state (`error_code` plus retry/`ttl_ms` metadata) on outbound messages; see
 [Exceptions](./exceptions.md) for how those error codes map to client-side
 exceptions.

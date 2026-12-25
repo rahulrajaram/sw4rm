@@ -274,44 +274,57 @@ Add to your CI configuration to catch deprecations early:
 import ast
 import sys
 
-DEPRECATED_IMPORTS = [
-    ("sw4rm.handoff", "HandoffClient"),
-]
+DEPRECATED = {
+    "sw4rm.handoff.HandoffClient",
+    "sw4rm.acks.map_exception_to_error_code",
+}
 
-DEPRECATED_FUNCTIONS = [
-    ("sw4rm.acks", "map_exception_to_error_code"),
-]
+
+def imported_names(tree):
+    """Map each imported local name to the full name it stands for."""
+    names = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                names[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    names[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".")[0]
+                    names[top] = top
+    return names
+
+
+def full_name(node, names):
+    """Return the imported name an expression refers to, or None."""
+    if isinstance(node, ast.Name):
+        return names.get(node.id)
+    if isinstance(node, ast.Attribute):
+        base = full_name(node.value, names)
+        return f"{base}.{node.attr}" if base else None
+    return None
+
 
 def check_file(filepath):
-    with open(filepath) as f:
+    with open(filepath, encoding="utf-8") as f:
         tree = ast.parse(f.read())
 
+    names = imported_names(tree)
     issues = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
             for alias in node.names:
-                for dep_module, dep_name in DEPRECATED_IMPORTS:
-                    if module == dep_module and alias.name == dep_name:
-                        issues.append(
-                            f"{filepath}:{node.lineno}: "
-                            f"Deprecated import: {dep_module}.{dep_name}"
-                        )
+                name = f"{node.module}.{alias.name}"
+                if name in DEPRECATED:
+                    issues.append(f"{filepath}:{node.lineno}: Deprecated import: {name}")
         elif isinstance(node, ast.Call):
-            func = node.func
-            name = None
-            if isinstance(func, ast.Name):
-                name = func.id
-            elif isinstance(func, ast.Attribute):
-                name = func.attr
-            if name is not None:
-                for dep_module, dep_name in DEPRECATED_FUNCTIONS:
-                    if name == dep_name.split(".")[-1]:
-                        issues.append(
-                            f"{filepath}:{node.lineno}: "
-                            f"Deprecated call: {dep_module}.{dep_name}"
-                        )
+            name = full_name(node.func, names)
+            if name in DEPRECATED:
+                issues.append(f"{filepath}:{node.lineno}: Deprecated call: {name}")
     return issues
+
 
 if __name__ == "__main__":
     all_issues = []
@@ -323,6 +336,9 @@ if __name__ == "__main__":
 
     sys.exit(1 if all_issues else 0)
 ```
+
+The script follows imports, so a function of your own with the same name is not
+reported. It does not follow names that are reassigned or passed around.
 
 ---
 
@@ -362,4 +378,4 @@ If you encounter issues during migration:
 
 - [SDK Clients](../clients/index.md) - Current client API documentation
 - [Exceptions Reference](../clients/exceptions.md) - Error handling
-- [Changelog](https://github.com/rahulrajaram/sw4rm/blob/master/CHANGELOG.md) - Version history
+- [Release history](https://github.com/rahulrajaram/sw4rm/blob/master/RELEASES.md) - Past versions

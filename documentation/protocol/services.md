@@ -9,8 +9,7 @@ tags.
 
 ## Running Python reference services
 
-The Python reference deployment currently implements four services with
-persistent local state:
+The Python reference deployment currently implements six services:
 
 | Service | Canonical schema | Python implementation | Scope |
 | --- | --- | --- | --- |
@@ -18,9 +17,15 @@ persistent local state:
 | Router | [`router.proto`](../reference/protobuf.md#routerproto) | `sdks/py_sdk/reference-services/hive/router_service.py` | Recipient queues, pending delivery rows, consumer delivery ACK, and lease redelivery. |
 | Scheduler | [`scheduler.proto`](../reference/protobuf.md#schedulerproto) | `sdks/py_sdk/reference-services/hive/scheduler_service.py` | Task submission, preemption, shutdown, and activity-buffer operations. |
 | Negotiation room | [`negotiation_room.proto`](../reference/protobuf.md#negotiation_roomproto) | `sdks/py_sdk/reference-services/coordination/negotiation_room_service.py` | Proposal, vote, decision persistence, and startup replay. |
+| Handoff | [`handoff.proto`](../reference/protobuf.md#handoffproto) | `sdks/py_sdk/reference-services/coordination/handoff_service.py` | Request, accept, reject, list pending, and complete. State is in memory. `CancelDelegation` is not implemented. |
+| Workflow | [`workflow.proto`](../reference/protobuf.md#workflowproto) | `sdks/py_sdk/reference-services/coordination/workflow_service.py` | Create, start, inspect, and resume. State is in memory. The server tracks node state but does not run nodes. |
 
 Registry, Router, and Scheduler use the hive state store; NegotiationRoom has
-its own SQLite store. The
+its own SQLite store. Handoff and Workflow lose their state on restart. These
+three run in one coordination server (`coordination/server.py`), which the default
+start script does not launch. It listens on port 50060 by default, which is also the
+SDKs' default logging port; change one of them (for example with
+`COORDINATION_PORT`) to run both on one machine. The
 router's delivery ACK releases a pending delivery row only after the consumer
 identifies itself and reports an accepted outcome. Application ACK stages are
 separate and do not release router delivery rows.
@@ -41,14 +46,12 @@ release:
 | --- | --- | --- |
 | Activity | [`activity.proto`](../reference/protobuf.md#activityproto) | Artifact append and listing. |
 | Connector | [`connector.proto`](../reference/protobuf.md#connectorproto) | Provider and tool descriptor registration. |
-| Handoff | [`handoff.proto`](../reference/protobuf.md#handoffproto) | Handoff, cancellation, and completion operations. |
 | HITL | [`hitl.proto`](../reference/protobuf.md#hitlproto) | Human decision invocation and response. |
 | Logging | [`logging.proto`](../reference/protobuf.md#loggingproto) | Structured log ingestion. |
 | Negotiation | [`negotiation.proto`](../reference/protobuf.md#negotiationproto) | Lower-level negotiation lifecycle operations. |
 | Reasoning proxy | [`reasoning.proto`](../reference/protobuf.md#reasoningproto) | Parallelism, debate evaluation, and summarization. |
 | Scheduler policy | [`scheduler_policy.proto`](../reference/protobuf.md#scheduler_policyproto) | Policy profiles, effective policy, evaluations, and HITL actions. |
 | Tool | [`tool.proto`](../reference/protobuf.md#toolproto) | Unary, streaming, and cancellation tool calls. |
-| Workflow | [`workflow.proto`](../reference/protobuf.md#workflowproto) | Workflow creation, execution, state lookup, and resume. |
 | Worktree | [`worktree.proto`](../reference/protobuf.md#worktreeproto) | Bind, switch, approval, rejection, and status operations. |
 
 A generated client or a schema entry in this table does not imply a running
@@ -137,7 +140,7 @@ and a durable outcome record. `recorded=false` can mean the row is already gone;
 it is not evidence that the business operation failed. A permanent-failure
 receipt releases the row without retry, so preserve diagnostic evidence first.
 
-The Python reference router broadcasts to eligible known queues other than the
+The reference routers send each message to every known agent except the
 producer; the Envelope has no general destination field. There is no
 `GetMessageStatus` RPC or per-send `DeliveryOptions` object. Track application
 ACKs and outcomes in your own lifecycle state. See [Router Client](../clients/router.md)
@@ -178,8 +181,8 @@ See [Scheduler Client](../clients/scheduler.md).
 ## Coordination and capability service workflows
 
 The procedures below describe the wire contract. Apart from NegotiationRoom,
-these require a server supplied by your deployment; constructing a client does
-not start one. Local SDK helpers are identified in the linked client pages.
+Handoff, and Workflow, these require a server supplied by your deployment;
+constructing a client does not start one. Local SDK helpers are identified in the linked client pages.
 
 ### NegotiationRoom: submit an artifact and collect a decision
 
@@ -238,7 +241,8 @@ Keep the source's recovery state until responsibility has been accepted.
 The eventual `CompleteHandoff` includes an explicit status; inspect `success`
 and `message`. A rejected request does not pass through completion. For
 cross-swarm cancellation, `CancelDelegation.acknowledged` confirms receipt,
-while cleanup and terminal outcome happen separately. See
+while cleanup and terminal outcome happen separately. The reference servers do not
+implement `CancelDelegation`. See
 [Handoff Client](../clients/handoff.md), [serialization](handoff-serialization.md),
 and [SW4-004](extensions/SW4-004-inter-swarm-composition.md).
 
@@ -253,7 +257,8 @@ Inspect `success` and `error`; this response has no `error_code` field.
 `GetWorkflowState.state.node_states` to distinguish pending dependencies from
 running, completed, failed, or skipped nodes. `ResumeWorkflow` specifies a node
 ID and updated data; do not restart already completed side effects blindly.
-The wire client requires a server. The separate local
+The wire client requires a server. The Python reference server tracks node state in
+memory but does not dispatch nodes to agents. The separate local
 [Workflow Engine](../clients/workflow-engine.md) executes an in-process DAG.
 See [Workflow Client](../clients/workflow.md) for wire examples.
 

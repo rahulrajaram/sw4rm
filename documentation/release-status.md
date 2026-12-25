@@ -84,16 +84,46 @@ For `fail_with_abstain`, Python's `all_votes` now includes the generated abstain
 records, matching the shared SDK contract. The injected records remain available
 on the action and are dictionaries; downstream aggregation must accept them.
 The default fraction of 0.5 means at least half after rounding up, not a strict
-majority for an even-sized critic set. Quorum counting excludes duplicate and
-unrequested critics, but applications must validate the input votes before
-aggregating their scores.
+majority for an even-sized critic set. Quorum counting ignores duplicate votes and
+votes from critics who were not requested, but applications must validate the
+input votes before aggregating their scores.
+
+A critic listed twice in the roster now counts once, in all five SDKs. The
+number of expected votes, the threshold and the injected abstain votes all use
+the roster without repeats. Listing a critic twice no longer gives it extra weight.
+
+Invalid quorum rules are now rejected. A minimum vote count must be a whole
+number, zero or more. A fraction must be a finite number, zero or more. An
+unknown failure action is an error too.
+
+## Demo agents and the A2A gateway
+
+The JavaScript and Rust demo agents no longer run commands by default.
+Set `SW4RM_DEMO_ALLOW_RUN=1` in the agent's own environment to allow it. Without
+it, a run request gets the error `run_disabled` and nothing is started. A
+`confirm` field in the message is not enough, because any sender can set it.
+Allow this only on a machine where the agent may run commands from other senders.
+
+The A2A gateway now needs a bearer token to accept connections from other
+machines. The Compose file in the repository root publishes the gateway, so
+Compose stops with an error unless `A2A_API_KEY` is set. Clients send it as
+`Authorization: Bearer <key>`. Without a token, the gateway listens only on a
+loopback address and refuses requests that come from a web page. See the
+[gateway README](https://github.com/rahulrajaram/sw4rm/blob/master/a2a_gateway/README.md).
+
+The gateway's `--port` option and port 50054 are gone, because nothing listened
+there. Clients use the HTTP port, 8080 by default. Set `A2A_PUBLIC_URL` when they
+reach the gateway at another address. Each message names its target agent in the
+payload's `to` field. The router sends it to every agent, so an agent must ignore
+messages addressed to another one.
 
 ## Persistence migration
 
-A missing activity snapshot is a fresh start. An unreadable or malformed
+A missing activity snapshot is a fresh start. A damaged or malformed
 snapshot is an error. The Python and JavaScript persistent buffers expose an
 explicit degraded-start option; it forfeits recovery evidence and must be chosen
-by the application. Save failures propagate. JSON formats remain SDK-specific;
+by the application. That option covers damaged files only: permission
+and lock errors are always raised, with their own type. Save failures propagate. JSON formats remain SDK-specific;
 sharing a protocol does not make activity files interchangeable.
 Python reads the previous payload marker and writes an explicit list of encoded
 byte fields for payloads and audit proofs. Older readers do not understand that
@@ -152,6 +182,48 @@ Filesystem durability depends on the selected backend and platform. The local
 file implementations flush a temporary snapshot, atomically replace the target,
 and sync its directory where supported. These are single-writer stores, not a
 shared database. See [SDK coverage](protocol/implementation.md).
+
+In Python, a failure to save activity now raises from `process_message` and from
+the ACK manager's send methods. It is no longer reported as a handler or router
+failure. The message may already have been sent, so do not resend it blindly.
+
+Elixir's `delete_secret` can now return `{:error, reason}` when the change cannot be
+saved. It used to return only `true` or `false`. In an `if`, that tuple
+counts as true, so match on the result instead.
+
+File-based policy stores now report a damaged policy file as an error and leave
+it unchanged. Before, a later save could overwrite it, and Python and Rust left it
+out of `list_policies`. Now `list_policies` fails there until the file is repaired
+or removed. In Common Lisp the error comes when the store is created.
+
+## Python agents and acknowledgements
+
+A completed Python `Agent` can take another task: call `ready()` to go from
+COMPLETED to RUNNABLE. No state is final any more, so `is_terminal()` always
+returns false. Compare `state` with `AgentState.COMPLETED` instead.
+
+`ACKLifecycleManager.process_incoming_ack` raises `ValueError` when it cannot
+read an ACK. `process_message` catches this, logs a warning and returns a result
+with `success=False`.
+
+## Common Lisp deadlines
+
+The `with-deadline` macro is gone. It did not stop code that ran too long. Set
+the client's `:timeout-ms` instead.
+
+## Limits in the Python reference servers
+
+The router and the coordination server now limit calls that stay open. Further
+calls get `RESOURCE_EXHAUSTED`.
+
+| Setting | Limits | Default |
+|---|---|---|
+| `REFERENCE_ROUTER_MAX_STREAMS` | Open router streams | 200 |
+| `COORDINATION_MAX_WAITERS` | `WaitForDecision` calls waiting at once | 200 |
+
+The coordination server listens on 50060 by default, which is also the SDKs'
+default logging port. To run both on one machine, change one of them, for
+example with `COORDINATION_PORT`.
 
 ## Audit proofs
 

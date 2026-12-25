@@ -51,9 +51,11 @@ Registry describes agents and receives their heartbeats. Router transports
 envelopes. Scheduler accepts agent-targeted tasks and interruption requests.
 NegotiationRoom collects artifact proposals, critic votes, and decisions. These
 four services have Python reference implementations with local SQLite state.
+Handoff and Workflow also have Python reference servers, but keep their state in
+memory only.
 
 Other contracts cover human decisions, worktree binding, tool execution,
-provider descriptors, debate, workflow, reasoning, policy, logs, and artifacts.
+provider descriptors, debate, reasoning, policy, logs, and artifacts.
 They let you implement those capabilities behind consistent wire interfaces;
 they do not automatically provision a backend.
 
@@ -92,8 +94,9 @@ Core correlation groups a conversation; it does not identify which of several
 concurrent requests a response answers. For that case, agree an application
 payload field linking the response to its request, or implement the explicit
 semantics in [SW4-007](extensions/SW4-007-explicit-request-response-semantics.md)
-on both ends. That extension remains a draft. The reference router broadcasts
-to known queues; use application filtering or an addressed contract where
+on both ends. That extension remains a draft. The reference routers send
+each message to every known agent except the producer; use application
+filtering or an addressed contract where
 recipient selection is required.
 
 ### Notification
@@ -185,6 +188,5 @@ operational guidance and proposed metric vocabulary.
 <a id="39-comparison-with-googles-agent-to-agent-protocol"></a>
 ## A2A comparison
 
-This retained anchor supports links from earlier drafts.
-The local gateway implements a subset; it is not evidence of complete compliance
+This retained anchor supports links from earlier drafts. The local gateway implements a subset; it is not evidence of complete compliance
 with the latest A2A specification.

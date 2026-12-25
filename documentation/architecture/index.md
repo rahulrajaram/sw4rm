@@ -87,7 +87,7 @@ stateDiagram-v2
     WAITING_RESOURCES --> FAILED: resource_timeout
     SUSPENDED --> RESUMED: resume()
     SUSPENDED --> FAILED: suspend_timeout
-    RESUMED --> RUNNING: auto
+    RESUMED --> RUNNING: run()
 
     INITIALIZING --> FAILED: init_timeout
 
@@ -98,10 +98,10 @@ stateDiagram-v2
 
     SHUTTING_DOWN --> FAILED: timeout
 
-    COMPLETED --> RUNNABLE: ready
+    COMPLETED --> RUNNABLE: ready()
 ```
 
-See [State Machines](state-machines.md) for detailed transition documentation, lifecycle hooks, and recovery protocols.
+See [State Machines](state-machines.md) for detailed transitions, lifecycle hooks, and recovery protocols.
 
 ## 5.3. Core Principles
 
@@ -133,10 +133,9 @@ sequenceDiagram
     TGT->>TGT: process or durably retain responsibility
     TGT->>RTR: AckDelivery(agent_id, seq, message_id)
     RTR-->>TGT: recorded
-    TGT->>RTR: SendMessage(application FULFILLED ACK)
-    RTR-->>SDK: StreamItem(application ACK, seq)
+    TGT-->>APP: application FULFILLED ACK (path chosen by the application)
+    APP->>SDK: apply the ACK
     SDK->>AB: finalize message state
-    SDK->>RTR: AckDelivery for received ACK item
 ```
 
 !!! tip "ACK Legend"
@@ -145,7 +144,7 @@ sequenceDiagram
     - RECEIVED: Application receipt stage; its exact emission point belongs to the integrated runtime.
     - READ: Target validated and accepted the message for processing (omitted from the diagram for brevity).
     - FULFILLED: Emitted by the target after successful handling; the origin records the terminal application outcome.
-    - AckDelivery: Consumer releases one router pending row by delivery sequence. Even an application ACK envelope needs this transport receipt.
+    - AckDelivery: Consumer releases one router pending row by delivery sequence. It is needed for every message that arrives as a `StreamItem`.
 
 
 Explanation
@@ -154,9 +153,9 @@ Explanation
 - Prepare: Assign a new `message_id`, a workflow correlation ID, and a stable logical-operation token. Encode the payload and declare its MIME type. The Envelope includes an optional `ttl_ms`, but has no general destination field; configure timeout enforcement and routing through the applicable implementation or application convention.
 - Persist outbound intent: Save the pending record before network I/O. If a crash leaves acceptance uncertain, reconcile before retrying. A new application attempt uses a new message ID with the same logical-operation token.
 - Send acceptance: Check `accepted` and `reason`. If the call times out, the server may already have enqueued the message; do not infer non-delivery from a missing response.
-- Delivery: The Python reference Router broadcasts to eligible known queues other than the producer. The consumer preserves the delivery sequence and decides whether to handle or filter the payload.
+- Delivery: The Python, JavaScript and Rust reference Routers broadcast to every known agent except the producer. Only the Python one stores pending deliveries. The consumer preserves the delivery sequence and decides whether to handle or filter the payload.
 - Responsibility: Process safely or commit the work to a durable inbox before `AckDelivery`. A crash before this point permits redelivery; a crash after it requires recovery from the consumer's own durable state.
-- Application completion: Send FULFILLED only after the handler's work is complete. The origin processes that ACK and records the outcome. A receiver of an ACK sends its delivery receipt but does not recursively generate another application ACK.
+- Application completion: Send FULFILLED only after the handler's work is complete. The Python and Rust reference Routers accept an `ACKNOWLEDGEMENT` envelope and log it, but do not pass it on, so the origin gets no `StreamItem` for it. Report progress to the origin another way, for example in a `DATA` message or through storage both sides can read. A router that does relay ACK envelopes delivers them like any other message: call `AckDelivery` for the item, but do not answer an ACK with another application ACK.
 - Terminal failure: Preserve the error, attempt history, and payload reference for triage. A deployment implementing the RFC's DLQ must supply the storage and operator procedures; the reference Router does not expose a DLQ API.
 
 Notes
@@ -214,7 +213,7 @@ Learn more about message types and services in the Protocol Specification: [Mess
 
 - **MessageProcessor**: Dispatches messages through registered handlers and policy hooks in SDKs that provide it. The application connects it to the inbound stream and defines worker limits and failure handling.
 - **ACKLifecycleManager**: Represents application lifecycle progress and retry decisions in SDKs that provide it. Confirm which actions the helper performs and which the caller must implement; it is separate from Router delivery acknowledgements.
-- **Activity Buffer**: Stores outbound intents and inbound processing records. Persistent implementations save and reload those records. The Python JSON backend uses atomic snapshots, not an append-only event log; Python also supplies SQLite. See [Persistence](../quickstart/persistence.md) for flush and recovery procedures.
+- **Activity Buffer**: Stores outbound intents and inbound processing records. Persistent implementations save and reload those records. The Python, JavaScript and Rust JSON backends write an atomic snapshot and add later changes to a `<file>.journal` log next to it; loading replays that log, so keep the two files together. Python also supplies SQLite. See [Persistence](../quickstart/persistence.md) for flush and recovery procedures.
 - **Worktree State**: Associates work with repository/worktree context. Binding state, Git execution, path confinement, and merge policy are separate concerns; an application must connect its worktree client or local helper to the actual filesystem controls.
 - **Core services**: Registry owns registration and heartbeat state, Router owns pending deliveries and leases, Scheduler owns task/activity records, and NegotiationRoom owns proposal/vote/decision state. See [Services](../protocol/services.md) for RPC procedures and server availability.
 
@@ -267,7 +266,7 @@ Security and audit considerations appear throughout the protocol and runtime sec
 
 - **Local development**: Run the reference services and example agents on localhost with isolated state directories. The reference launchers use insecure local transport; use the documented commands to verify registration and delivery before adding application behavior.
 - **Single-node deployment**: Use persistent volumes, process supervision, backups, and resource limits. Add authenticated transport and recovery validation appropriate to the environment. This topology is an operational design choice, not production certification of the reference servers.
-- **Multi-node (roadmap)**: the target deployment model is HA replicas behind load balancers with leader election, and clustered PostgreSQL/Redis for durable state and coordination. The current reference services are single-node with SQLite persistence; canary releases, rolling upgrades, and SLO autoscaling are roadmap capabilities.
+- **Multi-node (roadmap)**: the target deployment model is HA replicas behind load balancers with leader election, and clustered PostgreSQL/Redis for durable state and coordination. The current reference services are single-node. The Python Registry, Router, Scheduler and NegotiationRoom keep state in SQLite. The Python Handoff and Workflow services and all JavaScript and Rust services keep it in memory and lose it on restart. Canary releases, rolling upgrades, and SLO autoscaling are roadmap capabilities.
 
 See examples and patterns: [Deployment Patterns](../examples/deployment.md)
 

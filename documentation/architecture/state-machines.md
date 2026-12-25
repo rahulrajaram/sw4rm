@@ -8,6 +8,9 @@ The SW4RM agent runtime implements a 12-state machine for lifecycle management. 
 
 **Source:** `sdks/py_sdk/sw4rm/runtime/agent.py`
 
+The diagram and table show the transitions the protocol defines. All five SDKs
+allow all of them.
+
 ## State Machine Diagram
 
 ```mermaid
@@ -33,29 +36,29 @@ stateDiagram-v2
 
     SUSPENDED --> RESUMED: resume()
     SUSPENDED --> FAILED: suspend_timeout
-    RESUMED --> RUNNING: (automatic)
+    RESUMED --> RUNNING: run()
 
-    COMPLETED --> RUNNABLE: (ready for next task)
+    COMPLETED --> RUNNABLE: ready()
 
     FAILED --> RECOVERING: recover()
     SHUTTING_DOWN --> FAILED: (timeout)
 
     RECOVERING --> RUNNABLE: complete_recovery()
     RECOVERING --> FAILED: fail_recovery(reason)
-    RECOVERING --> SHUTTING_DOWN: recovery_abort
+    RECOVERING --> SHUTTING_DOWN: shutdown()
 ```
 
 ## State Reference Table
 
 | State | Value | Entry Condition | Exit Transitions | Lifecycle Hook |
 |-------|-------|-----------------|------------------|----------------|
-| INITIALIZING | 1 | Agent created | RUNNABLE | `on_startup()` |
+| INITIALIZING | 1 | Agent created | RUNNABLE, FAILED | `on_startup()` |
 | RUNNABLE | 2 | Ready for work | SCHEDULED | - |
 | SCHEDULED | 3 | Task assigned | RUNNING | `on_scheduled(task_id)` |
 | RUNNING | 4 | Processing | WAITING, WAITING_RESOURCES, SUSPENDED, COMPLETED, FAILED, SHUTTING_DOWN | - |
 | WAITING | 5 | Awaiting message/event | RUNNING | - |
-| WAITING_RESOURCES | 6 | Awaiting resources | RUNNING | - |
-| SUSPENDED | 7 | Preempted | RESUMED | `on_suspend()` |
+| WAITING_RESOURCES | 6 | Awaiting resources | RUNNING, FAILED | - |
+| SUSPENDED | 7 | Preempted | RESUMED, FAILED | `on_suspend()` |
 | RESUMED | 8 | Resuming | RUNNING | `on_resume()` |
 | COMPLETED | 9 | Task finished | RUNNABLE | - |
 | FAILED | 10 | Error occurred | RECOVERING | - |
@@ -124,15 +127,15 @@ The agent has been preempted and execution is suspended. State should be preserv
 The agent is resuming from suspension and preparing to continue execution.
 
 - **Entry:** Call `resume()` from SUSPENDED
-- **Exit:** Automatically transitions to RUNNING
+- **Exit:** Call `run()` to continue in RUNNING
 - **Hook:** `on_resume()` is called after entering this state
 
 ### COMPLETED (9)
 
-The agent has successfully finished its task. COMPLETED is terminal for the current task; an explicit re-schedule/ready transition returns the agent to RUNNABLE (see the state reference table).
+The agent has successfully finished its task.
 
 - **Entry:** Call `complete()` when task finishes successfully
-- **Exit:** To RUNNABLE on an explicit re-schedule/ready transition
+- **Exit:** Call `ready()` to return to RUNNABLE for the next task
 
 ### FAILED (10)
 
@@ -145,7 +148,7 @@ The agent has encountered an error and cannot continue normal execution.
 
 The agent is performing graceful shutdown procedures.
 
-- **Entry:** Call `shutdown()` to initiate graceful shutdown
+- **Entry:** Call `shutdown()` from RUNNING to stop gracefully, or from RECOVERING to give up on a recovery
 - **Exit:** Transitions to FAILED on timeout
 - **Hook:** `on_shutdown()` is called before entering this state
 
@@ -154,7 +157,7 @@ The agent is performing graceful shutdown procedures.
 The agent is attempting to recover from a failure.
 
 - **Entry:** Call `recover()` from FAILED state
-- **Exit:** `complete_recovery()` returns to RUNNABLE, `fail_recovery(reason)` returns to FAILED
+- **Exit:** `complete_recovery()` returns to RUNNABLE, `fail_recovery(reason)` returns to FAILED, `shutdown()` gives up and moves to SHUTTING_DOWN
 - **Hooks:** `on_recovery_start()` on entry, `on_recovery_complete(success)` on exit
 
 ## Transition Method Reference
@@ -266,10 +269,25 @@ def complete(self) -> None:
     """Transition from RUNNING to COMPLETED.
 
     Call this when the agent has successfully finished its task.
-    COMPLETED is a terminal state.
+    Clean up and report the result, then call ready() to take the
+    next one.
 
     Precondition: state == RUNNING
     Raises: StateTransitionError if not in RUNNING state
+    """
+```
+
+### ready()
+
+```python
+def ready(self) -> None:
+    """Transition from COMPLETED to RUNNABLE.
+
+    Call this after cleaning up and reporting the result of a
+    completed task. A preemption request for that task is dropped.
+
+    Precondition: state == COMPLETED
+    Raises: StateTransitionError if not in COMPLETED state
     """
 ```
 
@@ -279,8 +297,8 @@ def complete(self) -> None:
 def fail(self, reason: str) -> None:
     """Transition to FAILED state.
 
-    This transition is allowed from RUNNING, SHUTTING_DOWN, or
-    RECOVERING (on recovery failure).
+    Valid from RUNNING, RECOVERING and SHUTTING_DOWN, and after a
+    timeout in INITIALIZING, WAITING_RESOURCES or SUSPENDED.
 
     Args:
         reason: Description of why the agent failed.
@@ -294,14 +312,15 @@ def fail(self, reason: str) -> None:
 
 ```python
 def shutdown(self) -> None:
-    """Transition from RUNNING to SHUTTING_DOWN.
+    """Transition from RUNNING or RECOVERING to SHUTTING_DOWN.
 
-    Call this to initiate a graceful shutdown. The agent should
-    complete any critical operations and then transition to
-    either COMPLETED or FAILED.
+    Call this to initiate a graceful shutdown, or to give up on a
+    recovery. The agent should complete any critical operations and
+    then stop. The only later transition is to FAILED, if the grace
+    period runs out.
 
-    Precondition: state == RUNNING
-    Raises: StateTransitionError if not in RUNNING state
+    Precondition: state in {RUNNING, RECOVERING}
+    Raises: StateTransitionError if not in RUNNING or RECOVERING state
     """
 ```
 
@@ -566,8 +585,8 @@ try:
     # Invalid: cannot schedule without first calling start()
     agent.schedule("task-123")
 except StateTransitionError as e:
-    print(f"Current state: {e.current_state}")  # 0 (INITIALIZING)
-    print(f"Target state: {e.target_state}")    # 2 (SCHEDULED)
+    print(f"Current state: {e.current_state}")  # 1 (INITIALIZING)
+    print(f"Target state: {e.target_state}")    # 3 (SCHEDULED)
     print(str(e))  # "Invalid state transition: INITIALIZING -> SCHEDULED"
 ```
 
@@ -593,7 +612,11 @@ def state_name(self) -> str:
 
 ```python
 def is_terminal(self) -> bool:
-    """Check if the agent is in a terminal state (COMPLETED)."""
+    """Check if no transition leads out of the current state.
+
+    Always False: no state in the lifecycle is terminal. To check for
+    a finished task, compare state with AgentState.COMPLETED.
+    """
 ```
 
 ### can_transition_to(target_state)
@@ -654,7 +677,10 @@ assert agent.state == AgentState.RUNNING
 # Agent processes work and completes
 agent.complete()
 assert agent.state == AgentState.COMPLETED
-assert agent.is_terminal()
+
+# Take the next task
+agent.ready()
+assert agent.state == AgentState.RUNNABLE
 ```
 
 ## See Also

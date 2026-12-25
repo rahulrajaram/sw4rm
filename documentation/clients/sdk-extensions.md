@@ -10,7 +10,7 @@ Each row links to the page that documents the feature in use.
 
 | Feature | SDKs | Primary modules | Documented at |
 |---|---|---|---|
-| Secret Management | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `secrets/`, `sw4rm.secrets`, `sw4rm_sdk::secrets`, `src/secrets.lisp`, `Sw4rm.Secrets` |  [secrets example (Python)](https://github.com/rahulrajaram/sw4rm/tree/master/sdks/py_sdk/examples/secrets_example.py) |
+| Secret Management | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `secrets/`, `sw4rm.secrets`, `sw4rm_sdk::secrets`, `src/secrets.lisp`, `Sw4rm.Secrets` | [secrets example (Python)](https://github.com/rahulrajaram/sw4rm/tree/master/sdks/py_sdk/examples/secrets_example.py) |
 | Negotiation Room Store | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `negotiation_room_store`, negotiation-room helpers | [Negotiation Room Client](negotiation-room.md) |
 | Negotiation Coordinator | Python | `sw4rm.negotiation_coordinator` | [Negotiation Room Client](negotiation-room.md) |
 | Shared Context Manager | Python | `sw4rm.shared_context` | [Shared Context Client](shared-context.md) |
@@ -19,8 +19,8 @@ Each row links to the page that documents the feature in use.
 | Preemption Manager | Rust | `sw4rm_sdk::runtime::preemption` | [State Machines](../architecture/state-machines.md) |
 | CONTROL Message Content Types | JavaScript/TypeScript | content-type helpers and client constants | [Content Types](../protocol/content-types.md) |
 | Colony / Agent Spawning | Python | `colony/` | [SW4-014: Dynamic Swarm Spawning](../protocol/extensions/SW4-014-dynamic-swarm-spawning.md) |
-| LLM Integration | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `llm/` modules and factories | [Reasoning Client](reasoning.md) |
-| Envelope-Level Message Tracking | Python | `ActivityBuffer` | [Activity Client](activity.md) · [Activity Buffer](../protocol/activity-buffer.md) |
+| LLM Integration | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `llm/` modules and factories | [Python README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/py_sdk/README.md#llm-clients) · [Common Lisp README](https://github.com/rahulrajaram/sw4rm/blob/master/sdks/cl_sdk/README.md#llm-client) |
+| Envelope-Level Message Tracking | Python | `ActivityBuffer` | [Activity Buffer](../protocol/activity-buffer.md) |
 | Extended Envelope Fields | Python, JavaScript/TypeScript, Rust | envelope builders and proto adapters | [Message Types](../protocol/messages.md) |
 | Voting / Aggregation Analytics | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | voting helpers and aggregators | [Voting Strategies](../protocol/voting-strategies.md) |
 | Audit Proofs | Python, JavaScript/TypeScript, Rust, Common Lisp, Elixir | `audit` modules | [Audit Proofs](audit-proofs.md) |

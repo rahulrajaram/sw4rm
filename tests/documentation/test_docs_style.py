@@ -18,6 +18,11 @@ CHECKER = Path(__file__).resolve().parents[2] / "scripts" / "check_docs_style.py
         pytest.param("Intro.\n1. First.\n", 1, id="ordered-after-paragraph"),
         pytest.param("- Item.\n\nIntro\n  wraps.\n- Next.\n", 1, id="earlier-list-does-not-excuse"),
         pytest.param("- Item.\n## Heading\n- Next.\n", 1, id="heading-ends-list"),
+        pytest.param("- Item.\n> quote\n- Next.\n", 1, id="blockquote-ends-list"),
+        pytest.param("- Item.\n!!! note\n- Next.\n", 1, id="admonition-ends-list"),
+        pytest.param("- Item.\n<div>\n- Next.\n", 1, id="html-ends-list"),
+        pytest.param("- Item.\n  > quote\n- Next.\n", 0, id="quote-inside-item"),
+        pytest.param("- See\n<https://example.com>\n- Next.\n", 0, id="link-continues-item"),
     ],
 )
 def test_list_spacing(tmp_path: Path, text: str, expected: int) -> None:

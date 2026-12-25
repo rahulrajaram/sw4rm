@@ -150,11 +150,14 @@ flowchart LR
     Policy -. governs .-> Core
 ```
 
-The reference Python Compose stack currently starts Registry on 50052, Router
-on 50051, and Scheduler on 50053, with service metrics on ports 9100, 9101,
-and 9102. Optional coordination services have separate implementation and
+The reference Python Compose stack starts Registry on 50052, Router on 50051,
+and Scheduler on 50053, with service metrics on ports 9100, 9101,
+and 9102. The Compose file in the repository root also starts the A2A
+gateway on 8080 and needs `A2A_API_KEY`. Optional coordination services have separate implementation and
 deployment requirements; consult [implementation coverage](protocol/implementation.md)
-before designing a topology around them.
+before designing a topology around them. The coordination reference server
+listens on 50060 by default, which is also the SDKs' default logging port. To run
+both on one machine, change one of them, for example with `COORDINATION_PORT`.
 
 ## 1.9 Delivery semantics in practice
 
@@ -179,7 +182,7 @@ sequenceDiagram
         Note over Consumer,Router: leave row unacknowledged
         Router->>Consumer: redeliver after lease/reconnect
     else input is permanently invalid
-        Consumer->>Router: AckDelivery(..., permanent_failure=true)
+        Consumer->>Router: AckDelivery(..., outcome=PERMANENT_FAILURE)
     end
 ```
 
@@ -232,8 +235,7 @@ Persist the completion decision before releasing the delivery when the effect
 can be repeated. If the effect and completion record live in different systems,
 there is a crash interval between them; use a downstream idempotency key,
 reconciliation query, or a transaction supported by the downstream provider.
-The Python activity buffer supports JSON and SQLite snapshots for this local
-record. It does not provide distributed consensus, cross-service transactions,
+The Python activity buffer can keep this local record in JSON or SQLite files. It does not provide distributed consensus, cross-service transactions,
 or automatic replay of external effects.
 
 ## 1.11 Coordination patterns and their limits

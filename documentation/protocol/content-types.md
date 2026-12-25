@@ -472,6 +472,8 @@ For a message handler that needs to report a useful validation error before
 routing, keep the two operations explicit:
 
 ```python
+from __future__ import annotations
+
 from sw4rm.content_types import get_default_registry, register_standard_types
 
 def classify(envelope: dict) -> tuple[str, str | None]:
@@ -483,14 +485,22 @@ def classify(envelope: dict) -> tuple[str, str | None]:
         raise ValueError(f"invalid payload for {content_type}")
     return content_type, registry.get_intent(content_type)
 
+routing_table = {"scheduler": "scheduler_handler", "tool": "tool_handler"}
+envelope = {
+    "content_type": "application/vnd.sw4rm.tool.call+json",
+    "payload": b'{"tool_name": "search"}',
+}
+
 content_type, intent = classify(envelope)
 category = intent.split(".")[0] if intent else "default"
 handler = routing_table.get(category, "default_handler")
 ```
 
-Unknown or unregistered media types are permissive in the Python registry: they
-validate as `True` and return no SW4RM intent. Applications that require a
-closed vocabulary should reject `intent is None` explicitly.
+The Python registry accepts unregistered media types: `validate` returns `True`
+for them. `get_intent` reads only the type name, so an unregistered
+`application/vnd.sw4rm.*` type still returns an intent; it returns `None` only
+for other media types. To accept registered types only, reject the message when
+`registry.get_schema(content_type) is None`.
 
 ### Version Handling
 

@@ -15,8 +15,11 @@ flowchart LR
     R --> D(["workflow complete"])
 ```
 
-Nodes execute only after all of their dependencies reach `COMPLETED`; stage
-ordering comes from `get_execution_plan`.
+A node waits until all of its dependencies reach `COMPLETED`. Python's `execute()`
+runs nodes one at a time in the order given by `topological_sort()`;
+`get_execution_plan()` only shows which nodes could run together. The
+JavaScript/TypeScript and Rust clients do not run nodes: when you mark a node
+`COMPLETED`, they mark the nodes that were waiting for it `READY`.
 
 ## 6.16.1. Service Overview
 

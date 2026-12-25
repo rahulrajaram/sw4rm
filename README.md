@@ -12,8 +12,9 @@ SW4RM gives agents a common vocabulary for messages, handoffs, proposals, review
 votes, and decisions. Applications supply the agents and their work; SDKs expose
 the protocol in Python, JavaScript/TypeScript, Rust, Elixir, and Common Lisp.
 
-The repository includes Python reference services for Registry, Router,
-Scheduler, and NegotiationRoom. Other protocol services have contracts and client
+The repository includes Python reference services for Registry, Router, Scheduler,
+NegotiationRoom, Handoff, and Workflow. Handoff and Workflow keep their state in
+memory and lose it on restart. Other protocol services have contracts and client
 helpers but no reference backend. See [implementation coverage](documentation/protocol/implementation.md)
 before choosing a deployment architecture. This is an experimental toolkit,
 with a narrower implemented surface than the full specification.
@@ -88,11 +89,16 @@ cd sdks/py_sdk/reference-services
 bash start_services.sh --local
 ```
 
-Or build the container stack from the repository root:
+Or build the container stack from the repository root. It publishes the A2A
+gateway, so Compose stops with an error unless `A2A_API_KEY` is set:
 
 ```bash
+export A2A_API_KEY="$(openssl rand -hex 32)"
 docker compose up --build -d
 ```
+
+A2A clients send that value as `Authorization: Bearer <key>`. Keep it set, or put
+it in an untracked `.env` file: later commands such as `docker compose down` need it too.
 
 The usual stack runs Registry on 50052, Router on 50051, Scheduler on 50053, and
 the A2A gateway on 8080. NegotiationRoom is a separate service.
@@ -157,14 +163,18 @@ python -m pytest -q sdks/py_sdk/tests
 ```
 
 The release-contract check covers all five SDK versions, exported versions,
-lockfiles, packaged proto copies, and generated reference pages. Behavioral
+lockfiles, packaged proto copies, and generated reference pages. The Elixir SDK
+takes its exported version from `mix.exs`, which the check reads. Behavioral
 parity is exercised by SDK tests and shared conformance vectors. Documentation
 CI runs on source changes too. See [documentation maintenance](documentation/documentation-contract.md)
 for updating generated material and testing drift detection.
 
-For the Python package, build and import the artifact before publishing:
+For the Python package, generate the protobuf bindings, then build and import the
+artifact before publishing. The bindings are not tracked, and the build does not
+generate them:
 
 ```bash
+python scripts/smoke_protos.py
 python -m build
 python scripts/check_python_artifact.py dist/*.whl
 ```

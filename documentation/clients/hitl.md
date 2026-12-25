@@ -219,8 +219,8 @@ flowchart TD
     E -- yes --> X["Extend timeout (RECOMMENDED 1x original)<br/>and retry HITL escalation"]
     X --> B
     E -- no --> D
-    H --> L["Log event + preserve audit trail:<br/>fallback policy applied + timestamp"]
-    D --> L
+    H --> R["Record the HITL decision"]
+    D --> L["Log event + preserve audit trail:<br/>fallback policy applied + timestamp"]
     AC --> L
 ```
 

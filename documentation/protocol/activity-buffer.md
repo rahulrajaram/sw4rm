@@ -14,7 +14,7 @@ Its responsibilities are:
 - **ACK Tracking:** Monitor acknowledgment progression through stages
 - **Deduplication:** Prevent duplicate processing using idempotency tokens
 - **Persistence:** Survive restarts with optional persistent storage
-- **Capacity:** max_items is enforced per spec §10.1; registrations beyond the limit are rejected with `error_code=activity_buffer_full` (no pluggable eviction API). The Python and Rust ACK managers first drop the oldest finished records
+- **Capacity:** max_items is enforced per spec §10.1; registrations beyond the limit are rejected with `BUFFER_FULL` (error code 1); there is no pluggable eviction API. The Python and Rust ACK managers first drop the oldest finished records
 
 **Source:** `sdks/py_sdk/sw4rm/activity_buffer.py`
 
@@ -275,6 +275,7 @@ class PersistentActivityBuffer:
         max_items: int = 10000,
         persistence: Optional[PersistenceBackend] = None,
         dedup_window_s: int = 3600,
+        load_failure_mode: str = "raise",
         evict_finished: bool = False,
     ) -> None:
         """Create a persistent activity buffer.
@@ -283,6 +284,8 @@ class PersistentActivityBuffer:
             max_items: Maximum records before capacity is enforced (default: 10000)
             persistence: Storage backend (default: JSONFilePersistence)
             dedup_window_s: Deduplication window in seconds (default: 3600)
+            load_failure_mode: "raise" fails if the saved file is damaged (default);
+                "empty" logs a warning and starts with no records
             evict_finished: Drop the oldest finished records when full (default: False)
         """
 ```

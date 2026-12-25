@@ -38,11 +38,13 @@ enum MessageType {
 - `application/protobuf` - Protocol buffer messages
 
 **Example** (flat Envelope per the canonical proto; `payload` is opaque bytes
-whose interpretation follows `content_type`):
+whose interpretation follows `content_type`). This is the protobuf JSON form, so
+`payload` is base64; it decodes to `{"task": "summarize"}`. `content_length` is
+the decoded size in bytes:
 
 ```json
 {
-  "message_id": "3f2a1c…-uuidv4",
+  "message_id": "3f2a1c5e-8b7d-4e21-9c4a-5d6e7f809a1b",
   "idempotency_token": "token-001",
   "producer_id": "agent-1",
   "correlation_id": "corr-9",
@@ -50,10 +52,10 @@ whose interpretation follows `content_type`):
   "retry_count": 0,
   "message_type": "DATA",
   "content_type": "application/json",
-  "content_length": 0,
+  "content_length": 21,
   "timestamp": "2026-08-09T12:00:00Z",
-  "payload": "ewogdW9j … (JSON document)",
-  "state": "SENT"
+  "payload": "eyJ0YXNrIjogInN1bW1hcml6ZSJ9",
+  "state": "ENVELOPE_STATE_SENT"
 }
 ```
 

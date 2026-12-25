@@ -122,7 +122,7 @@ The service exposes three RPCs:
     import grpc
     from sw4rm.clients import ToolClient
 
-    channel = grpc.insecure_channel("TOOL_HOST:50063")
+    channel = grpc.insecure_channel("TOOL_HOST:50056")
     client = ToolClient(channel)
 
     call = {
@@ -156,7 +156,7 @@ The service exposes three RPCs:
     ```ts
     import { ToolClient } from '@sw4rm/js-sdk';
 
-    const client = new ToolClient({ address: 'TOOL_HOST:50063' });
+    const client = new ToolClient({ address: 'TOOL_HOST:50056' });
 
     const call = {
       call_id: 'call-001',
@@ -194,11 +194,11 @@ The service exposes three RPCs:
 === "Rust"
     ```rust
     use std::time::Duration;
-    use sw4rm_sdk::clients::{ExecutionPolicyConfig, ToolCallParams, ToolClient};
+    use sw4rm_sdk::clients::tool::{ExecutionPolicyConfig, ToolCallParams, ToolClient};
 
     #[tokio::main]
     async fn main() -> sw4rm_sdk::Result<()> {
-        let mut client = ToolClient::new("http://TOOL_HOST:50063").await?;
+        let mut client = ToolClient::new("http://TOOL_HOST:50056").await?;
         let policy = ExecutionPolicyConfig {
             timeout: Some(Duration::from_secs(10)),
             max_retries: 2,

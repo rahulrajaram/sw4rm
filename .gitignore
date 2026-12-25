@@ -147,3 +147,7 @@ yarli.toml
 /EVENT_LOOP*
 /SW4-*
 sdks/ex_sdk/.build-local/
+
+# Written by the reference demo agents
+sdks/*/reference-services/**/generated_app/
+sdks/*/reference-services/**/.*_session_id

@@ -90,7 +90,7 @@ from sw4rm.clients import RouterClient
 router = RouterClient(grpc.insecure_channel("localhost:50051"))
 
 for item in router.stream_incoming("worker-1"):
-    if process(item.msg):  # application work
+    if handle_message(item.msg):  # application work
         # Delivered: preserve item.seq exactly and release the pending row.
         ack = router.ack_delivery("worker-1", item.seq, item.msg.message_id)
     else:
@@ -105,7 +105,7 @@ import { RouterClient } from '@sw4rm/js-sdk';
 const router = new RouterClient({ address: 'localhost:50051' });
 const stream = router.streamIncoming('worker-1');
 stream.on('data', async (item) => {
-  if (await process(item.msg)) {
+  if (await handleMessage(item.msg)) { // application work
     // Preserve item.seq exactly; 64-bit values arrive as decimal strings.
     const ack = await router.ackDelivery('worker-1', item.seq, item.msg.message_id ?? '');
   }
@@ -123,8 +123,8 @@ async fn main() -> sw4rm_sdk::Result<()> {
     let mut stream = router.stream_incoming_with_seq("worker-1").await?;
     while let Some(item) = stream.next().await {
         let item = item?; // IncomingMessage: envelope + router delivery seq
-        if process(&item.envelope) {
-            router.ack_delivery("worker-1", item.seq, "").await?;
+        if handle_message(&item.envelope) { // application work
+            router.ack_delivered("worker-1", item.seq).await?;
         }
         // No ack on transient failure; the item is redelivered later.
     }

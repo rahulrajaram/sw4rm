@@ -23,8 +23,8 @@ buffer = PersistentActivityBuffer(
 The first save writes a full snapshot. Each later save adds only the changed
 records to a log next to it, `activity.json.journal`, and syncs the log before
 it returns. Saving one ACK therefore costs the same however full the buffer is.
-Once the log is as large as the snapshot (at least 64 KiB), the next save writes
-a new snapshot and starts a new log.
+Once the log reaches the size of the snapshot, or 64 KiB if the snapshot is
+smaller, the next save writes a new snapshot and starts a new log.
 
 A snapshot goes to a temporary file, which is flushed and then atomically
 replaces the current one. The containing directory is synced on supported local
@@ -35,12 +35,14 @@ error. Move, copy or delete the two files together.
 The Python, JavaScript and Rust SDKs all save this way. The Elixir and Common
 Lisp backends write a full snapshot on every save.
 
-It assumes one writer. A missing file means a fresh buffer; unreadable or
-malformed state raises `ActivityBufferLoadError`. Save errors propagate.
+It assumes one writer. A missing file means a fresh buffer; damaged or
+malformed state raises `ActivityBufferLoadError`. In Python and JavaScript, a file that cannot be
+reached, for example because of a permission or a lock, raises its own error in
+either load-failure mode. Save errors propagate.
 
 ```mermaid
 flowchart LR
-    A[Save requested] --> L{"Log smaller than snapshot?"}
+    A[Save requested] --> L{"Log below its limit?<br/>(snapshot size, at least 64 KiB)"}
     L -- yes --> J[Append changed records and fsync log]
     J --> S([changes durable])
     L -- no --> B[Write temporary file]
@@ -54,7 +56,9 @@ flowchart LR
 flowchart TD
     S[Startup] --> M{"Snapshot file present?"}
     M -- no --> F[Fresh empty buffer]
-    M -- yes --> R{"Readable and well-formed?"}
+    M -- yes --> O{"Can it be opened and read?"}
+    O -- no --> P["Permission, lock or I/O error"]
+    O -- yes --> R{"Well-formed?"}
     R -- yes --> L[Restore buffer state]
     R -- no --> G{"load_failure_mode"}
     G -- "raise (default)" --> E["ActivityBufferLoadError"]

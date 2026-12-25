@@ -445,8 +445,9 @@ for name, strategy in strategies:
 === "Rust"
     ```rust
     use sw4rm_sdk::clients::negotiation_room_store::InMemoryNegotiationRoomStore;
-    use sw4rm_sdk::clients::{NegotiationRoomClient, NegotiationProposal, NegotiationVote};
-    use sw4rm_sdk::clients::negotiation_room::{ArtifactType};
+    use sw4rm_sdk::clients::negotiation_room::{
+        ArtifactType, NegotiationProposal, NegotiationRoomClient, NegotiationVote,
+    };
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -476,7 +477,7 @@ for name, strategy in strategies:
         vec!["Missing tests".to_string()],
         vec!["Add unit tests".to_string()],
         "room-1".to_string(),
-    );
+    )?;
 
     critic.submit_vote(vote)?;
     let decision = producer.wait_for_decision("code-123", Duration::from_secs(10))?;

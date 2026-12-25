@@ -144,7 +144,7 @@ Lists artifacts for a given negotiation, optionally filtered by kind.
     # List all artifacts for the negotiation
     artifacts = client.list_artifacts(negotiation_id="neg-001")
     for artifact in artifacts.items:
-        print(f"{artifact.kind} v{artifact.version}: {len(artifact.content)} bytes")
+        print(f"{artifact.kind} {artifact.version}: {len(artifact.content)} bytes")
 
     # Filter by kind
     decisions = client.list_artifacts(negotiation_id="neg-001", kind="decision")
@@ -153,7 +153,7 @@ Lists artifacts for a given negotiation, optionally filtered by kind.
 
 === "JavaScript/TypeScript"
     ```typescript
-    import { ActivityClient } from 'sw4rm';
+    import { ActivityClient } from '@sw4rm/js-sdk';
 
     const client = new ActivityClient({ address: 'localhost:50061' });
 
@@ -204,7 +204,7 @@ Lists artifacts for a given negotiation, optionally filtered by kind.
         // List all artifacts
         let artifacts = client.list_artifacts("neg-001", None).await?;
         for artifact in &artifacts {
-            println!("{} v{}: {} bytes", artifact.kind, artifact.version, artifact.content.len());
+            println!("{} {}: {} bytes", artifact.kind, artifact.version, artifact.content.len());
         }
 
         // Filter by kind

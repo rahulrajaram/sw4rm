@@ -142,7 +142,7 @@ Spawn rejection MUST use explicit error codes so callers can distinguish policy,
 
 | Condition | Required ErrorCode |
 |---|---|
-| malformed request, depth violation, or budget inflation | `VALIDATION_ERROR` |
+| malformed request, depth violation, disabled nested spawning, or budget inflation | `VALIDATION_ERROR` |
 | unauthorized parent or disallowed child template | `PERMISSION_DENIED` |
 | unknown or unroutable child template/profile | `NO_ROUTE` |
 | no capacity for another active child swarm | `AGENT_UNAVAILABLE` |
@@ -192,10 +192,11 @@ Normative rules:
 stateDiagram-v2
     [*] --> SpawnRequested: parent SpawnChildSwarm
     SpawnRequested --> Init: accepted — fresh child_swarm_id,<br/>gateway identity exposed
-    SpawnRequested --> JoinEmitted: admission rejected (VALIDATION_ERROR,<br/>PERMISSION_DENIED, NO_ROUTE, AGENT_UNAVAILABLE)
+    SpawnRequested --> Rejected: admission rejected (VALIDATION_ERROR,<br/>PERMISSION_DENIED, NO_ROUTE, AGENT_UNAVAILABLE)
+    Rejected --> [*]: no child exists, so no join
     Init --> Serving: gateway ready (non-serving until then)
     Serving --> JoinEmitted: terminal state reached —<br/>exactly one ChildSwarmJoin
-    Serving --> JoinEmitted: parent cancellation propagates<br/>(terminal_status=CANCELLED)
+    Serving --> JoinEmitted: parent cancellation propagates<br/>(terminal_status=CHILD_SWARM_CANCELLED)
     Init --> JoinEmitted: failure or timeout before serving
     note right of Serving
         behaves as an ordinary SW4-004 gateway
@@ -214,13 +215,13 @@ If the parent logical operation is cancelled, the implementation MUST:
 
 1. propagate cancellation to all active child delegations
 2. prevent new work from being admitted to the child swarm
-3. produce a terminal `ChildSwarmJoin` with `CANCELLED` unless a stricter terminal status has already been reached
+3. produce a terminal `ChildSwarmJoin` with `terminal_status=CHILD_SWARM_CANCELLED` unless a stricter terminal status has already been reached
 
 ### 7.2 Child Failure
 
 Child failure MUST be explicit rather than implicit:
 
-1. A child swarm failure MUST result in `ChildSwarmJoin.terminal_status=FAILED` or `TIMED_OUT`.
+1. A child swarm failure MUST result in `ChildSwarmJoin.terminal_status=CHILD_SWARM_FAILED` or `CHILD_SWARM_TIMED_OUT`.
 2. Child failure MUST NOT automatically fail the parent swarm outside the parent policy or workflow rules.
 3. Parent workflows MAY map child failure into compensation, retry, or escalation logic, but that behavior is outside SW4-014 itself.
 
@@ -234,7 +235,7 @@ If nested spawning is enabled:
 2. The full parent chain MUST remain reconstructible from registry and join records.
 3. Each nested child MUST inherit a budget that is no larger than its direct parent.
 
-If nested spawning is disabled, any nested spawn attempt MUST be rejected with a policy error.
+If nested spawning is disabled, any nested spawn attempt MUST be rejected with `VALIDATION_ERROR` (§5.3).
 
 ## 9. Observability Requirements
 
@@ -262,7 +263,7 @@ The following metrics are RECOMMENDED:
 | SP-004 | Nested spawn disabled or depth exceeded | Request is rejected with `VALIDATION_ERROR` |
 | SP-005 | Unauthorized child template | Request is rejected with `PERMISSION_DENIED` |
 | SP-006 | Child budget inflation attempt | Request is rejected with `VALIDATION_ERROR` |
-| SP-007 | Parent cancellation | Child joins with terminal cancelled status |
+| SP-007 | Parent cancellation | Child joins with `CHILD_SWARM_CANCELLED` |
 | SP-008 | Child failure | Join reports failure without implicitly forcing parent failure |
 | SP-009 | Terminal join uniqueness | Exactly one `ChildSwarmJoin` is emitted |
 | SP-010 | Post-join teardown | Child gateway stops accepting new delegations and tears down within default bounds |

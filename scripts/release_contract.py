@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import datetime as dt
+from fnmatch import fnmatch
 from functools import reduce
 from pathlib import Path
 import re
@@ -54,6 +56,24 @@ CARRIERS = (
 )
 
 
+# Carries the release date rather than the version, so only bump() uses it.
+SPEC_DATE = VersionCarrier(
+    "documentation/protocol/spec.md", r"^Version: \S+ \((?P<version>\d{4}-\d{2}-\d{2})\)")
+
+# Changes here need a version bump, except for proposal drafts and the extension
+# catalog. The policy is in documentation/protocol/extensions/index.md.
+VERSIONED_PATHS = ("protos/*", "sdks/*", "documentation/protocol/*")
+UNVERSIONED_PATHS = (
+    "documentation/protocol/extensions/SW4-*.md",
+    "documentation/protocol/extensions/index.md",
+)
+
+
+def requires_bump(path: str) -> bool:
+    return (any(fnmatch(path, pattern) for pattern in VERSIONED_PATHS)
+            and not any(fnmatch(path, pattern) for pattern in UNVERSIONED_PATHS))
+
+
 def inventory(read: Callable[[str], str]) -> tuple[tuple[str, str], ...]:
     return tuple((carrier.path, carrier.read(read(carrier.path))) for carrier in CARRIERS)
 
@@ -74,6 +94,9 @@ def bump(root: Path, version: str) -> tuple[str, ...]:
         (carrier for carrier in CARRIERS if carrier.path == path),
         (root / path).read_text(),
     )) for path in paths)
+    today = dt.date.today().isoformat()
+    updates = tuple((path, SPEC_DATE.update(text, today) if path == SPEC_DATE.path else text)
+                    for path, text in updates)
     for path, text in updates:
         (root / path).write_text(text)
     return paths
@@ -161,7 +184,7 @@ def _base_version_errors(root: Path, base_ref: str, read: Callable[[str], str],
     previous = CARRIERS[0].read(_git_text(root, base_ref, CARRIERS[0].path))
     current = CARRIERS[0].read(read(CARRIERS[0].path))
     changed = subprocess.check_output(changed_command, cwd=root, text=True).splitlines()
-    needs_bump = any(p.startswith(("protos/", "sdks/", "documentation/protocol/")) for p in changed)
+    needs_bump = any(map(requires_bump, changed))
     if needs_bump and tuple(map(int, current.split("."))) <= tuple(map(int, previous.split("."))):
         return (f"Protocol/SDK changed: version {current} must exceed base {previous}",)
     return ()

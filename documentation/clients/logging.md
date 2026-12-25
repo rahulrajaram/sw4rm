@@ -28,7 +28,7 @@ The service exposes one RPC:
 
 `LoggingClient(channel: grpc.Channel)`
 
-- `channel`: A gRPC channel connected to the LoggingService endpoint (default port: 50060).
+- `channel`: A gRPC channel connected to the LoggingService endpoint (default port: 50060). The coordination reference server uses the same default port. To run both on one machine, change one of them, for example with `COORDINATION_PORT`.
 
 ### JavaScript/TypeScript
 
@@ -125,7 +125,7 @@ The service exposes one RPC:
 
 === "Rust"
     ```rust
-    use sw4rm_sdk::clients::{LogEvent, LoggingClient};
+    use sw4rm_sdk::clients::logging::{LogEvent, LoggingClient};
 
     #[tokio::main]
     async fn main() -> sw4rm_sdk::Result<()> {

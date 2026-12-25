@@ -18,7 +18,7 @@ your process. For what each SDK implements and how parity is verified, see
 ## 6.1. Conventions
 
 - Python clients accept a gRPC channel and generated protobuf stubs.
-- JavaScript/TypeScript clients accept `ClientOptions` with an `address` string and handle metadata, deadlines, and retries internally.
+- JavaScript/TypeScript clients accept `ClientOptions` with an `address` string and handle metadata, deadlines, and retries internally. Use `host:port`; an `http://` prefix is removed and `https://` is refused.
 - Rust clients are async and return `Result<T>` for calls.
 - SDK-only helpers such as `policy-store`, `shared-context`, and `workflow-engine` are documented alongside the language-specific pages that implement them.
 

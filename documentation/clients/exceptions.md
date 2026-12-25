@@ -271,11 +271,15 @@ class BufferFullError(SW4RMError):
 from sw4rm.exceptions import BufferFullError
 
 try:
-    buffer.update_state(message_id, C.READ_ENVELOPE)
+    buffer.record_incoming(envelope)
 except BufferFullError as e:
     print(f"Buffer full: {e.current_size}/{e.max_size} entries")
-    # Persist or evict entries, then retry
+    # Leave the delivery unacknowledged and finish older work first
 ```
+
+Only `record_incoming` and `record_outgoing` add records, so only they raise
+this error. `ack` and `update_state` change an existing record and return `None`
+if there is none.
 
 ### PolicyViolationError
 

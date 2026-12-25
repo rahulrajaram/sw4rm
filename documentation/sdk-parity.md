@@ -7,9 +7,9 @@ contract; it does not describe the previously published 0.6.0 packages.
 
 ## The supported wire interface
 
-The canonical schema contains **15 services, 57 RPCs, and 127 message types**
-(the shared conformance corpus additionally carries 12 synthetic map-entry
-types, for 139 named types overall). The
+The canonical schema contains **15 services, 57 RPCs, and 126 message types**.
+The shared test vectors list 139 types: these 126, the 11 entry types that
+protobuf generates for map fields, and Google's `Duration` and `Timestamp`. The
 [generated RPC inventory](reference/release-contract.md) and
 [complete protobuf schema](reference/protobuf.md) come from `protos/`.
 
@@ -131,7 +131,7 @@ qualification. Missing native transport produces an error on network calls.
 
 | Contract | What is tested in all five SDKs |
 |---|---|
-| Message encoding | 512 shared cases: populated messages, numeric boundaries, empty messages, and explicit nested-message presence |
+| Message encoding | 640 shared cases, five for each of 128 message types: populated, numeric boundaries, empty, nested-message presence, and single-field |
 | RPC exchange | All 57 paths with populated and boundary requests; both server-streaming paths return multiple messages |
 | Delegation and cancellation | Shared SW4-004/SW4-005 retry, redirect, budget and cancellation cases |
 | Score summary | Arithmetic mean, bounds, population deviation, confidence weighting and zero-confidence fallback |

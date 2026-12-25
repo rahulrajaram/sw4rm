@@ -16,7 +16,7 @@ This extension introduces first-class group addressing and publish/subscribe sem
 
 ## Motivation
 
-The core protocol models point-to-point routing well, but multi-recipient communication remains underspecified. Implementations that need group delivery currently must invent private routing conventions, which risks incompatibility in:
+The core Envelope has no destination field, and multi-recipient communication remains underspecified. Implementations that need group delivery currently must invent private routing conventions, which risks incompatibility in:
 
 - addressing syntax
 - delivery expectations

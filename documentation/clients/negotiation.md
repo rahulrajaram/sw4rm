@@ -70,7 +70,7 @@ The service exposes six RPCs:
 
 `NegotiationClient(channel: grpc.Channel)`
 
-- `channel`: A gRPC channel connected to the NegotiationService endpoint (default port: 50064).
+- `channel`: A gRPC channel connected to the NegotiationService endpoint (default port: 50058).
 
 ### JavaScript/TypeScript
 
@@ -83,7 +83,7 @@ The service exposes six RPCs:
 
 `NegotiationClient::new(endpoint: &str) -> Result<NegotiationClient>`
 
-- `endpoint`: Full gRPC URL (for example, `http://host:50064`).
+- `endpoint`: Full gRPC URL (for example, `http://host:50058`).
 
 ## 6.13.3. Key Methods
 
@@ -171,7 +171,7 @@ The service exposes six RPCs:
     import grpc
     from sw4rm.clients import NegotiationClient
 
-    channel = grpc.insecure_channel("localhost:50064")
+    channel = grpc.insecure_channel("localhost:50058")
     client = NegotiationClient(channel)
 
     client.open(
@@ -209,7 +209,7 @@ The service exposes six RPCs:
     ```ts
     import { NegotiationClient } from '@sw4rm/js-sdk';
 
-    const client = new NegotiationClient({ address: 'localhost:50064' });
+    const client = new NegotiationClient({ address: 'localhost:50058' });
 
     await client.open({
       negotiation_id: 'neg-design-001',
@@ -250,7 +250,7 @@ The service exposes six RPCs:
 
     #[tokio::main]
     async fn main() -> sw4rm_sdk::Result<()> {
-        let mut client = NegotiationClient::new("http://localhost:50064").await?;
+        let mut client = NegotiationClient::new("http://localhost:50058").await?;
 
         client
             .open(

@@ -188,9 +188,7 @@ The service exposes three RPCs:
         let response = client.register(&agent).await?;
         println!("Registered: {}", response.accepted);
 
-        let mut health = BTreeMap::from([
-            "uptime".to_string() => "120s".to_string(),
-        ]);
+        let health = BTreeMap::from([("uptime".to_string(), "120s".to_string())]);
         let hb = client
             .heartbeat("agent-1", AgentState::Running, Some(health))
             .await?;

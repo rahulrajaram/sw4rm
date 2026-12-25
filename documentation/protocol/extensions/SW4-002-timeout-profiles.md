@@ -109,9 +109,9 @@ Precedence: Per-call > Client > Global > Standard defaults
 |-----|---------|-------|
 | SubmitTask | `task_submit` | Includes validation and queueing |
 | RequestPreemption | `task_submit` | Signals a running agent to pause/abort |
-| ShutdownAgent | `registration` | Graceful drain, may take time |
-| PollActivityBuffer | `message_route` | Read-only, should be fast |
-| PurgeActivity | `message_route` | Simple state change |
+| ShutdownAgent | `task_submit` | Graceful drain, may take time |
+| PollActivityBuffer | `workflow_status` | Read-only, should be fast |
+| PurgeActivity | `task_submit` | Changes stored state |
 
 ### 3.3. NegotiationRoom Service
 
@@ -136,7 +136,7 @@ Precedence: Per-call > Client > Global > Standard defaults
 |-----|---------|-------|
 | Call | `tool_call` | Highly variable, tool-dependent |
 | CallStream | `tool_call` | Streaming tool execution |
-| Cancel | `tool_call` | Cancels an in-flight tool call |
+| Cancel | `message_route` | Only sends the cancel request, should be fast |
 
 ## 4. Async/Streaming Considerations
 
@@ -190,7 +190,7 @@ Timeout errors are retryable, but implementations SHOULD:
 Implementations conforming to SW4-002 SHOULD expose:
 
 - **Metrics**: `sw4rm_rpc_timeout_total{profile, service, method}`
-- **Metrics**: `sw4rm_rpc_duration_seconds{profile, service, method}` (histogram; unified with SW4-003 §1.2)
+- **Metrics**: `sw4rm_rpc_duration_seconds{service, method}` (histogram; the same metric as SW4-003 §1.2, with no `profile` label)
 - **Logs**: Timeout events with profile, configured timeout, and elapsed time
 
 ## 7. Implementation Requirements
