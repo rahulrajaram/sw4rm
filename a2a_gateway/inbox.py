@@ -78,15 +78,18 @@ class RouterInbox:
         self._connected = False
         self._streams: dict[str, Any] = {}
         self._broken: set[str] = set()
-        self._subscribed = {producer_id: threading.Event() for producer_id in producer_ids}
+        # When the last attempt to open a stream began, and whether it is over.
+        self._tried = dict.fromkeys(producer_ids, time.monotonic())
+        self._settled = {producer_id: threading.Event() for producer_id in producer_ids}
+        self._retry = {producer_id: threading.Event() for producer_id in producer_ids}
+        self._lock = threading.Lock()
         self._threads = [
             threading.Thread(target=self._receive, args=(producer_id,), daemon=True,
                              name=f"a2a-inbox-{producer_id}")
-            for producer_id in self._subscribed
+            for producer_id in self._settled
         ]
 
     def start(self) -> None:
-        self._started = time.monotonic()
         self._channel.subscribe(self._on_connectivity, try_to_connect=True)
         for thread in self._threads:
             thread.start()
@@ -96,6 +99,8 @@ class RouterInbox:
         self._channel.unsubscribe(self._on_connectivity)
         for stream in list(self._streams.values()):
             stream.cancel()
+        for retry in self._retry.values():
+            retry.set()
         for thread in self._threads:
             thread.join(5)
 
@@ -107,14 +112,24 @@ class RouterInbox:
         return self._connected and not self._broken
 
     def wait_subscribed(self, producer_id: str) -> None:
-        """Give a new stream time to open, so that no early ACK is missed."""
-        event = self._subscribed.get(producer_id)
-        if event is not None:
-            event.wait(max(0.0, self._started + SUBSCRIBE_WAIT_S - time.monotonic()))
+        """Give a new stream time to open, so that no early ACK is missed.
+
+        A broken stream is tried again at once. This returns when that fails.
+        """
+        settled = self._settled.get(producer_id)
+        if settled is None:
+            return
+        with self._lock:
+            if producer_id in self._broken:
+                self._tried[producer_id] = time.monotonic()
+                settled.clear()
+                self._retry[producer_id].set()
+        settled.wait(max(0.0, self._tried[producer_id] + SUBSCRIBE_WAIT_S - time.monotonic()))
 
     def _receive(self, producer_id: str) -> None:
         delay = 0.1
         while not self._stopped.is_set():
+            self._tried[producer_id] = time.monotonic()
             stream = self._client.stream_incoming(producer_id)
             self._streams[producer_id] = stream
             if self._stopped.is_set():
@@ -132,15 +147,19 @@ class RouterInbox:
                 problem = f"{error.code().name}: {error.details()}"
             if self._stopped.is_set():
                 return
-            self._broken.add(producer_id)
+            with self._lock:
+                self._broken.add(producer_id)
+                self._settled[producer_id].set()
             logger.warning("The router stream for %s ended (%s); trying again",
                            producer_id, " ".join(problem.split()))
-            self._stopped.wait(delay)
+            self._retry[producer_id].wait(delay)
+            self._retry[producer_id].clear()
             delay = min(delay * 2, MAX_RETRY_DELAY_S)
 
     def _open(self, producer_id: str) -> None:
-        self._broken.discard(producer_id)
-        self._subscribed[producer_id].set()
+        with self._lock:
+            self._broken.discard(producer_id)
+            self._settled[producer_id].set()
 
     def _deliver(self, producer_id: str, item: Any) -> None:
         try:

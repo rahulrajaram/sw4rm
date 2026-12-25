@@ -76,7 +76,8 @@ Keep it exported or put it in an untracked `.env` file.
 
 With a token configured, every POST needs `Authorization: Bearer <token>`. The
 Agent Card at `/.well-known/agent.json` and the health check stay public. A blank token
-or one with spaces around it stops the start with an error.
+or one with spaces around it stops the start with an error. An empty `A2A_API_KEY`
+counts as not set.
 
 Agents answer the producer of a message, so the gateway opens a router stream for each
 producer ID above. Do not use the ID of a real agent, or of another gateway on the same
@@ -140,7 +141,7 @@ from `SendMessage`. A late ACK is logged and ignored.
 | Option | Default | The task fails if |
 |--------|---------|-------------------|
 | `--ack-timeout` | 10 s | The target sent no ACK |
-| `--task-timeout` | 300 s | The target sent no final ACK |
+| `--task-timeout` | 300 s | The target sent no final ACK. Never shorter than `--ack-timeout` |
 
 After such a failure the agent may still do the work. Raise the limits for slow agents.
 
@@ -160,7 +161,8 @@ what happened to the request.
 
 ### Health
 
-`GET /healthz` answers 200 while the router is connected and 503 otherwise. Compose uses it.
+`GET /healthz` answers 200 while the router is connected and the gateway's streams
+from it are open, and 503 otherwise. Compose uses it.
 
 ## Agent Card Generation
 

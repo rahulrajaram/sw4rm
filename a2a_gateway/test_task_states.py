@@ -27,7 +27,7 @@ from sw4rm.protos import common_pb2
 from a2a_gateway import adapter as adapter_module
 from a2a_gateway import server as server_module
 from a2a_gateway.adapter import SqliteTaskStore, TaskStore, ack_to_task_state
-from a2a_gateway.inbox import AppAck, parse_ack
+from a2a_gateway.inbox import AppAck, RouterInbox, parse_ack
 from a2a_gateway.server import serve
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -276,6 +276,69 @@ def test_health_follows_the_router_and_the_stream_recovers(start, router, tmp_pa
         gateway.wait_state(task["id"], "completed")
     finally:
         again.stop()
+
+
+def test_a_task_sent_after_an_outage_waits_for_the_stream(monkeypatch):
+    """The router refuses an ACK for a producer that never opened a stream."""
+    monkeypatch.setattr("a2a_gateway.inbox.SUBSCRIBE_WAIT_S", 1.0)
+    down = threading.Event()
+    down.set()
+    calls = []
+
+    class Stream:
+        def initial_metadata(self):
+            calls.append(not down.is_set())
+
+        def done(self):
+            return down.is_set()
+
+        def __iter__(self):
+            stopped.wait(0 if down.is_set() else 30)
+            return iter(())
+
+        def cancel(self):
+            stopped.set()
+
+    stopped = threading.Event()
+    inbox = RouterInbox(mock.Mock(), ["me"], lambda envelope: None)
+    monkeypatch.setattr(inbox, "_client", mock.Mock(stream_incoming=lambda producer: Stream()))
+    inbox.start()
+    try:
+        _wait(lambda: len(calls) == 5, "five failures")  # The next attempt is 1.6 s away.
+        down.clear()
+        inbox.wait_subscribed("me")
+        assert calls[-1]
+    finally:
+        inbox.stop()
+
+
+def test_the_first_request_waits_for_the_stream(router, monkeypatch):
+    """A request can arrive before the start of the gateway is finished."""
+    seen = []
+
+    def start_http_server(adapter, *args, **kwargs):
+        monkeypatch.setattr("a2a_gateway.inbox.SUBSCRIBE_WAIT_S", 0.1)
+        adapter.inbox.wait_subscribed("a2a-gateway")
+        seen.append(adapter.inbox)
+        return original(adapter, *args, **kwargs)
+
+    original = server_module.start_http_server
+    monkeypatch.setattr(server_module, "start_http_server", start_http_server)
+    gateway = Gateway(router.address)
+    gateway.close()
+    assert seen == [gateway.adapter.inbox]
+
+
+def test_a_routing_timeout_says_that_the_message_may_be_queued(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "RPC_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(router_service.RouterServiceImpl, "SendMessage", lambda *_: time.sleep(2))
+    router = Router(tmp_path)
+    gateway = Gateway(router.address)
+    try:
+        assert "may still have queued" in json.dumps(gateway.send()["status"])
+    finally:
+        gateway.close()
+        router.stop()
 
 
 def _silent():

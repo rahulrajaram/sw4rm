@@ -16,7 +16,7 @@ from unittest import mock
 import pytest
 
 from a2a_gateway import server as server_module
-from a2a_gateway.adapter import A2AToSW4RMAdapter
+from a2a_gateway.adapter import A2AToSW4RMAdapter, a2a_message_to_sw4rm_envelope
 from a2a_gateway.server import load_auth_tokens, resolve_subject, start_http_server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -140,6 +140,20 @@ def test_headers_are_limited_in_total(gateway):
 def test_malformed_requests_get_a_valid_error(gateway, body, code):
     status, answer = _post(gateway, body)
     assert (status, answer["error"]["code"]) == (200, code)
+
+
+@pytest.mark.parametrize("depth, code", [(64, None), (65, -32600)])
+def test_nesting_limit(gateway, depth, code):
+    params = b"[" * (depth - 1) + b"1" + b"]" * (depth - 1)
+    body = b'{"jsonrpc":"2.0","id":1,"method":"GetAgentCard","params":{"x":%s}}' % params[1:-1]
+    assert _post(gateway, body)[1].get("error", {}).get("code") == code
+
+
+def test_null_fields_of_a_message_are_unset():
+    envelope = a2a_message_to_sw4rm_envelope(
+        {"role": None, "parts": None, "message_id": None}, "agent", "task")
+    payload = json.loads(envelope["payload"])
+    assert (payload["role"], payload["parts"], bool(payload["message_id"])) == ("user", [], True)
 
 
 @pytest.mark.parametrize("agent_id", ["a" * 1000, "équipe/1", "a b", "工作", "x\ny"])

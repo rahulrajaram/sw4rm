@@ -105,7 +105,7 @@ def _too_deep(value) -> bool:
         ]
         if not level:
             return False
-    return True
+    return any(isinstance(item, (dict, list)) for item in level)
 
 
 def _no_constant(name: str):
@@ -139,7 +139,7 @@ class A2AHTTPHandler(BaseHTTPRequestHandler):
 
     Endpoints:
         GET  /.well-known/agent.json  → Agent Card JSON
-        GET  /healthz                 → 200 while the router is connected, else 503
+        GET  /healthz                 → 200 while the router's streams are open, else 503
         POST /                        → JSON-RPC 2.0 dispatch
     """
 
@@ -662,14 +662,14 @@ def serve(
         registry_addr, router_addr, scheduler_addr,
     )
 
+    # Agents send ACKs and replies to the producer of a message, so the gateway
+    # listens as each producer it can be. The first request already needs this.
+    producer_ids = sorted(set((auth_tokens or {"": DEFAULT_PRODUCER_ID}).values()))
+    adapter.inbox = RouterInbox(_connect(router_addr), producer_ids, adapter.handle_envelope)
     # Start HTTP server for .well-known/agent.json and JSON-RPC
     http_server = start_http_server(
         adapter, http_port, host=http_host, auth_tokens=auth_tokens,
     )
-    # Agents send ACKs and replies to the producer of a message, so the gateway
-    # listens as each producer it can be.
-    producer_ids = sorted(set((auth_tokens or {"": DEFAULT_PRODUCER_ID}).values()))
-    adapter.inbox = RouterInbox(_connect(router_addr), producer_ids, adapter.handle_envelope)
     adapter.inbox.start()
     http_server.on_close = adapter.inbox.stop
 

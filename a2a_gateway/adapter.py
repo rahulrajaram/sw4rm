@@ -98,15 +98,19 @@ class TaskStore:
         def fits() -> bool:
             return len(self._tasks) <= max_tasks and self._bytes + size <= self._max_bytes
 
-        if not fits():
-            finished = [i for i, t in self._tasks.items()
-                        if t["status"]["state"] in TaskState.FINAL and i != task_id]
-            for task_id in finished:
-                del self._tasks[task_id]
-                self._bytes -= self._sizes.pop(task_id)
-                if fits():
-                    return
+        if fits():
+            return
+        finished = [i for i, t in self._tasks.items()
+                    if t["status"]["state"] in TaskState.FINAL and i != task_id]
+        # Drop nothing if even that would not help.
+        if (len(self._tasks) - len(finished) > max_tasks
+                or self._bytes - sum(self._sizes[i] for i in finished) + size > self._max_bytes):
             raise TaskStoreFull("the gateway has too many unfinished tasks")
+        for old in finished:
+            del self._tasks[old]
+            self._bytes -= self._sizes.pop(old)
+            if fits():
+                return
 
     def create_task(
         self,
@@ -154,6 +158,8 @@ class TaskStore:
         artifact: dict[str, Any],
     ) -> dict[str, Any] | None:
         with self._lock:
+            if task_id not in self._tasks:
+                return None
             self._make_room(len(json.dumps(artifact)), task_id)
             return self._replace(task_id, lambda task: {"artifacts": [*task["artifacts"], artifact]})
 
@@ -414,13 +420,13 @@ def a2a_message_to_sw4rm_envelope(
     sender = producer_id
 
     # Serialize parts as JSON payload
-    parts = message.get("parts", [])
+    parts = message.get("parts") or []
     payload_dict = {
         "to": target_agent_id,
         "a2a_task_id": task_id,
-        "role": message.get("role", "user"),
+        "role": message.get("role") or "user",
         "parts": parts,
-        "message_id": message.get("message_id", str(uuid.uuid4())),
+        "message_id": message.get("message_id") or str(uuid.uuid4()),
     }
     payload_bytes = json.dumps(payload_dict).encode("utf-8")
 
@@ -538,8 +544,13 @@ def printable(value: Any, limit: int = 500) -> str:
     return "".join(c if c.isprintable() else " " for c in str(value)[:limit])
 
 
+def _status_code(error: Exception) -> grpc.StatusCode | None:
+    """The gRPC status of a failed call. The SDK's errors have it too."""
+    return error.code() if callable(getattr(error, "code", None)) else None
+
+
 def _rpc_problem(error: Exception) -> str:
-    if isinstance(error, grpc.Call):
+    if _status_code(error) is not None:
         return printable(f"{error.code().name}: {error.details()}")
     return printable(error)
 
@@ -674,7 +685,7 @@ class A2AToSW4RMAdapter:
                     raise RuntimeError(response.reason or "the router rejected the message")
         except Exception as e:
             problem = _rpc_problem(e)
-            if isinstance(e, grpc.Call) and e.code() is grpc.StatusCode.DEADLINE_EXCEEDED:
+            if _status_code(e) is grpc.StatusCode.DEADLINE_EXCEEDED:
                 problem += " (the router may still have queued the message)"
             logger.warning("Task %s was not routed: %s", task_id, problem)
             return self._advance(task_id, TaskState.FAILED, f"Routing failed: {problem}")
@@ -747,7 +758,10 @@ class A2AToSW4RMAdapter:
         artifact = {"artifact_id": reply["message_id"], "name": "reply",
                     "parts": reply["parts"], "metadata": reply["metadata"]}
         with self._lock:
-            artifacts = self.task_store.get_task(task_id)["artifacts"]
+            task = self.task_store.get_task(task_id)
+            if task is None:
+                return  # A finished task that made room for another one.
+            artifacts = task["artifacts"]
             if any(old["artifact_id"] == artifact["artifact_id"] for old in artifacts):
                 return  # Delivered again.
             if len(json.dumps([*artifacts, artifact])) > MAX_ARTIFACT_BYTES:

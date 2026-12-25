@@ -275,6 +275,16 @@ class TestTaskStore:
             store.add_artifact(task["id"], {"parts": "z" * 100_000})
 
 
+    def test_a_change_that_fails_drops_no_finished_task(self):
+        store = TaskStore(max_bytes=2000)
+        task = store.create_task("a", {})
+        store.update_state(task["id"], TaskState.COMPLETED)
+        with pytest.raises(TaskStoreFull):
+            store.create_task("a", {"parts": "x" * 5000})
+        assert store.add_artifact("unknown", {"parts": "x" * 1900}) is None
+        assert store.get_task(task["id"])
+
+
 class TestStateMapping:
     """Tests for SW4RM AgentState → A2A TaskState mapping."""
 
