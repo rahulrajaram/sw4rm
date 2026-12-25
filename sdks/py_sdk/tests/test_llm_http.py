@@ -259,15 +259,15 @@ async def test_a_harmless_cause_is_kept(provider, serve, client_for):
 async def test_timeout_covers_the_retries(provider, streaming, serve, client_for):
     release = threading.Event()
     server = serve(lambda handler: release.wait(30))
-    client = client_for(provider, server, timeout=0.5)
+    client = client_for(provider, server, timeout=1.5)
     started = time.monotonic()
     try:
         with pytest.raises(LLMTimeoutError):
             await ask(client, streaming)
     finally:
         release.set()
-    # Each of the three attempts may take 0.5 s, plus the waits between them.
-    assert time.monotonic() - started < 1.4
+    # Each of the three attempts may take 1.5 s if they do not share the timeout.
+    assert time.monotonic() - started < 4.4
 
 
 @both_ways

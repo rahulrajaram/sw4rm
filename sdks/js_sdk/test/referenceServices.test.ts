@@ -23,9 +23,15 @@ interface Service { child: ChildProcess; output: () => string; address: string }
 
 const children: ChildProcess[] = [];
 const cleanups: (() => void)[] = [];
-afterEach(() => {
+afterEach(async () => {
+  // A service that still runs could write to a directory while it is removed.
+  await Promise.all(children.splice(0).map(async (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+  }));
   for (const clean of cleanups.splice(0)) clean();
-  for (const child of children.splice(0)) child.kill('SIGKILL');
 });
 
 function run(program: string, args: string[], env: Record<string, string>, cwd = at('..')) {
