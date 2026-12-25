@@ -1,5 +1,6 @@
 """Tests for policy storage and retrieval."""
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -446,6 +447,41 @@ class TestPolicyIds:
         store.save_policy(EffectivePolicy(policy_id="a/b", version="new"))
         assert [p.version for p in store.get_policy_history("a/b")] == ["old", "new"]
         assert [p.version for p in store.get_policy_history("a_b")] == ["other"]
+
+    @pytest.mark.parametrize("hashed_first", [True, False])
+    def test_an_id_that_looks_like_the_name_of_another_policy(self, tmp_path, hashed_first):
+        digest = hashlib.sha256(b"a").hexdigest()
+        ids = ["a", f"a-{digest}"]
+        store = JSONFilePolicyStore(tmp_path)
+        for policy_id in reversed(ids) if hashed_first else ids:
+            store.save_policy(EffectivePolicy(policy_id=policy_id, version=policy_id))
+        long = "x" * 300
+        name = f"{long[:100]}-{hashlib.sha256(long.encode()).hexdigest()}"
+        for policy_id in (long, name):
+            store.save_policy(EffectivePolicy(policy_id=policy_id, version=policy_id))
+        for policy_id in [*ids, long, name]:
+            assert [p.version for p in store.get_policy_history(policy_id)] == [policy_id]
+
+    def test_the_file_of_another_policy_is_never_overwritten(self, tmp_path):
+        long = "x" * 300
+        name = f"{long[:100]}-{hashlib.sha256(long.encode()).hexdigest()}"
+        old = {"policy_id": name, "versions": [EffectivePolicy(name, version="old").to_dict()]}
+        (tmp_path / f"{name}.json").write_text(json.dumps(old))  # by an older release
+        store = JSONFilePolicyStore(tmp_path)
+        with pytest.raises(ValueError, match="belongs to"):
+            store.save_policy(EffectivePolicy(policy_id=long))
+        assert store.get_policy(name).version == "old"
+
+    @pytest.mark.parametrize("length", [200, 250])
+    def test_a_long_name_of_an_older_release_is_still_used(self, tmp_path, length):
+        policy_id = "x" * length
+        old = {"policy_id": policy_id, "versions": [EffectivePolicy(policy_id, version="old").to_dict()]}
+        (tmp_path / f"{policy_id}.json").write_text(json.dumps(old))
+        store = JSONFilePolicyStore(tmp_path)
+        assert store.get_policy(policy_id).version == "old"
+        store.save_policy(EffectivePolicy(policy_id=policy_id, version="new"))
+        assert [p.version for p in store.get_policy_history(policy_id)] == ["old", "new"]
+        assert store.list_policies() == [policy_id]
 
     def test_stored_versions_do_not_change_with_a_returned_object(self):
         store = InMemoryPolicyStore()

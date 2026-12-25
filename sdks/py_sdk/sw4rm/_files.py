@@ -32,7 +32,8 @@ def replace_file(
 
     # The name is new, so writers never share a file. Everything goes through
     # the open file, because the name could by then lead somewhere else.
-    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # Only a part of the old name is in it, as names have a limit of 255 bytes.
+    temp_path = path.with_name(f".{path.name[:50]}.{uuid.uuid4().hex}.tmp")
     fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -23,8 +24,8 @@ from urllib.parse import quote
 from sw4rm._files import replace_file
 from sw4rm.policy_types import EffectivePolicy
 
-# Leaves room for what replace_file() adds to the name while it writes.
-_MAX_NAME_BYTES = 200
+_MAX_NAME_BYTES = 200  # of a new file. File systems allow 255.
+_LOOKS_HASHED = re.compile(r"-[0-9a-f]{64}\.json$")
 
 
 def generate_policy_version() -> str:
@@ -299,13 +300,18 @@ class JSONFilePolicyStore(PolicyStoreABC):
         digest = hashlib.sha256(policy_id.encode("utf-8")).hexdigest()
         hashed = self.storage_dir / f"{quote(policy_id, safe='')[:100]}-{digest}.json"
         name = policy_id.replace("/", "_").replace("\\", "_") + ".json"
-        if "\0" in name or len(os.fsencode(name)) > _MAX_NAME_BYTES:
+        size = len(os.fsencode(name))
+        if "\0" in name or size > 255:
             return hashed
         plain = self.storage_dir / name
         stored = _read_policy_file(plain)
         if stored is not None and stored["policy_id"] == policy_id:
             return plain
-        return plain if stored is None and not hashed.exists() else hashed
+        # New files avoid these names, but older releases used them.
+        if stored is not None or size > _MAX_NAME_BYTES or _LOOKS_HASHED.search(name):
+            return hashed
+        other = _read_policy_file(hashed)
+        return hashed if other is not None and other["policy_id"] == policy_id else plain
 
     def _read(self, policy_id: str) -> Optional[dict]:
         """Return the contents of a policy's file, or None if there is none."""
@@ -349,7 +355,8 @@ class JSONFilePolicyStore(PolicyStoreABC):
             The policy_id of the saved policy.
 
         Raises:
-            ValueError: If the existing policy file is damaged. It is left as it is.
+            ValueError: If the existing policy file is damaged or belongs to another
+                policy. It is left as it is.
         """
         # Generate version if not set or if using default
         if not policy.version or policy.version == "1.0":
@@ -362,6 +369,8 @@ class JSONFilePolicyStore(PolicyStoreABC):
         # Load existing versions or create new structure
         policy_file = self._get_policy_file(policy.policy_id)
         stored = _read_policy_file(policy_file)
+        if stored is not None and stored["policy_id"] != policy.policy_id:
+            raise ValueError(f"{policy_file} belongs to the policy {stored['policy_id']!r}")
         versions = stored["versions"] if stored is not None else []
 
         # Append new version
