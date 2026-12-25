@@ -7,18 +7,14 @@ defmodule Sw4rm.LLM.RateLimiterTest do
     # Start a fresh rate limiter per test with a unique name
     name = :"test_limiter_#{:erlang.unique_integer([:positive])}"
 
-    {:ok, pid} =
-      RateLimiter.start_link(
-        name: name,
-        tokens_per_minute: 10_000,
-        max_wait_ms: 1_000,
-        cooldown_ms: 100,
-        successes_for_recovery: 3
-      )
-
-    on_exit(fn ->
-      if Process.alive?(pid), do: GenServer.stop(pid)
-    end)
+    start_supervised!(
+      {RateLimiter,
+       name: name,
+       tokens_per_minute: 10_000,
+       max_wait_ms: 1_000,
+       cooldown_ms: 100,
+       successes_for_recovery: 3}
+    )
 
     %{limiter: name}
   end

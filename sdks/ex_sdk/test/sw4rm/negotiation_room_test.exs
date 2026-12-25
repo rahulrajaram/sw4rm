@@ -285,8 +285,8 @@ defmodule Sw4rm.NegotiationRoomTest do
 
   describe "Store" do
     setup do
-      {:ok, store} = Store.start_link()
-      %{store: store}
+      # Its name is fixed, so the next test must not start before it has stopped.
+      %{store: start_supervised!(Store)}
     end
 
     test "create_room starts a new room", %{store: store} do
