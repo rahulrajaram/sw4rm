@@ -49,7 +49,7 @@ checkout of the same version:
 
 ```bash
 version=$(python -c "import sw4rm; print(sw4rm.__version__)")
-git clone --branch "v$version" https://github.com/rahulrajaram/sw4rm
+git clone --branch "py-v$version" https://github.com/rahulrajaram/sw4rm
 cd sw4rm/sdks/py_sdk/reference-services
 bash start_services.sh --local
 ```
@@ -145,8 +145,9 @@ A failed call raises `sw4rm.exceptions.RPCError` with `status_code` and `details
 The same error is a `grpc.RpcError`. Each call ends after 30 seconds unless you
 create the client with another `timeout`, as in `RouterClient(channel, timeout=5)`.
 It then raises `sw4rm.exceptions.TimeoutError`, which is an `RPCError` too. The
-server may still have done the work. Streams have no deadline, and neither has
-`HitlClient`, which waits for a person, unless you give it a `timeout`.
+server may still have done the work. Streams have no deadline, except a tool stream
+whose policy sets a time limit. Nor has `HitlClient`, which waits for a person,
+unless you give it a `timeout`.
 
 A connection can die without a sign. `channel_with_interceptors` therefore pings the
 server every 310 seconds while a call is open. The call fails with `RPCError` if no
@@ -199,12 +200,22 @@ print(result.accepted, result.reason)
 # Whatever a crash or a lost reply left open, and what nobody received in time.
 for record in manager.reconcile_acks():
     print(record.message_id, record.ack_stage, record.ack_note)
+
+
+def read_acks() -> None:
+    """The one loop of this agent that reads its stream."""
+    for item in router.stream_incoming("my-agent"):
+        fields = item.msg.DESCRIPTOR.fields
+        envelope = {field.name: getattr(item.msg, field.name) for field in fields}
+        if manager.process_incoming_ack(envelope) is None:
+            pass  # Not an ACK for a message of ours. Handle other messages here.
+        router.ack_delivery("my-agent", item.seq, item.msg.message_id)
 ```
 
 An accepted message is only sent. The receiver's ACKs come as messages on your
-own stream, so also read `stream_incoming` and pass them to
-`manager.process_incoming_ack`. Without `RECEIVED` within 10 seconds,
-`reconcile_acks()` marks a message `TIMED_OUT`. Nothing calls it for you.
+own stream, so also run `read_acks`, for example in a thread. Without `RECEIVED`
+within 10 seconds, `reconcile_acks()` marks a message `TIMED_OUT`. Nothing calls it
+for you.
 
 To retry, send a new envelope with the same `idempotency_token` and a higher
 `retry_count`. The receiver's `MessageProcessor` runs the handler once for a token
@@ -687,8 +698,8 @@ your process. The SDK has no timers: call `fail()` if a state lasts too long.
 ### NegotiationRoomClient
 
 Implements the producer-critic-coordinator pattern for multi-agent artifact approval.
-This client keeps everything in the memory of one process. Agents in different
-processes can share proposals and votes with the remote service through
+By default this client keeps everything in the memory of one process. Agents in
+different processes can share proposals and votes with the remote service through
 `ProtocolClient`. That service has no call to store a decision, so send the decision
 as a message.
 
