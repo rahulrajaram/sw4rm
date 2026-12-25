@@ -1,6 +1,6 @@
 //! Mock SW4RM services for integration testing
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
 /// Mock registry service that tracks registered agents
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MockRegistryService {
     agents: Arc<Mutex<HashMap<String, sw4rm::registry::AgentDescriptor>>>,
     heartbeats: Arc<Mutex<HashMap<String, Vec<sw4rm::registry::HeartbeatRequest>>>>,
@@ -131,6 +131,8 @@ pub struct MockRouterService {
     messages: Arc<Mutex<Vec<sw4rm::common::Envelope>>>,
     streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<sw4rm::router::StreamItem>>>>,
     next_seq: Arc<AtomicI64>,
+    /// Deliveries sent to an agent and not acknowledged yet.
+    pending: Arc<Mutex<HashSet<(String, i64)>>>,
 }
 
 impl Default for MockRouterService {
@@ -145,6 +147,7 @@ impl MockRouterService {
             messages: Arc::new(Mutex::new(Vec::new())),
             streams: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicI64::new(1)),
+            pending: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -155,9 +158,14 @@ impl MockRouterService {
     pub fn send_test_message_to_agent(&self, agent_id: &str, envelope: sw4rm::common::Envelope) {
         let streams = self.streams.lock().unwrap();
         if let Some(sender) = streams.get(agent_id) {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            self.pending
+                .lock()
+                .unwrap()
+                .insert((agent_id.to_string(), seq));
             let stream_item = sw4rm::router::StreamItem {
                 msg: Some(envelope),
-                seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
+                seq,
             };
             let _ = sender.send(stream_item);
         }
@@ -233,8 +241,13 @@ impl sw4rm::router::router_service_server::RouterService for MockRouterService {
         request: Request<sw4rm::router::DeliveryAckRequest>,
     ) -> Result<Response<sw4rm::router::DeliveryAckResponse>, Status> {
         let request = request.into_inner();
+        let recorded = self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(request.agent_id, request.seq));
         Ok(Response::new(sw4rm::router::DeliveryAckResponse {
-            recorded: request.seq > 0,
+            recorded,
         }))
     }
 }
@@ -243,12 +256,14 @@ impl sw4rm::router::router_service_server::RouterService for MockRouterService {
 pub struct MockServer {
     addr: SocketAddr,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    registry_handle: MockRegistryService,
     router_handle: MockRouterService,
 }
 
 impl MockServer {
     pub async fn start() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let registry_service = MockRegistryService::new();
+        let registry_clone = registry_service.clone();
         let router_service = MockRouterService::new();
         let router_clone = router_service.clone();
 
@@ -285,6 +300,7 @@ impl MockServer {
         Ok(Self {
             addr,
             shutdown_tx: Some(shutdown_tx),
+            registry_handle: registry_clone,
             router_handle: router_clone,
         })
     }
@@ -348,6 +364,11 @@ mod tests {
         let response = client.register(&agent).await.unwrap();
         assert!(response.accepted);
         assert_eq!(response.reason, "Agent registered successfully");
+        let registered = &mock_server.registry_handle.get_registered_agents()["test-agent-mock"];
+        assert_eq!(
+            registered.registration_type(),
+            sw4rm::registry::RegistrationType::StandardAgent
+        );
 
         // Test heartbeat
         let heartbeat_response = client
@@ -432,6 +453,10 @@ mod tests {
         assert_eq!(incoming.envelope.message_id, envelope.message_id);
         assert_eq!(incoming.envelope.payload, envelope.payload);
 
+        // Another agent cannot release this delivery.
+        let other = client.ack_delivered("consumer-2", incoming.seq).await;
+        assert!(!other.unwrap().recorded);
+
         let ack = client
             .ack_delivery(
                 "consumer-1",
@@ -443,11 +468,14 @@ mod tests {
             .unwrap();
         assert!(ack.recorded);
 
-        let unknown = client
-            .ack_delivery("consumer-1", 0, "missing", true)
-            .await
-            .unwrap();
-        assert!(!unknown.recorded);
+        // Already released, and never delivered.
+        for seq in [incoming.seq, incoming.seq + 1] {
+            let unknown = client
+                .ack_delivery("consumer-1", seq, "missing", true)
+                .await
+                .unwrap();
+            assert!(!unknown.recorded, "seq {seq}");
+        }
 
         mock_server.shutdown().await;
     }

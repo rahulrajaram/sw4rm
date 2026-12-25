@@ -2,11 +2,11 @@
 // Tracks inbound/outbound envelopes by message_id and records ACK progression.
 // Supports deduplication via idempotency_token, workflow linking via correlation_id.
 
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ActivityJournal } from './internal/activityJournal.js';
-import { replaceFileSync } from './internal/files.js';
+import { readFileIfPresentSync, replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
   AckStage,
@@ -129,18 +129,21 @@ function parseSnapshot(data: unknown): {
   generation?: string;
 } {
   if (!isObject(data)) throw new Error('top-level value must be an object');
-  const { records: rawRecords, order } = data;
+  const { records: rawRecords, order: rawOrder } = data;
   if (!isObject(rawRecords)) throw new Error('records must be an object');
-  if (!Array.isArray(order) || !order.every((id) => typeof id === 'string')) {
+  if (!Array.isArray(rawOrder) || !rawOrder.every((id) => typeof id === 'string')) {
     throw new Error('order must be an array of message IDs');
   }
+  // Older releases listed a message again each time it was redelivered. Keep
+  // the latest place.
+  const order = [...new Set<string>([...rawOrder].reverse())].reverse();
   const records: Record<string, EnvelopeRecord> = Object.create(null);
   for (const [messageId, rawRecord] of Object.entries(rawRecords)) {
     records[messageId] = parseRecord(messageId, rawRecord);
   }
-  if (new Set(order).size !== order.length || order.length !== Object.keys(records).length ||
+  if (order.length !== Object.keys(records).length ||
       !order.every((id) => Object.hasOwn(records, id))) {
-    throw new Error('order and records must contain the same distinct message IDs');
+    throw new Error('order and records must contain the same message IDs');
   }
   return {
     records,
@@ -161,18 +164,20 @@ export class JSONFilePersistence implements PersistenceBackend {
   private readonly journal: ActivityJournal;
 
   constructor(private filePath: string = 'sw4rm_activity.json') {
-    this.journal = new ActivityJournal(`${filePath}.journal`);
+    this.journal = new ActivityJournal(`${filePath}.journal`, filePath);
   }
 
   load(): { records: Record<string, EnvelopeRecord>; order: string[] } {
-    if (!existsSync(this.filePath)) {
-      return { records: {}, order: [] };
-    }
+    this.journal.stop();
+    // Reading happens outside the `try`: a file that cannot be read is not
+    // corrupt, and starting without its records would be wrong.
+    const text = readFileIfPresentSync(this.filePath);
+    if (text === undefined) return { records: {}, order: [] };
+    const log = this.journal.read();
     try {
-      const text = readFileSync(this.filePath, 'utf-8');
       const { records, order, generation } = parseSnapshot(JSON.parse(text));
       const current = new Map(order.map((id) => [id, records[id]]));
-      for (const { remove, put } of this.journal.replay(generation, text.length)) {
+      for (const { remove, put } of this.journal.replay(log, generation, text.length)) {
         for (const id of remove) current.delete(id);
         for (const stored of put) {
           const id = isObject(stored) ? String(stored.message_id) : '';
@@ -197,16 +202,14 @@ export class JSONFilePersistence implements PersistenceBackend {
     if (dir && !existsSync(dir)) {
       mkdirSync(dir, { recursive: true });
     }
-    const serializableRecords: Record<string, EnvelopeRecord> = {};
-    for (const [messageId, record] of Object.entries(records)) {
-      serializableRecords[messageId] = storedRecord(record);
-    }
-    const tempPath = `${this.filePath}.tmp`;
+    const serializableRecords = Object.fromEntries(
+      Object.entries(records).map(([messageId, record]) => [messageId, storedRecord(record)]),
+    );
     const generation = randomUUID();
     const snapshot = { records: serializableRecords, order, version: '1.0', generation };
     const text = JSON.stringify(snapshot, null, 2);
     this.journal.stop();
-    replaceFileSync(tempPath, this.filePath, text);
+    replaceFileSync(this.filePath, text);
     this.journal.clear();
     this.journal.start(generation, text.length);
   }
@@ -317,7 +320,7 @@ export class PersistentActivityBuffer {
   }
 
   private saveToPersistence(): void {
-    if (this.changed.size === 0 && this.removed.size === 0) return;
+    if (!this.saveAll && this.changed.size === 0 && this.removed.size === 0) return;
     const changed = [...this.changed].map((mid) => this.byId.get(mid)!);
     if (this.saveAll || !this.persistence.saveChanges?.(changed, [...this.removed])) {
       this.persistence.save(Object.fromEntries(this.byId), this.order);
@@ -325,6 +328,13 @@ export class PersistentActivityBuffer {
     }
     this.changed.clear();
     this.removed.clear();
+  }
+
+  private forgetToken(rec: EnvelopeRecord): void {
+    const token = rec.envelope.idempotency_token;
+    if (typeof token === 'string' && this.byIdempotencyToken.get(token) === rec.message_id) {
+      this.byIdempotencyToken.delete(token);
+    }
   }
 
   /** Drop the oldest finished records until at most `limit` records remain. */
@@ -336,10 +346,7 @@ export class PersistentActivityBuffer {
       if (excess <= 0 || !rec || !isFinished(rec)) return true;
       excess -= 1;
       this.byId.delete(mid);
-      const token = rec.envelope.idempotency_token;
-      if (typeof token === 'string' && this.byIdempotencyToken.get(token) === mid) {
-        this.byIdempotencyToken.delete(token);
-      }
+      this.forgetToken(rec);
       this.changed.delete(mid);
       this.removed.add(mid);
       return false;
@@ -373,18 +380,18 @@ export class PersistentActivityBuffer {
     }
   }
 
-  /**
-   * Record an incoming envelope. Throws BufferFullError if buffer is at capacity.
-   */
-  recordIncoming(envelope: Record<string, unknown>): EnvelopeRecord {
+  private record(direction: 'in' | 'out', envelope: Record<string, unknown>): EnvelopeRecord {
     const mid = String(envelope.message_id ?? '');
-    if (!this.byId.has(mid)) {
+    const previous = this.byId.get(mid);
+    if (previous) {
+      this.forgetToken(previous);
+    } else {
       this.checkCapacity();
       this.order.push(mid);
     }
     const rec: EnvelopeRecord = {
       message_id: mid,
-      direction: 'in',
+      direction,
       envelope,
       ts_ms: Date.now(),
       ack_stage: AckStage.ACK_STAGE_UNSPECIFIED,
@@ -405,34 +412,17 @@ export class PersistentActivityBuffer {
   }
 
   /**
+   * Record an incoming envelope. Throws BufferFullError if buffer is at capacity.
+   */
+  recordIncoming(envelope: Record<string, unknown>): EnvelopeRecord {
+    return this.record('in', envelope);
+  }
+
+  /**
    * Record an outgoing envelope. Throws BufferFullError if buffer is at capacity.
    */
   recordOutgoing(envelope: Record<string, unknown>): EnvelopeRecord {
-    const mid = String(envelope.message_id ?? '');
-    if (!this.byId.has(mid)) {
-      this.checkCapacity();
-      this.order.push(mid);
-    }
-    const rec: EnvelopeRecord = {
-      message_id: mid,
-      direction: 'out',
-      envelope,
-      ts_ms: Date.now(),
-      ack_stage: AckStage.ACK_STAGE_UNSPECIFIED,
-      error_code: ErrorCode.ERROR_CODE_UNSPECIFIED,
-      ack_note: '',
-    };
-
-    this.byId.set(mid, rec);
-
-    const token = (envelope as any).idempotency_token;
-    if (token) {
-      this.byIdempotencyToken.set(token, mid);
-    }
-
-    this.cleanupExpiredDedupEntries();
-    this.changed.add(mid);
-    return rec;
+    return this.record('out', envelope);
   }
 
   /**
@@ -512,6 +502,7 @@ export class PersistentActivityBuffer {
     this.persistence.clear();
     this.changed.clear();
     this.removed.clear();
+    this.saveAll = false;
   }
 
   /** Get the count of records. */

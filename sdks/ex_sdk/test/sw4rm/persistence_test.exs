@@ -59,7 +59,18 @@ defmodule Sw4rm.PersistenceTest do
     test "save is atomic and leaves no temporary file", %{store: store, dir: dir} do
       assert {:ok, 1} = JsonFile.save_records(store, [%{"id" => 1}])
       assert File.exists?(Path.join(dir, "default.json"))
-      refute File.exists?(Path.join(dir, "default.tmp"))
+      assert File.ls!(dir) == ["default.json"]
+    end
+
+    test "saving keeps the permissions of an existing file", %{store: store, dir: dir} do
+      path = Path.join(dir, "default.json")
+      assert {:ok, 1} = JsonFile.save_records(store, [1])
+
+      for mode <- [0o600, 0o664] do
+        File.chmod!(path, mode)
+        assert {:ok, 2} = JsonFile.save_records(store, [1, 2])
+        assert Bitwise.band(File.stat!(path).mode, 0o777) == mode
+      end
     end
 
     test "load reports corrupt JSON instead of silently resetting", %{store: store, dir: dir} do

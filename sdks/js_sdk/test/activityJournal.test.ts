@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ActivityBufferLoadError,
   JSONFilePersistence,
@@ -57,16 +57,17 @@ describe('activity log', () => {
   });
 
   it('writes a new snapshot only after the log has grown as large as the old one', () => {
-    const buffer = filled(300);
+    const persistence = new JSONFilePersistence(file);
+    const buffer = filled(300, { persistence });
     const size = fs.statSync(file).size;
-    const snapshots = new Set<number>();
+    const snapshots = vi.spyOn(persistence, 'save');
     for (let i = 0; i < 900; i += 1) {
       ack(buffer, `m${i % 300}`);
-      snapshots.add(fs.statSync(file).ino);
       if (fs.existsSync(journal)) expect(fs.statSync(journal).size).toBeLessThan(2 * size);
     }
     expect(JSON.parse(fs.readFileSync(file, 'utf-8')).records.m0.ack_stage).toBe(FULFILLED);
-    expect(snapshots.size).toBeLessThanOrEqual(6);
+    expect(snapshots.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(snapshots.mock.calls.length).toBeLessThanOrEqual(5);
     expect(new Set(stages(open()))).toEqual(new Set([FULFILLED]));
   });
 
@@ -141,6 +142,15 @@ describe('activity log', () => {
     expect(stages(restored)).toEqual([FULFILLED, 0]);
     ack(restored, 'm1');
     expect(stages(open())).toEqual([FULFILLED, FULFILLED]);
+  });
+
+  it('keeps a message called __proto__', () => {
+    const buffer = filled(1);
+    buffer.recordIncoming({ message_id: '__proto__' });
+    buffer.flush();
+    ack(buffer, '__proto__');
+    expect(ids(open())).toEqual(['m0', '__proto__']);
+    expect(stages(open())).toEqual([0, FULFILLED]);
   });
 
   it.each(['snapshot', 'journal'])('writes a %s deleted while running again', (lost) => {

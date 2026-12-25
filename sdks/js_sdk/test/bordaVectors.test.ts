@@ -16,7 +16,8 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BordaCountAggregator, type NegotiationVote } from '../src/runtime/voting.js';
+import type { NegotiationVote } from '../src/clients/negotiationRoom.js';
+import { BordaCountAggregator } from '../src/runtime/voting.js';
 
 // Cross-SDK Borda conformance vectors (R22): pin identical score-derived
 // Borda outputs across the Python, JavaScript, and Rust SDKs. Lisp and
@@ -43,6 +44,7 @@ function vote(entry: { critic_id: string; score: number }): NegotiationVote {
     strengths: [],
     weaknesses: [],
     recommendations: [],
+    negotiationRoomId: 'conformance',
   };
 }
 

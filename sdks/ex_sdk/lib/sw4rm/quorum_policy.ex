@@ -6,6 +6,8 @@ defmodule Sw4rm.QuorumPolicy do
   and applies the configured failure action when quorum is not met.
   """
 
+  @failure_actions [:fail_closed, :fail_with_abstain, :fail_with_available]
+
   @doc "Return the default quorum policy (majority, fail-closed)."
   @spec default_policy() :: map()
   def default_policy do
@@ -13,14 +15,35 @@ defmodule Sw4rm.QuorumPolicy do
   end
 
   @doc """
+  Check that a policy can be evaluated.
+
+  Minimum votes must be a non-negative integer, a minimum fraction a
+  non-negative number, and the failure action a known one.
+  """
+  @spec validate(term()) :: :ok | {:error, String.t()}
+  def validate(%{rule: rule, on_failure: action}) do
+    cond do
+      not valid_rule?(rule) -> {:error, "invalid quorum rule: #{inspect(rule)}"}
+      action not in @failure_actions -> {:error, "unknown failure action: #{inspect(action)}"}
+      true -> :ok
+    end
+  end
+
+  def validate(_policy), do: {:error, "a quorum policy needs :rule and :on_failure"}
+
+  @doc """
   Evaluate quorum given collected votes, requested critics, and a policy.
 
   Returns `{:quorum_met, details}` or `{:quorum_not_met, details}`.
   When quorum is not met, the failure action is applied and returned in details.
+  A critic requested twice counts once. An invalid policy raises `ArgumentError`.
   """
   @spec evaluate(list(), list(), map()) ::
           {:quorum_met, map()} | {:quorum_not_met, map()}
   def evaluate(votes, requested_critics, policy) do
+    with {:error, reason} <- validate(policy), do: raise(ArgumentError, reason)
+
+    requested_critics = Enum.uniq(requested_critics)
     voted_ids = MapSet.new(Enum.map(votes, & &1.critic_id))
     expected = length(requested_critics)
     received = MapSet.size(MapSet.intersection(voted_ids, MapSet.new(requested_critics)))
@@ -42,6 +65,11 @@ defmodule Sw4rm.QuorumPolicy do
       {:quorum_not_met, Map.merge(details, failure_result)}
     end
   end
+
+  defp valid_rule?({:minimum_votes, n}), do: is_integer(n) and n >= 0
+  defp valid_rule?({:minimum_fraction, f}), do: is_number(f) and f >= 0
+  defp valid_rule?({:require_all, all?}), do: is_boolean(all?)
+  defp valid_rule?(_rule), do: false
 
   defp compute_threshold({:minimum_votes, n}, _expected), do: n
 

@@ -35,13 +35,33 @@ describe('PersistentActivityBuffer durability', () => {
     {},
     { records: {}, order: ['lost'] },
     { records: { m1: { message_id: 'm1', direction: 'in', envelope: {} } }, order: [] },
-    { records: { m1: { message_id: 'm1', direction: 'in', envelope: {} } }, order: ['m1', 'm1'] },
+    { records: { m1: { message_id: 'm1', direction: 'in', envelope: {} } }, order: ['m1', 'm1', 'lost'] },
     { records: { m1: { message_id: 'wrong', direction: 'in', envelope: {} } }, order: ['m1'] },
     { records: { m1: { message_id: 'm1', direction: 'in', envelope: { payload: '!!!', _payload_is_b64: true } } }, order: ['m1'] },
   ])('rejects structurally damaged snapshots: %j', (snapshot) => {
     const file = tempFile();
     fs.writeFileSync(file, JSON.stringify(snapshot));
     expect(() => new JSONFilePersistence(file).load()).toThrow(ActivityBufferLoadError);
+  });
+
+  it('loads an older file that repeats a redelivered message, keeping its latest place', () => {
+    const file = tempFile();
+    const record = (message_id: string) => ({ message_id, direction: 'in', envelope: {} });
+    fs.writeFileSync(file, JSON.stringify({
+      records: { a: record('a'), b: record('b'), c: record('c') },
+      order: ['a', 'b', 'a', 'c', 'b'],
+    }));
+    const buffer = new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
+    expect(ids(buffer)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('round-trips a message called __proto__ through a full save', () => {
+    const persistence = new JSONFilePersistence(tempFile());
+    const buffer = new PersistentActivityBuffer({ persistence });
+    buffer.recordIncoming({ message_id: '__proto__', content_type: 'x' });
+    buffer.flush();
+    const restored = new PersistentActivityBuffer({ persistence });
+    expect(restored.get('__proto__')?.envelope.content_type).toBe('x');
   });
 
   it('uses a durable atomic file and round-trips byte payloads', () => {
@@ -116,6 +136,31 @@ describe('PersistentActivityBuffer durability', () => {
     error.mockRestore();
   });
 
+  it('replaces the damaged file on the first flush of a degraded start', () => {
+    const file = tempFile();
+    fs.writeFileSync(file, '{"records":');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    new PersistentActivityBuffer({
+      persistence: new JSONFilePersistence(file), loadFailureMode: 'empty',
+    }).flush();
+    error.mockRestore();
+    expect(new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) }).size).toBe(0);
+  });
+
+  it.each(['', '.journal'])('never starts empty because activity.json%s cannot be read', (suffix) => {
+    const file = tempFile();
+    const first = new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
+    first.recordIncoming({ message_id: 'm1' });
+    first.flush();
+    fs.rmSync(`${file}${suffix}`, { force: true });
+    fs.mkdirSync(`${file}${suffix}`); // Reading a directory fails even for root.
+    const start = () => new PersistentActivityBuffer({
+      persistence: new JSONFilePersistence(file), loadFailureMode: 'empty',
+    });
+    expect(start).toThrow(/EISDIR/);
+    expect(start).not.toThrow(ActivityBufferLoadError);
+  });
+
   it('propagates save failures so durability is observable', () => {
     const persistence = {
       load: () => ({ records: {}, order: [] }),
@@ -144,6 +189,21 @@ describe('PersistentActivityBuffer durability', () => {
 
     buffer.flush();
     expect(ids(new PersistentActivityBuffer({ persistence }))).toEqual(['a', 'c']);
+  });
+
+  it('forgets the token of a message recorded again with another one', () => {
+    const buffer = new PersistentActivityBuffer({
+      persistence: new JSONFilePersistence(tempFile()), maxItems: 1, evictFinished: true,
+    });
+    buffer.recordIncoming({ message_id: 'a', idempotency_token: 't1' });
+    buffer.recordOutgoing({ message_id: 'a', idempotency_token: 't2' });
+    expect(buffer.getByIdempotencyToken('t1')).toBeUndefined();
+    expect(buffer.getByIdempotencyToken('t2')?.message_id).toBe('a');
+    buffer.ack({ ack_for_message_id: 'a', ack_stage: FULFILLED });
+    buffer.recordIncoming({ message_id: 'b' }); // drops a
+    buffer.ack({ ack_for_message_id: 'b', ack_stage: FULFILLED });
+    buffer.recordIncoming({ message_id: 'a' });
+    expect(buffer.getByIdempotencyToken('t1')).toBeUndefined();
   });
 
   it('keeps rejecting when full unless eviction is enabled', () => {

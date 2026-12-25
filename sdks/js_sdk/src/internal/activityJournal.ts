@@ -1,5 +1,5 @@
-import { readFileSync, rmSync } from 'node:fs';
-import { appendFileDurablySync } from './files.js';
+import { rmSync } from 'node:fs';
+import { appendFileDurablySync, isMissing, readFileIfPresentSync } from './files.js';
 
 /** One save: removals apply first, then each put record is added or replaced. */
 export interface JournalEntry {
@@ -9,10 +9,6 @@ export interface JournalEntry {
 
 // Small buffers would otherwise be rewritten every few saves.
 const MIN_LIMIT_BYTES = 64 * 1024;
-
-function isMissing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === 'ENOENT';
-}
 
 /**
  * Append-only log of the activity changes made since the last full save.
@@ -27,7 +23,8 @@ export class ActivityJournal {
   private size = 0;
   private limit = 0;
 
-  constructor(private readonly file: string) {}
+  /** `snapshot` is the full save that the log in `file` extends. */
+  constructor(private readonly file: string, private readonly snapshot: string) {}
 
   /** Refuse appends until the next full save. */
   stop(): void {
@@ -54,7 +51,7 @@ export class ActivityJournal {
     // A failed append may leave half a line, which nothing may follow.
     this.stop();
     try {
-      appendFileDurablySync(this.file, text, create);
+      appendFileDurablySync(this.file, text, create, this.snapshot);
     } catch (error) {
       if (isMissing(error)) return false;
       throw error;
@@ -64,22 +61,21 @@ export class ActivityJournal {
     return true;
   }
 
+  /** Return the text of the log, which is empty if there is none. */
+  read(): string {
+    return readFileIfPresentSync(this.file) ?? '';
+  }
+
   /**
-   * Return the saves made since full save `generation`, oldest first.
+   * Return the saves that `text`, the log just read, holds since full save
+   * `generation`, oldest first.
    *
    * An unfinished last line belongs to a save that never completed and is
    * dropped. Any other unreadable line throws.
    */
-  replay(generation: string | undefined, snapshotSize: number): JournalEntry[] {
+  replay(text: string, generation: string | undefined, snapshotSize: number): JournalEntry[] {
     this.stop();
     if (generation === undefined) return [];
-    let text: string;
-    try {
-      text = readFileSync(this.file, 'utf-8');
-    } catch (error) {
-      if (!isMissing(error)) throw error;
-      text = '';
-    }
 
     const lines = text.split('\n');
     const unfinished = lines.pop();

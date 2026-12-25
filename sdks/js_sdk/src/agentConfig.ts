@@ -29,33 +29,35 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { plaintextTarget } from './internal/address.js';
 
 /**
  * Addresses for SW4RM services.
  *
- * All service endpoints with their default ports. Individual addresses
+ * All service endpoints with their default ports, as `host:port`. An `http://`
+ * prefix in the environment or a configuration file is removed. Individual addresses
  * can be overridden via environment variables or programmatic configuration.
  */
 export interface Endpoints {
-  /** Router service address (default: http://localhost:50051) */
+  /** Router service address (default: localhost:50051) */
   router: string;
-  /** Registry service address (default: http://localhost:50052) */
+  /** Registry service address (default: localhost:50052) */
   registry: string;
-  /** Scheduler service address (default: http://localhost:50053) */
+  /** Scheduler service address (default: localhost:50053) */
   scheduler: string;
-  /** Human-in-the-loop service address (default: http://localhost:50054) */
+  /** Human-in-the-loop service address (default: localhost:50054) */
   hitl: string;
-  /** Worktree service address (default: http://localhost:50055) */
+  /** Worktree service address (default: localhost:50055) */
   worktree: string;
-  /** Tool execution service address (default: http://localhost:50056) */
+  /** Tool execution service address (default: localhost:50056) */
   tool: string;
-  /** Connector service address (default: http://localhost:50057) */
+  /** Connector service address (default: localhost:50057) */
   connector: string;
-  /** Negotiation service address (default: http://localhost:50058) */
+  /** Negotiation service address (default: localhost:50058) */
   negotiation: string;
-  /** Reasoning service address (default: http://localhost:50059) */
+  /** Reasoning service address (default: localhost:50059) */
   reasoning: string;
-  /** Logging service address (default: http://localhost:50060) */
+  /** Logging service address (default: localhost:50060) */
   logging: string;
 }
 
@@ -167,16 +169,16 @@ export interface SW4RMConfig {
  */
 export function defaultEndpoints(): Endpoints {
   return {
-    router: process.env.SW4RM_ROUTER_ADDR || 'http://localhost:50051',
-    registry: process.env.SW4RM_REGISTRY_ADDR || 'http://localhost:50052',
-    scheduler: process.env.SW4RM_SCHEDULER_ADDR || 'http://localhost:50053',
-    hitl: process.env.SW4RM_HITL_ADDR || 'http://localhost:50054',
-    worktree: process.env.SW4RM_WORKTREE_ADDR || 'http://localhost:50055',
-    tool: process.env.SW4RM_TOOL_ADDR || 'http://localhost:50056',
-    connector: process.env.SW4RM_CONNECTOR_ADDR || 'http://localhost:50057',
-    negotiation: process.env.SW4RM_NEGOTIATION_ADDR || 'http://localhost:50058',
-    reasoning: process.env.SW4RM_REASONING_ADDR || 'http://localhost:50059',
-    logging: process.env.SW4RM_LOGGING_ADDR || 'http://localhost:50060',
+    router: plaintextTarget(process.env.SW4RM_ROUTER_ADDR || 'localhost:50051'),
+    registry: plaintextTarget(process.env.SW4RM_REGISTRY_ADDR || 'localhost:50052'),
+    scheduler: plaintextTarget(process.env.SW4RM_SCHEDULER_ADDR || 'localhost:50053'),
+    hitl: plaintextTarget(process.env.SW4RM_HITL_ADDR || 'localhost:50054'),
+    worktree: plaintextTarget(process.env.SW4RM_WORKTREE_ADDR || 'localhost:50055'),
+    tool: plaintextTarget(process.env.SW4RM_TOOL_ADDR || 'localhost:50056'),
+    connector: plaintextTarget(process.env.SW4RM_CONNECTOR_ADDR || 'localhost:50057'),
+    negotiation: plaintextTarget(process.env.SW4RM_NEGOTIATION_ADDR || 'localhost:50058'),
+    reasoning: plaintextTarget(process.env.SW4RM_REASONING_ADDR || 'localhost:50059'),
+    logging: plaintextTarget(process.env.SW4RM_LOGGING_ADDR || 'localhost:50060'),
   };
 }
 
@@ -312,8 +314,8 @@ export function loadConfigFromEnv(): AgentConfig {
  */
 export function defaultSW4RMConfig(): SW4RMConfig {
   return {
-    routerAddr: process.env.SW4RM_ROUTER_ADDR || 'http://localhost:50051',
-    registryAddr: process.env.SW4RM_REGISTRY_ADDR || 'http://localhost:50052',
+    routerAddr: plaintextTarget(process.env.SW4RM_ROUTER_ADDR || 'localhost:50051'),
+    registryAddr: plaintextTarget(process.env.SW4RM_REGISTRY_ADDR || 'localhost:50052'),
     defaultTimeoutMs: parseInt(process.env.SW4RM_DEFAULT_TIMEOUT_MS || '30000', 10),
     maxRetries: parseInt(process.env.SW4RM_MAX_RETRIES || '3', 10),
     enableMetrics: parseBool(process.env.SW4RM_ENABLE_METRICS, true),
@@ -401,7 +403,11 @@ export function loadConfig(configPath?: string): SW4RMConfig {
   const envConfig = loadFromEnv();
   config = { ...config, ...envConfig };
 
-  return config;
+  return {
+    ...config,
+    routerAddr: plaintextTarget(config.routerAddr),
+    registryAddr: plaintextTarget(config.registryAddr),
+  };
 }
 
 /**

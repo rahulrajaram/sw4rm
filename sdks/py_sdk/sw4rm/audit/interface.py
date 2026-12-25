@@ -159,7 +159,9 @@ class InMemoryAuditor:
         return verify_keyed_proof(envelope, proof, key=self._key)
 
     def _actor(self, envelope: dict) -> str:
-        return self._actor_id or envelope.get("producer_id", "unknown")
+        if self._actor_id is not None:
+            return self._actor_id
+        return envelope.get("producer_id", "unknown")
 
     def record(
         self, envelope: dict, action: str, proof: Optional[AuditProof] = None

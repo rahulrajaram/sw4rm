@@ -194,10 +194,7 @@ impl Agent for SmokeAgent {
 
 #[tokio::test]
 async fn test_runtime_stream_and_preemption() {
-    // By default the runtime persists activity to a file in the working
-    // directory. Isolate it; other tests in this file use absolute paths.
     let state_dir = tempfile::tempdir().unwrap();
-    std::env::set_current_dir(state_dir.path()).unwrap();
 
     // Start mock server (registry + router)
     let server = MockServer::start().await;
@@ -224,14 +221,13 @@ async fn test_runtime_stream_and_preemption() {
         acks: Default::default(),
     };
 
-    let mut runtime = AgentRuntime::new(config);
+    let mut runtime =
+        AgentRuntime::new(config).with_activity_file(state_dir.path().join("agent.json"));
 
     // Run runtime in background
     let rt_handle = tokio::spawn(async move {
-        // Run until shutdown (we'll trigger later)
-        if let Err(error) = runtime.run(agent).await {
-            eprintln!("agent runtime exited early: {error}");
-        }
+        // Runs until the preemption request below.
+        runtime.run(agent).await
     });
 
     // The mock router drops messages for agents that have not subscribed yet.
@@ -293,10 +289,11 @@ async fn test_runtime_stream_and_preemption() {
     };
     server.send_to_agent("smoke-agent", ctrl);
 
-    // Allow shutdown to propagate
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    // stop runtime
-    rt_handle.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(10), rt_handle)
+        .await
+        .expect("the runtime must stop when preempted")
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

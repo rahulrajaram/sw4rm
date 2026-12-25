@@ -1,4 +1,7 @@
-"""Every Python service client sends a valid request to the right RPC.
+"""Every typed Python service client sends a valid request to the right RPC.
+
+``ProtocolClient`` takes ready-made messages for any RPC; test_wire_contract.py
+covers it.
 
 The other client tests replace the generated message classes with mocks, so a
 misspelled field or a wrong type would pass there. These use the real stubs and
@@ -6,12 +9,14 @@ decode the bytes that would go on the wire.
 """
 from __future__ import annotations
 
+import inspect
 from datetime import timedelta
 
 import pytest
 
 pytest.importorskip("grpc")
 
+from sw4rm import clients  # noqa: E402
 from sw4rm.clients.activity import ActivityClient  # noqa: E402
 from sw4rm.clients.connector import ConnectorClient  # noqa: E402
 from sw4rm.clients.hitl import HitlClient  # noqa: E402
@@ -19,6 +24,7 @@ from sw4rm.clients.logging import LoggingClient  # noqa: E402
 from sw4rm.clients.negotiation import NegotiationClient  # noqa: E402
 from sw4rm.clients.reasoning import ReasoningClient  # noqa: E402
 from sw4rm.clients.registry import RegistryClient  # noqa: E402
+from sw4rm.clients.router import RouterClient  # noqa: E402
 from sw4rm.clients.scheduler import SchedulerClient  # noqa: E402
 from sw4rm.clients.scheduler_policy import SchedulerPolicyClient  # noqa: E402
 from sw4rm.clients.tool import ToolClient  # noqa: E402
@@ -32,6 +38,7 @@ from sw4rm.protos import (  # noqa: E402
     policy_pb2,
     reasoning_pb2,
     registry_pb2,
+    router_pb2,
     scheduler_pb2,
     scheduler_policy_pb2,
     tool_pb2,
@@ -70,6 +77,19 @@ ARTIFACT = {
 }
 
 CASES = [
+    (RouterClient, "send_message",
+     {"envelope": {"message_id": "m", "producer_id": "a", "message_type": 2, "payload": b"p"}},
+     "router.RouterService/SendMessage",
+     router_pb2.SendMessageRequest(
+         msg={"message_id": "m", "producer_id": "a", "message_type": 2, "payload": b"p"})),
+    (RouterClient, "stream_incoming", {"agent_id": "a"},
+     "router.RouterService/StreamIncoming", router_pb2.StreamRequest(agent_id="a")),
+    (RouterClient, "ack_delivery",
+     {"agent_id": "a", "seq": 7, "message_id": "m", "permanent_failure": True},
+     "router.RouterService/AckDelivery",
+     router_pb2.DeliveryAckRequest(
+         agent_id="a", seq=7, message_id="m",
+         outcome=router_pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE)),
     (RegistryClient, "register", {"agent_descriptor": {"agent_id": "a", "capabilities": ["x"]}},
      "registry.RegistryService/RegisterAgent",
      registry_pb2.RegisterAgentRequest(agent={"agent_id": "a", "capabilities": ["x"]})),
@@ -221,10 +241,14 @@ def test_request_on_the_wire(client_type, method, arguments, rpc, expected) -> N
 
 
 def test_every_client_method_is_covered() -> None:
+    # These run locally and send nothing, except ProtocolClient (see above).
+    others = {"HandoffClient", "NegotiationRoomClient", "WorkflowClient", "ProtocolClient"}
+    exported = {name for name in clients.__all__ if name.endswith("Client")}
+    assert others < exported
     methods = {
-        (client_type, name)
-        for client_type in {case[0] for case in CASES}
-        for name, value in vars(client_type).items()
-        if callable(value) and not name.startswith("_")
+        (getattr(clients, client), name)
+        for client in exported - others
+        for name, _ in inspect.getmembers(getattr(clients, client), callable)
+        if not name.startswith("_")
     }
     assert methods == {(case[0], case[1]) for case in CASES}

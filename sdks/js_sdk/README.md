@@ -28,6 +28,9 @@ wire interface. A generated client does not imply that its server is implemented
 
 ## Quick Start
 
+Addresses are `host:port`. Clients also accept `http://host:port`. They refuse
+`https://`, because this SDK connects without TLS.
+
 ```typescript
 import { RegistryClient } from '@sw4rm/js-sdk';
 
@@ -128,7 +131,10 @@ use the envelope's `idempotency_token` to make consumer-side processing safe.
 
 The runtime-neutral quorum helpers mirror the Python policy contract. They
 support minimum votes, a ceiling-based fraction, and require-all rules, with
-explicit fail-closed, abstain, and available-votes actions:
+explicit fail-closed, abstain, and available-votes actions. A critic that the
+roster repeats counts once. Building a rule or policy throws if the minimum is
+not an integer of at least 0, the fraction is negative or not finite, or the
+failure action is unknown:
 
 ```ts
 import { MinimumFraction, QuorumPolicy, evaluateQuorum } from '@sw4rm/js-sdk';

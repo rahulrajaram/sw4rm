@@ -6,7 +6,8 @@ defmodule Sw4rm.Secrets do
   @callback get_secret(backend :: term(), key :: String.t()) :: String.t() | nil
   @callback set_secret(backend :: term(), key :: String.t(), value :: String.t()) ::
               :ok | {:error, term()}
-  @callback delete_secret(backend :: term(), key :: String.t()) :: boolean()
+  @doc "Return whether the key was there, or an error if it could not be removed."
+  @callback delete_secret(backend :: term(), key :: String.t()) :: boolean() | {:error, term()}
   @callback list_secrets(backend :: term()) :: [String.t()]
 end
 
@@ -32,7 +33,13 @@ defmodule Sw4rm.Secrets.EnvBackend do
 end
 
 defmodule Sw4rm.Secrets.FileBackend do
-  @moduledoc "File-based secret backend storing secrets in a JSON file. GenServer for thread safety."
+  @moduledoc """
+  File-based secret backend storing secrets in a JSON file. GenServer for thread safety.
+
+  The file is plaintext, so only its owner may have access. The backend does not
+  start if it cannot remove access for others. A change that cannot be saved
+  returns `{:error, reason}` and is not kept in memory either.
+  """
   @behaviour Sw4rm.Secrets
   use GenServer
 
@@ -73,15 +80,12 @@ defmodule Sw4rm.Secrets.FileBackend do
 
   def handle_call({:set, key, value}, _from, s) do
     cache = Map.put(s.cache, key, value)
-    save_to_file(s.file_path, cache)
-    {:reply, :ok, %{s | cache: cache}}
+    save(s, cache, :ok)
   end
 
   def handle_call({:delete, key}, _from, s) do
     if Map.has_key?(s.cache, key) do
-      cache = Map.delete(s.cache, key)
-      save_to_file(s.file_path, cache)
-      {:reply, true, %{s | cache: cache}}
+      save(s, Map.delete(s.cache, key), true)
     else
       {:reply, false, s}
     end
@@ -91,38 +95,49 @@ defmodule Sw4rm.Secrets.FileBackend do
 
   # -- Helpers --
 
+  defp save(s, cache, reply) do
+    case save_to_file(s.file_path, cache) do
+      :ok -> {:reply, reply, %{s | cache: cache}}
+      {:error, _reason} = error -> {:reply, error, s}
+    end
+  end
+
   # A damaged file is an error: treating it as empty would erase it on the next
   # write.
   defp load_from_file(path) do
-    case File.read(path) do
-      {:ok, content} ->
-        # Best-effort tighten an existing file: secret plaintext must never
-        # be world-readable (security finding 3 / R31).
-        File.chmod(path, 0o600)
+    with :ok <- make_private(path),
+         {:ok, content} <- File.read(path) do
+      case Jason.decode(content) do
+        {:ok, data} when is_list(data) ->
+          {:ok,
+           Enum.into(data, %{}, fn entry ->
+             {Map.get(entry, "key", ""), Map.get(entry, "value", "")}
+           end)}
 
-        case Jason.decode(content) do
-          {:ok, data} when is_list(data) ->
-            {:ok,
-             Enum.into(data, %{}, fn entry ->
-               {Map.get(entry, "key", ""), Map.get(entry, "value", "")}
-             end)}
+        _ ->
+          {:error, :corrupted}
+      end
+    else
+      {:error, :enoent} -> {:ok, %{}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
 
-          _ ->
-            {:error, :corrupted}
-        end
-
-      {:error, :enoent} ->
-        {:ok, %{}}
-
-      {:error, reason} ->
-        {:error, reason}
+  # A file that is already private is left alone, so it may be read-only.
+  defp make_private(path) do
+    with {:ok, stat} <- File.stat(path) do
+      if Bitwise.band(stat.mode, 0o077) == 0, do: :ok, else: File.chmod(path, 0o600)
     end
   end
 
   defp save_to_file(path, cache) do
     entries = Enum.map(cache, fn {k, v} -> %{"key" => k, "value" => v} end)
-    # Secrets are plaintext on disk: never leave them world-readable (R31).
-    :ok = Sw4rm.DurableFile.write(path, Jason.encode!(entries, pretty: true), mode: 0o600)
+
+    case Jason.encode(entries, pretty: true) do
+      {:ok, json} -> Sw4rm.DurableFile.write(path, json, mode: 0o600)
+      # The encoder's own error quotes the secret.
+      {:error, _reason} -> {:error, :not_encodable}
+    end
   end
 end
 

@@ -20,7 +20,7 @@
  * Environment Variables:
  *   SW4RM_ROUTER_ADDR   - Router service address (default: localhost:50051)
  *   SW4RM_REGISTRY_ADDR - Registry service address (default: localhost:50052)
- *   SW4RM_WORKTREE_ADDR - Worktree service address (default: localhost:50062)
+ *   SW4RM_WORKTREE_ADDR - Worktree service address (default: localhost:50055)
  *   DATA_DIR            - Directory for persistent state (default: ./agent_data)
  *
  * @packageDocumentation
@@ -40,13 +40,13 @@ import {
   ActivityBuffer,
 } from '../src/index.js';
 import type { AgentDescriptor } from '../src/clients/registry.js';
-import type { EnvelopeBuilt } from '../src/internal/envelope.js';
+import type { EnvelopeWire, StreamItem } from '../src/clients/router.js';
 import type { ActivityRecord } from '../src/internal/runtime/activityBuffer.js';
 
 // Default addresses
 const DEFAULT_ROUTER_ADDR = 'localhost:50051';
 const DEFAULT_REGISTRY_ADDR = 'localhost:50052';
-const DEFAULT_WORKTREE_ADDR = 'localhost:50062';
+const DEFAULT_WORKTREE_ADDR = 'localhost:50055';
 const DEFAULT_DATA_DIR = './agent_data';
 
 interface CliArgs {
@@ -86,7 +86,7 @@ function parseCliArgs(): CliArgs {
 /**
  * Message handler function type.
  */
-type MessageHandler = (envelope: EnvelopeBuilt) => Promise<string>;
+type MessageHandler = (envelope: EnvelopeWire) => Promise<string>;
 
 /**
  * Advanced agent with full SDK feature demonstration.
@@ -222,7 +222,7 @@ class AdvancedAgent {
   /**
    * Handle DATA messages - echo back with processing info.
    */
-  private async handleData(envelope: EnvelopeBuilt): Promise<string> {
+  private async handleData(envelope: EnvelopeWire): Promise<string> {
     const messageId = envelope.message_id;
     const payloadSize = envelope.payload?.length ?? 0;
 
@@ -271,7 +271,7 @@ class AdvancedAgent {
   /**
    * Handle CONTROL messages - execute commands.
    */
-  private async handleControl(envelope: EnvelopeBuilt): Promise<string> {
+  private async handleControl(envelope: EnvelopeWire): Promise<string> {
     const payload = envelope.payload;
     if (!payload) {
       console.log('[Control] Empty payload');
@@ -398,7 +398,7 @@ class AdvancedAgent {
   /**
    * Handle WORKTREE_CONTROL messages.
    */
-  private async handleWorktreeControl(envelope: EnvelopeBuilt): Promise<string> {
+  private async handleWorktreeControl(envelope: EnvelopeWire): Promise<string> {
     const payload = envelope.payload;
     if (!payload) {
       return 'empty_worktree_control';
@@ -430,7 +430,7 @@ class AdvancedAgent {
   /**
    * Handle unknown message types.
    */
-  private async handleUnknown(envelope: EnvelopeBuilt): Promise<string> {
+  private async handleUnknown(envelope: EnvelopeWire): Promise<string> {
     console.log(`[Unknown] Received message type: ${envelope.message_type}`);
     return 'unknown_handled';
   }
@@ -462,7 +462,7 @@ class AdvancedAgent {
   /**
    * Process a single incoming message.
    */
-  private async processMessage(envelope: EnvelopeBuilt): Promise<void> {
+  private async processMessage(envelope: EnvelopeWire): Promise<void> {
     const messageId = envelope.message_id;
     const messageType = envelope.message_type;
 
@@ -471,8 +471,8 @@ class AdvancedAgent {
     // Mark as received
     this.ackManager.mark(messageId, AckStage.RECEIVED);
 
-    // Find handler
-    const handler = this.handlers.get(messageType as MessageType) ?? this.defaultHandler;
+    // Find handler. A received envelope carries the type's name, not its number.
+    const handler = this.handlers.get(MessageType[messageType as keyof typeof MessageType]) ?? this.defaultHandler;
     if (!handler) {
       console.log(`[Process] No handler for type ${messageType}`);
       this.ackManager.mark(messageId, AckStage.REJECTED, 'no_handler');
@@ -499,7 +499,7 @@ class AdvancedAgent {
 
     const stream = this.router.streamIncoming(this.agentId);
 
-    stream.on('data', async (item: { msg: EnvelopeBuilt }) => {
+    stream.on('data', async (item: StreamItem) => {
       if (this.stopRequested) return;
       await this.processMessage(item.msg);
     });

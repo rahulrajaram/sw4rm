@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
-import { EventEmitter } from 'node:events';
-import { createResilientIncomingStream } from '../src/runtime/streams.js';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { EventEmitter, once } from 'node:events';
+import { createResilientIncomingStream, type ResilientStream } from '../src/runtime/streams.js';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'node:path';
@@ -36,6 +36,86 @@ describe('createResilientIncomingStream', () => {
     });
     expect(reconnected).toBe(true);
     expect(gotData).toBe(true);
+  });
+});
+
+describe('a router that goes away and comes back', () => {
+  const protos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../protos');
+  const service = protoLoader.loadSync(path.join(protos, 'router.proto'), {
+    keepCase: true, includeDirs: [protos],
+  })['sw4rm.router.RouterService'] as grpc.ServiceDefinition;
+
+  let server: grpc.Server | undefined;
+  let stream: ResilientStream | undefined;
+  let streams: grpc.ServerWritableStream<any, any>[] = [];
+  afterEach(() => {
+    stream?.stop();
+    server?.forceShutdown();
+    streams = [];
+  });
+
+  /** Start a router that sends `id` on each new stream. */
+  async function startRouter(id: string, port = 0): Promise<number> {
+    server = new grpc.Server();
+    server.addService(service, {
+      StreamIncoming(call: grpc.ServerWritableStream<any, any>) {
+        streams.push(call);
+        call.write({ msg: { message_id: id }, seq: '1' });
+      },
+    });
+    return new Promise((resolve, reject) => {
+      server!.bindAsync(`127.0.0.1:${port}`, grpc.ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound));
+    });
+  }
+
+  const nextId = async () => (await once(stream!, 'data'))[0].msg.message_id;
+
+  it('reconnects each time, with one stream, and starts its delays afresh', async () => {
+    const port = await startRouter('first');
+    stream = createResilientIncomingStream(
+      new RouterClient({ address: `127.0.0.1:${port}` }), 'agent', { initialBackoffMs: 20, maxBackoffMs: 100 },
+    );
+    const nextDelays: number[] = [];
+    stream.on('reconnecting', (nextDelay) => { nextDelays.push(nextDelay); });
+    expect(await nextId()).toBe('first');
+
+    for (const id of ['second', 'third']) {
+      server!.forceShutdown();
+      streams = [];
+      nextDelays.length = 0;
+      while (nextDelays.length < 4) await once(stream, 'reconnecting');
+      expect(nextDelays.slice(0, 4)).toEqual([40, 80, 100, 100]);
+      const received = nextId();
+      await startRouter(id, port);
+      expect(await received).toBe(id);
+    }
+    expect(streams).toHaveLength(1);
+
+    streams[0].end(); // The router closes the stream but stays up.
+    expect(await nextId()).toBe('third');
+    expect(streams).toHaveLength(2);
+  }, 30_000);
+
+  it('stays stopped, whether connected or waiting to reconnect', async () => {
+    const port = await startRouter('only');
+    const router = new RouterClient({ address: `127.0.0.1:${port}` });
+    stream = createResilientIncomingStream(router, 'agent', { initialBackoffMs: 20 });
+    await nextId();
+    const closed = once(streams[0], 'cancelled');
+    stream.stop();
+    await closed;
+
+    stream = createResilientIncomingStream(router, 'agent', { initialBackoffMs: 20 });
+    await nextId();
+    const reconnecting = vi.fn();
+    stream.on('reconnecting', reconnecting);
+    streams[1].end();
+    await once(streams[1], 'finish');
+    stream.stop();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(reconnecting).not.toHaveBeenCalled();
+    expect(streams).toHaveLength(2);
   });
 });
 

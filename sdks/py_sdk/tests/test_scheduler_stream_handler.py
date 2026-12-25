@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,10 +16,14 @@ if str(HIVE_DIR) not in sys.path:
 import scheduler_service as svc  # noqa: E402
 from sw4rm.protos import common_pb2  # noqa: E402
 
+RUN_PARAMS = [
+    {"cmd_argv": ["python3", "api.py"], "confirm": True},
+    {"cmd_argv": ["npm", "start"], "confirm": True},
+]
 PLAN = {
     "frontend": "build the ui",
     "backend": "build the api",
-    "commands": {"frontend": {"run_cmd": "serve"}, "backend": {"run_cmd": "api"}},
+    "commands": {"frontend": {"run_cmd": "npm start"}, "backend": {"run_cmd": "python3 api.py"}},
 }
 
 
@@ -28,13 +33,17 @@ class FakeRouter:
             SimpleNamespace(seq=seq, msg=msg) for seq, msg in enumerate(messages, start=1)
         ]
         self.acked: list[int] = []
+        self.given_up: list[int] = []
+        self.ack_errors: list[Exception] = []
         self.sent: list[tuple[str, str, dict]] = []
 
     def stream_incoming(self, agent_id):
         return iter(self._items)
 
-    def ack_delivery(self, agent_id, seq, message_id):
-        self.acked.append(seq)
+    def ack_delivery(self, agent_id, seq, message_id, permanent_failure=False):
+        if self.ack_errors:
+            raise self.ack_errors.pop()
+        (self.given_up if permanent_failure else self.acked).append(seq)
 
     def send_message(self, envelope):
         command = json.loads(envelope["payload"])
@@ -104,7 +113,7 @@ def test_seed_generates_then_runs_then_completes(run) -> None:
         ("backend", "run"),
         ("frontend", "run"),
     ]
-    assert [params for _, _, params in result.router.sent[2:]] == [{"cmd": "api"}, {"cmd": "serve"}]
+    assert [params for _, _, params in result.router.sent[2:]] == RUN_PARAMS
     assert result.sessions["c1"]["done"] is True
     assert result.router.acked == [1, 2, 3, 4, 5]
 
@@ -128,11 +137,11 @@ def test_run_command_goes_through_the_llm(run) -> None:
     )
     assert "mine" in result.prompts[0] and "use uv" in result.prompts[0]
     # The LLM's commands are sent, not the caller's.
-    assert [params["cmd"] for _, _, params in result.router.sent] == ["api", "serve"]
+    assert [params for _, _, params in result.router.sent] == RUN_PARAMS
 
 
 @pytest.mark.parametrize(
-    "answer", [None, {}, {"commands": "no"}, {"commands": {"backend": {"run_cmd": "api"}}}]
+    "answer", [None, {}, {"commands": "no"}, {"commands": {"backend": {"run_cmd": "python3 api.py"}}}]
 )
 def test_unusable_run_answer_sends_nothing_and_is_acknowledged(run, answer) -> None:
     result = run(_command(stage="run"), answer=answer)
@@ -164,3 +173,124 @@ def test_messages_for_others_are_acknowledged_and_ignored(run) -> None:
 def test_failure_leaves_the_message_for_redelivery_and_continues(run) -> None:
     result = run(_seed({"seed": "x"}), _message("text/plain", b"next"), answer=RuntimeError("down"))
     assert result.router.acked == [2]
+    assert result.router.given_up == []
+
+
+def _redeliver(monkeypatch, times: int, llm, ack_errors=()):
+    monkeypatch.setattr(svc, "run_claude_stream_json", llm)
+    monkeypatch.setattr(svc, "_transcript_append", lambda event: None)
+    router = FakeRouter([_seed({"seed": "x"})])
+    router.ack_errors = list(ack_errors)
+    handler = svc.SchedulerStreamHandler(router, "scheduler")
+    for _ in range(times):
+        handler.run()
+    return router
+
+
+def test_a_message_that_always_fails_is_given_up(monkeypatch) -> None:
+    calls = []
+
+    def llm(prompt):
+        calls.append(prompt)
+        raise RuntimeError("down")
+
+    router = _redeliver(monkeypatch, svc._MAX_ATTEMPTS, llm)
+    assert len(calls) == svc._MAX_ATTEMPTS
+    assert router.acked == [] and router.given_up == [1]
+
+
+def test_a_repeated_delivery_is_acknowledged_but_not_handled_again(monkeypatch) -> None:
+    calls = []
+
+    def llm(prompt):
+        calls.append(prompt)
+        return PLAN, ""
+
+    router = _redeliver(monkeypatch, 2, llm, ack_errors=[RuntimeError("unavailable")])
+    assert calls == ["x"]
+    assert router.acked == [1]
+
+
+def test_the_stream_is_reopened_after_an_error(monkeypatch) -> None:
+    monkeypatch.setattr(svc, "_RECONNECT_SECONDS", 0)
+    stop = threading.Event()
+    opened = []
+
+    class Router(FakeRouter):
+        def stream_incoming(self, agent_id):
+            opened.append(agent_id)
+            if len(opened) == 1:
+                raise ConnectionError("router restarting")
+            stop.set()
+            return super().stream_incoming(agent_id)
+
+    router = Router([_message("text/plain", b"hello")])
+    svc.SchedulerStreamHandler(router, "scheduler").serve(stop)
+    assert router.acked == [1]
+
+
+@pytest.mark.parametrize("body", [b"null", b"[]", b'"x"', b"7", b"not json"])
+@pytest.mark.parametrize("content_type", [svc._REPORT_CONTENT_TYPE, svc._COMMAND_CONTENT_TYPE])
+def test_malformed_payload_is_acknowledged(run, content_type, body) -> None:
+    result = run(_message(content_type, body, "backend"))
+    assert result.router.acked == [1] and result.router.sent == []
+
+
+def test_seed_that_is_not_text_is_ignored(run) -> None:
+    result = run(_seed({"seed": 5}))
+    assert result.router.acked == [1] and result.prompts == []
+
+
+def test_malformed_run_commands_do_not_stop_the_plan(run) -> None:
+    plan = {"frontend": "ui", "backend": "api", "commands": {"backend": "cd backend"}}
+    result = run(_seed({"seed": "x"}), answer=plan)
+    assert _stages(result) == [("frontend", "generate"), ("backend", "generate")]
+    assert result.router.acked == [1]
+
+
+@pytest.mark.parametrize("key", ["prompt", "instructions", "text"])
+def test_planner_prompt_aliases_reach_the_agents(run, key) -> None:
+    plan = {"frontend": {key: "build the ui"}, "backend": {key: "build the api"}}
+    result = run(_seed({"seed": "x"}), answer=plan)
+    prompts = [params["prompt"] for _, _, params in result.router.sent]
+    assert prompts[0].startswith("build the ui") and prompts[1].startswith("build the api")
+
+
+UNSAFE = {
+    "frontend": {"run_cmd": "cd frontend && python3 -m http.server 5173"},
+    "backend": {"run_cmd": "python3 backend/server.py"},
+}
+
+
+def test_rejected_run_command_is_reported_and_neither_is_sent(run, caplog) -> None:
+    result = run(_command(stage="run"), answer={"commands": UNSAFE})
+    assert result.router.sent == [] and result.router.acked == [1]
+    assert "frontend rejected, not sent: shell syntax is not allowed" in caplog.text
+    assert "cd frontend &&" in caplog.text
+
+
+def test_plan_with_a_rejected_run_command_generates_but_does_not_run(run, caplog) -> None:
+    result = run(
+        _seed({"seed": "x"}),
+        _report("frontend", "generate"),
+        _report("backend", "generate"),
+        answer={**PLAN, "commands": UNSAFE},
+    )
+    assert _stages(result) == [("frontend", "generate"), ("backend", "generate")]
+    assert "frontend rejected, not sent" in caplog.text
+
+
+def test_run_prompt_examples_are_accepted_when_sent_back(run) -> None:
+    prompt = svc._run_prompt({})
+    commands = {
+        role: {"run_cmd": next(
+            line.split("example: ")[1] for line in prompt.splitlines()
+            if line.startswith(f"{role.capitalize()} example: ")
+        )}
+        for role in ("backend", "frontend")
+    }
+    result = run(_command(stage="run"), answer={"commands": commands})
+    assert [params["cmd_argv"] for _, _, params in result.router.sent] == [
+        ["python3", "backend/server.py"],
+        ["python3", "-m", "http.server", "5173", "--directory", "frontend"],
+    ]

@@ -59,14 +59,13 @@ Example:
 (defmethod register-provider ((client connector-client) provider-id tools)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-provider-register-request provider-id tools))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.connector.ConnectorService/RegisterProvider"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-provider-register-response response-bytes)))))
+    (let* ((request-bytes (encode-provider-register-request provider-id tools))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.connector.ConnectorService/RegisterProvider"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-provider-register-response response-bytes))))
 
 (defgeneric list-providers (client)
   (:documentation "List all registered tool providers.
@@ -93,14 +92,13 @@ Example:
 (defmethod list-providers ((client connector-client))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-list-providers-request))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.connector.ConnectorService/ListProviders"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-list-providers-response response-bytes)))))
+    (let* ((request-bytes (encode-list-providers-request))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.connector.ConnectorService/ListProviders"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-list-providers-response response-bytes))))
 
 (defgeneric get-provider (client provider-id)
   (:documentation "Get details for a specific tool provider.
@@ -129,11 +127,10 @@ Example:
 (defmethod get-provider ((client connector-client) provider-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-describe-tools-request provider-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.connector.ConnectorService/DescribeTools"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-describe-tools-response response-bytes)))))
+    (let* ((request-bytes (encode-describe-tools-request provider-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.connector.ConnectorService/DescribeTools"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-describe-tools-response response-bytes))))

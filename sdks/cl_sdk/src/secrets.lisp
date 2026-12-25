@@ -89,24 +89,28 @@
     :initform (bt:make-recursive-lock "file-backend-lock")
     :documentation "Lock for thread-safe operations."))
   (:documentation "File-based secret backend storing secrets in a JSON file.
-                   Secrets are cached in memory and persisted to disk."))
+                   Secrets are cached in memory and persisted to disk as
+                   plaintext with mode 0600. Saving is refused on
+                   implementations other than SBCL, which cannot set the mode."))
 
 (defmethod initialize-instance :after ((backend file-backend) &key)
   "Load secrets from file on initialization."
   (load-secrets-from-file backend))
 
 (defun %tighten-secret-permissions (path)
-  "Best-effort enforce 0600 on PATH so secret plaintext is never
-   world-readable (security finding 3 / R31).  Non-SBCL hosts have no
-   portable chmod; they degrade to a warning."
+  "Remove group and other access from an existing file at PATH.
+Warn if that fails: the file may be a read-only mount owned by someone else,
+and refusing to read it would protect nothing."
   #+sbcl
   (handler-case
-      (sb-posix:chmod (namestring path) #o600)
+      (let ((name (sb-ext:native-namestring path)))
+        (unless (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat name))))
+          (sb-posix:chmod name #o600)))
     (error (e)
       (warn "Failed to tighten permissions on ~A: ~A" path e)))
   #-sbcl
-  (declare (ignore path))
-  (values))
+  (warn "Cannot check that ~A is private to its owner on ~A"
+        path (lisp-implementation-type)))
 
 (defun load-secrets-from-file (backend)
   "Load secrets from JSON file into cache.
@@ -116,9 +120,8 @@
   (bt:with-recursive-lock-held ((backend-lock backend))
     (let ((file-path (backend-file-path backend)))
       (when (probe-file file-path)
-        ;; Best-effort tighten a pre-existing file: secret plaintext must not
-        ;; be world-readable (security finding 3 / R31).
-        (%tighten-secret-permissions file-path)
+        ;; An older file may be readable by others.
+        (%tighten-secret-permissions (probe-file file-path))
         (handler-case
             (with-open-file (stream file-path :direction :input)
               (let ((json-data (json:decode-json stream)))
@@ -150,12 +153,11 @@
                        entries))
                (backend-cache backend))
 
-      ;; The new file gets mode 0600 before it holds any secret (R31).
+      ;; The file is private from the moment it is created.
       (handler-case
           (progn
             (ensure-directories-exist file-path)
-            (%atomic-json-write file-path entries
-                                :prepare #'%tighten-secret-permissions))
+            (%atomic-json-write file-path entries :private t))
         (error (e)
           (error 'secret-backend-error
                  :backend backend

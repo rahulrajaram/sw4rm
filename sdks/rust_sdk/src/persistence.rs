@@ -4,28 +4,54 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 /// Replace `path` so that a crash leaves either the old or the new contents.
 ///
 /// Everything is on disk before this returns, and a failure leaves no temporary
-/// file behind. On Unix a `private` file is readable by its owner only.
+/// file behind. On Unix a `private` file is readable by its owner only; any
+/// other file keeps the permissions it had.
 pub(crate) fn replace_file(path: &Path, contents: &str, private: bool) -> std::io::Result<()> {
-    let temp_path = path.with_extension("tmp");
+    replace_file_via(path, contents, private, || {
+        format!(".sw4rm-{}.tmp", uuid::Uuid::new_v4())
+    })
+}
+
+/// [`replace_file`] through the first name from `temp_name` that is unused.
+fn replace_file_via(
+    path: &Path,
+    contents: &str,
+    private: bool,
+    mut temp_name: impl FnMut() -> String,
+) -> std::io::Result<()> {
+    let kept = match fs::metadata(path) {
+        Ok(metadata) if !private => Some(metadata.permissions()),
+        _ => None,
+    };
+    // Never open an existing file or follow a link: someone else may own it.
     let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    if private {
-        // A leftover file would keep its old permissions.
-        let _ = fs::remove_file(&temp_path);
-        #[cfg(unix)]
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    if private || kept.is_some() {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
+    let (temp_path, mut file) = loop {
+        let temp_path = path.with_file_name(temp_name());
+        match options.open(&temp_path) {
+            Ok(file) => break (temp_path, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
 
     let result = (|| {
-        let mut file = options.open(&temp_path)?;
+        if let Some(permissions) = kept {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp_path, path)?;
         sync_directory_of(path)
     })();
@@ -150,6 +176,8 @@ impl PersistenceBackend for JsonFilePersistence {
     }
 
     fn load_records(&mut self) -> Result<(HashMap<String, PersistentActivityRecord>, Vec<String>)> {
+        // Until a load succeeds, changes have no snapshot they can extend.
+        self.journal.stop();
         if !self.file_path.exists() {
             return Ok((HashMap::new(), Vec::new()));
         }
@@ -288,6 +316,111 @@ mod tests {
             persistence.load_records(),
             Err(Error::Persistence(message)) if message.contains("empty")
         ));
+    }
+
+    #[test]
+    fn a_tmp_destination_survives_a_failed_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.tmp");
+        replace_file(&path, "old", false).unwrap();
+        // The temporary file cannot be created in a missing directory.
+        let failed = replace_file_via(&path, "new", false, || "missing/x.tmp".to_string());
+        assert!(failed.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_links_at_a_temporary_name_are_left_alone() {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let at = |name: &str| dir.path().join(name);
+            fs::write(at("victim"), "victim").unwrap();
+            fs::write(at("planted"), "planted").unwrap();
+            std::os::unix::fs::symlink(at("victim"), at("link")).unwrap();
+            std::os::unix::fs::symlink(at("nowhere"), at("dangling")).unwrap();
+
+            let mut names = ["planted", "link", "dangling", "free"].into_iter();
+            let path = at("state.json");
+            replace_file_via(&path, "new", private, || names.next().unwrap().into()).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert!(!fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(at("planted")).unwrap(), "planted");
+            assert_eq!(fs::read_to_string(at("victim")).unwrap(), "victim");
+            assert!(!at("nowhere").exists() && !at("free").exists());
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_leave_one_complete_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        // Different lengths, so that mixed writes would show.
+        let versions: Vec<String> = (1..=8)
+            .map(|n: usize| n.to_string().repeat(n * 20_000))
+            .collect();
+        std::thread::scope(|scope| {
+            for version in &versions {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..10 {
+                        replace_file(path, version, false).unwrap();
+                        let seen = fs::read_to_string(path).unwrap();
+                        assert!(seen.len() == 20_000 * seen[..1].parse::<usize>().unwrap());
+                    }
+                });
+            }
+        });
+        assert!(versions.contains(&fs::read_to_string(&path).unwrap()));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_keeps_permissions_unless_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, "old").unwrap();
+        for (before, private, after) in [
+            (0o600, false, 0o600),
+            (0o664, false, 0o664),
+            (0o644, true, 0o600),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(before)).unwrap();
+            replace_file(&path, "new", private).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, after, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_temporary_file() {
+        for private in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            // The new file is written, but it cannot be renamed over a directory.
+            let path = dir.path().join("secrets.json");
+            fs::create_dir(&path).unwrap();
+            assert!(replace_file(&path, "secret", private).is_err());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_load_stops_logging_changes() {
+        for damaged in ["", "{"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("activity.json");
+            let mut store = JsonFilePersistence::new(&path);
+            store.save_records(HashMap::new(), Vec::new()).unwrap();
+            fs::write(&path, damaged).unwrap();
+            assert!(store.load_records().is_err());
+
+            let record =
+                PersistentActivityRecord::new("a".into(), "in".into(), serde_json::json!({}));
+            assert!(!store.save_changes(&[&record], &[]).unwrap());
+        }
     }
 
     #[test]

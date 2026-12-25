@@ -36,7 +36,7 @@ import {
   ACKLifecycleManager,
 } from '../src/index.js';
 import type { AgentDescriptor } from '../src/clients/registry.js';
-import type { EnvelopeBuilt } from '../src/internal/envelope.js';
+import type { StreamItem } from '../src/clients/router.js';
 
 // Default addresses matching SW4RM protocol conventions
 const DEFAULT_ROUTER_ADDR = 'localhost:50051';
@@ -141,7 +141,7 @@ async function main(): Promise<number> {
   try {
     const stream = router.streamIncoming(args.agentId);
 
-    stream.on('data', async (item: { msg: EnvelopeBuilt }) => {
+    stream.on('data', async (item: StreamItem) => {
       if (stopRequested) return;
 
       const msg = item.msg;
@@ -154,8 +154,8 @@ async function main(): Promise<number> {
       // Mark message as received in ACK lifecycle
       ackManager.mark(messageId, AckStage.RECEIVED);
 
-      // Echo back DATA messages (type 2)
-      if (messageType === MessageType.DATA) {
+      // Echo back DATA messages. A received envelope carries the type's name.
+      if (messageType === 'DATA') {
         const echoEnvelope = buildEnvelope({
           producer_id: args.agentId,
           message_type: MessageType.DATA,

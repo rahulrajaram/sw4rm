@@ -23,7 +23,10 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import grpc
 import pytest
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +36,7 @@ from conformance_contract import (  # noqa: E402
     REQUIRED_SCENARIOS,
     SCHEMA_VERSION,
     inventory_errors,
+    result_errors,
     scorecard_errors,
     summarize,
 )
@@ -278,3 +282,95 @@ def test_registered_scenario_inventory_matches_acceptance_contract() -> None:
 
     names = tuple(name for name, _invariant, _scenario in SCENARIOS)
     assert inventory_errors(names) == ()
+
+
+@pytest.mark.parametrize("duration", [-1, float("nan"), float("inf"), True, "1"])
+def test_invalid_duration_is_reported(duration: object) -> None:
+    assert result_errors({**_result("S1"), "duration_s": duration}) == ("S1: invalid duration",)
+
+
+def test_integer_duration_beyond_float_range_does_not_raise() -> None:
+    assert result_errors({**_result("S1"), "duration_s": 10**400}) == ()
+
+
+class _StreamError(grpc.RpcError):
+    def __init__(self, code: grpc.StatusCode):
+        super().__init__(code.name)
+        self._code = code
+
+    def code(self) -> grpc.StatusCode:
+        return self._code
+
+
+class _FakeStream:
+    """Yields its items, then raises."""
+
+    def __init__(self, items: list, error: grpc.RpcError):
+        self._items, self._error = list(items), error
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._items:
+            return self._items.pop(0)
+        raise self._error
+
+    def cancel(self) -> None:
+        pass
+
+
+# Items on each stream the scenario opens; the last stream delivers nothing.
+_DELIVERIES = {"S2a": ([], []), "S2b": ([], [SimpleNamespace(seq=1, msg="s2b-msg")], [])}
+
+
+@pytest.mark.parametrize("scenario", _DELIVERIES)
+def test_lost_delivery_is_a_measured_fail_but_a_broken_router_is_an_error(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    import run_scenarios
+
+    run = next(fn for name, _, fn in run_scenarios.SCENARIOS if name == scenario)
+    monkeypatch.setattr(run_scenarios.grpc, "channel_ready_future", MagicMock())
+    router = MagicMock()
+    monkeypatch.setattr(run_scenarios, "_router_stub", lambda _port: router)
+
+    def outcome(code: grpc.StatusCode) -> tuple[str, str]:
+        router.StreamIncoming.side_effect = [
+            _FakeStream(items, _StreamError(code)) for items in _DELIVERIES[scenario]
+        ]
+        return run(MagicMock(**{"start_router.return_value": 1}))
+
+    assert outcome(grpc.StatusCode.DEADLINE_EXCEEDED)[0] == "fail"
+    with pytest.raises(grpc.RpcError):
+        outcome(grpc.StatusCode.UNAVAILABLE)
+
+
+def test_custom_router_database_is_the_one_observed(tmp_path: Path) -> None:
+    from run_scenarios import _router_stub
+    from sw4rm.protos import router_pb2
+
+    harness = CrashHarness(workdir=tmp_path / "work")
+    custom = tmp_path / "custom.sqlite3"
+    try:
+        stub = _router_stub(harness.start_router(db_path=str(custom)))
+        assert harness.router_db == custom
+        stream = stub.StreamIncoming(router_pb2.StreamRequest(agent_id="consumer-1"), timeout=30)
+        harness.wait_for_router_agent("consumer-1")
+        stream.cancel()
+    finally:
+        harness.stop_all()
+
+
+def test_custom_room_database_is_reported_and_reused(tmp_path: Path) -> None:
+    harness = CrashHarness(workdir=tmp_path / "work")
+    custom = tmp_path / "custom.sqlite3"
+    try:
+        harness.start_room(db_path=str(custom))
+        harness.kill9("room")
+        harness.start_room()
+        assert harness.room_db == custom
+        assert custom.exists()
+        assert not (harness.workdir / "negotiation_room.sqlite3").exists()
+    finally:
+        harness.stop_all()

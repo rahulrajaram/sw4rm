@@ -107,6 +107,23 @@ def test_minimum_fraction_threshold_is_ceiled() -> None:
     assert not outcome.met and outcome.threshold == 2
 
 
+@pytest.mark.parametrize("n", [-1, 1.5, True, "2", None])
+def test_minimum_votes_must_be_a_whole_number(n) -> None:
+    with pytest.raises(ValueError):
+        MinimumVotes(n)
+
+
+@pytest.mark.parametrize("fraction", [-0.5, math.nan, math.inf, -math.inf, True, "0.5", None])
+def test_minimum_fraction_must_be_finite_and_not_negative(fraction) -> None:
+    with pytest.raises(ValueError):
+        MinimumFraction(fraction)
+
+
+def test_zero_thresholds_are_allowed() -> None:
+    for rule in (MinimumVotes(0), MinimumFraction(0)):
+        assert evaluate([], CRITICS, QuorumPolicy(rule, "fail_closed")).met
+
+
 def test_require_all() -> None:
     policy_all = QuorumPolicy(rule=RequireAll(True), on_failure="fail_closed")
     assert evaluate([_vote(c) for c in CRITICS], CRITICS, policy_all).met

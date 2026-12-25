@@ -73,6 +73,19 @@ describe.each(providers)('$name HTTP behaviour', ({ create, chunk, end, reply })
     expect(await collect()).toEqual(['a', 'b']);
   });
 
+  it('keeps the last chunk when the stream ends without a newline', async () => {
+    const text = `data: ${JSON.stringify(chunk('a'))}\n\ndata: ${JSON.stringify(chunk('\u00e9'))}`;
+    const bytes = new TextEncoder().encode(text);
+    const body = new ReadableStream({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    });
+    fetchMock.mockResolvedValue(new Response(body));
+    expect(await collect()).toEqual(['a', '\u00e9']);
+  });
+
   it('closes the response when the caller stops early', async () => {
     const cancel = openStream(JSON.stringify(chunk('a')), JSON.stringify(chunk('b')));
     expect(await collect(1)).toEqual(['a']);

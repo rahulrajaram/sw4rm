@@ -148,9 +148,7 @@ class WorktreePersistence:
             "version": "1.0"
         }
         
-        replace_file(
-            self.file_path.with_suffix('.tmp'), self.file_path, json.dumps(data, indent=2)
-        )
+        replace_file(self.file_path, json.dumps(data, indent=2))
 
     def load_binding(self) -> Optional[WorktreeBinding]:
         """Load binding from file."""

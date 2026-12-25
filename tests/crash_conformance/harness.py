@@ -117,6 +117,8 @@ class CrashHarness:
         self._workdir.mkdir(parents=True, exist_ok=True)
         self._procs: Dict[str, subprocess.Popen] = {}
         self._ports: Dict[str, int] = {}
+        self._router_db = self._workdir / "router.sqlite3"
+        self._room_db = self._workdir / "negotiation_room.sqlite3"
 
     # -- service lifecycle ------------------------------------------------
 
@@ -135,8 +137,10 @@ class CrashHarness:
         return f"{service} child exited {proc.returncode}: {output[-1000:]}"
 
     def start_router(self, db_path: Optional[str] = None) -> int:
+        """Start the router. A restart reuses the last database unless given another."""
         port = _free_port()
-        db = db_path or str(self._workdir / "router.sqlite3")
+        if db_path is not None:
+            self._router_db = Path(db_path).resolve()
         script = textwrap.dedent(
             f"""
             import os, sys, time, signal
@@ -161,7 +165,7 @@ class CrashHarness:
         path.write_text(script)
         env = self._env()
         env[self.ROUTER_PORT_ENV] = str(port)
-        env["SW4RM_DB_PATH"] = db or str(self._workdir / "router.sqlite3")
+        env["SW4RM_DB_PATH"] = str(self._router_db)
         proc = subprocess.Popen(
             [sys.executable, str(path)], cwd=str(self._workdir), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -173,15 +177,16 @@ class CrashHarness:
         return port
 
     def start_room(self, db_path: Optional[str] = None) -> int:
+        """Start the room. A restart reuses the last database unless given another."""
         port = _free_port()
-        db = db_path or str(self._workdir / "negotiation_room.sqlite3")
+        if db_path is not None:
+            self._room_db = Path(db_path).resolve()
         script = textwrap.dedent(
             f"""
             import os, sys, time, signal
             sys.path.insert(0, {str(REPO_ROOT / 'sdks' / 'py_sdk' / 'reference-services' / 'coordination')!r})
             sys.path.insert(0, {str(REPO_ROOT / 'sdks' / 'py_sdk')!r})
             port = int(os.environ['SW4RM_CRASH_ROOM_PORT'])
-            os.environ.setdefault('SW4RM_NEGOTIATION_ROOM_DB', {str(db)!r})
             from negotiation_room_service import NegotiationRoomServiceImpl
             from sw4rm.protos import negotiation_room_pb2_grpc as grpc_mod
             from concurrent import futures
@@ -201,7 +206,7 @@ class CrashHarness:
         path.write_text(script)
         env = self._env()
         env[self.ROOM_PORT_ENV] = str(port)
-        env["SW4RM_NEGOTIATION_ROOM_DB"] = db
+        env["SW4RM_NEGOTIATION_ROOM_DB"] = str(self._room_db)
         proc = subprocess.Popen(
             [sys.executable, str(path)], cwd=str(self._workdir), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -263,8 +268,8 @@ class CrashHarness:
 
     @property
     def router_db(self) -> Path:
-        return self._workdir / "router.sqlite3"
+        return self._router_db
 
     @property
     def room_db(self) -> Path:
-        return self._workdir / "negotiation_room.sqlite3"
+        return self._room_db

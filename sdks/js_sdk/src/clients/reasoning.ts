@@ -36,7 +36,7 @@ export class ReasoningClient extends BaseClient {
     }));
   }
 
-  summarize(sessionId: string, segments: Array<{ kind: string; content: string; seq: number; at: string }>, maxTokens?: number, mode?: string): Promise<{ summary: string; tokens: number; cost_cents: number; model: string }> {
+  summarize(sessionId: string, segments: Array<{ kind: string; content: string; seq: number | string; at: string }>, maxTokens?: number, mode?: string): Promise<{ summary: string; tokens: number; cost_cents: number; model: string }> {
     const meta = this.metadata();
     const opts: grpc.CallOptions = { deadline: this.deadlineFromNow() };
     return this.withRetryUnary(() => new Promise((resolve, reject) => {

@@ -81,10 +81,10 @@ def test_delegate_to_swarm_shared_conformance_vectors(vector):
 
     expected = vector["expected"]
     assert response.accepted == expected["accepted"]
-    expected_code = expected.get("rejection_code")
+    expected_code = expected["rejection_code"]
     if expected_code == "NONE":
         assert response.rejection_code == 0
-    elif expected_code is not None:
+    else:
         assert (
             response.rejection_code
             == DELEGATION_REJECTION_CODE_BY_NAME[expected_code]

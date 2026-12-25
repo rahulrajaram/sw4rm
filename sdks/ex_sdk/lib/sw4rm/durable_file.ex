@@ -5,23 +5,21 @@ defmodule Sw4rm.DurableFile do
 
   @doc """
   Write `content` to a temporary sibling, sync it, rename it over `path` and
-  sync the directory. A `:mode` option sets the permissions before any content
-  is written.
+  sync the directory.
+
+  A `:mode` option sets the permissions. Without it the file keeps the ones it
+  had. They are set before any content is written, and failing to is an error.
   """
   def write(path, content, opts \\ []) do
     dir = Path.dirname(path)
-    temp_path = Path.rootname(path) <> ".tmp"
+    # Longer than the target's name, so never equal to it.
+    suffix = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    temp_path = Path.join(dir, ".#{Path.basename(path)}.#{suffix}.tmp")
 
     with :ok <- File.mkdir_p(dir),
-         {:ok, io} <- File.open(temp_path, [:write, :binary]),
-         :ok <- write_and_close(io, temp_path, content, opts[:mode]),
-         :ok <- File.rename(temp_path, path),
-         :ok <- sync_directory(dir) do
-      :ok
-    else
-      {:error, _reason} = error ->
-        _ = File.rm(temp_path)
-        error
+         {:ok, mode} <- target_mode(path, opts[:mode]),
+         :ok <- replace(temp_path, path, content, mode) do
+      sync_directory(dir)
     end
   end
 
@@ -39,14 +37,65 @@ defmodule Sw4rm.DurableFile do
     end
   end
 
+  defp target_mode(path, nil) do
+    case File.stat(path) do
+      {:ok, stat} -> {:ok, Bitwise.band(stat.mode, 0o7777)}
+      {:error, :enoent} -> {:ok, nil}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp target_mode(_path, mode), do: {:ok, mode}
+
+  # A new file has the default permissions until they are changed, and whoever
+  # opens it before then can read what is written later. A private file is
+  # therefore created in a directory that nobody else can enter.
+  defp replace(temp_path, path, content, mode)
+       when is_integer(mode) and Bitwise.band(mode, 0o077) == 0 do
+    with :ok <- File.mkdir(temp_path) do
+      try do
+        with :ok <- set_mode(temp_path, 0o700) do
+          write_and_rename(Path.join(temp_path, "content"), path, content, mode)
+        end
+      after
+        File.rm_rf(temp_path)
+      end
+    end
+  end
+
+  defp replace(temp_path, path, content, mode),
+    do: write_and_rename(temp_path, path, content, mode)
+
+  defp write_and_rename(temp_path, path, content, mode) do
+    with {:ok, io} <- File.open(temp_path, [:write, :exclusive, :binary]) do
+      try do
+        with :ok <- write_and_close(io, temp_path, content, mode),
+             do: File.rename(temp_path, path)
+      after
+        # Already gone if it was renamed.
+        File.rm(temp_path)
+      end
+    end
+  end
+
   defp write_and_close(io, temp_path, content, mode) do
     result =
-      with :ok <- if(mode, do: File.chmod(temp_path, mode), else: :ok),
+      with :ok <- if(mode, do: set_mode(temp_path, mode), else: :ok),
            :ok <- IO.binwrite(io, content) do
         :file.sync(io)
       end
 
     closed = File.close(io)
     if result == :ok, do: closed, else: result
+  end
+
+  # Some filesystems accept a mode and ignore it.
+  defp set_mode(path, mode) do
+    with :ok <- File.chmod(path, mode),
+         {:ok, stat} <- File.stat(path) do
+      if Bitwise.band(Bitwise.bxor(stat.mode, mode), 0o777) == 0,
+        do: :ok,
+        else: {:error, :mode_not_applied}
+    end
   end
 end

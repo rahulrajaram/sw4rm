@@ -129,10 +129,24 @@ class ReviewerAgent:
         )
 ```
 
-To connect to live SW4RM services, pass a gRPC channel to each client:
+`HandoffClient` and `NegotiationRoomClient` run locally and do not connect to a
+service. To call a live handoff service, use `ProtocolClient` with
+a gRPC channel and the generated messages:
 
 ```python
 import grpc
-channel = grpc.insecure_channel("localhost:50051")
-handoff_client = HandoffClient()  # Local helper; use ProtocolClient for remote handoffs.
+from sw4rm.clients import ProtocolClient
+from sw4rm.protos import handoff_pb2
+
+channel = grpc.insecure_channel("localhost:50051")  # your handoff service
+client = ProtocolClient(channel)
+response = client.call(
+    "/sw4rm.handoff.HandoffService/RequestHandoff",
+    handoff_pb2.HandoffRequest(
+        request_id="handoff-1",
+        from_agent="coordinator",
+        to_agent="deployer",
+        reason="Code approved",
+    ),
+)
 ```

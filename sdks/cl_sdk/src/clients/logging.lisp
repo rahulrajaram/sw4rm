@@ -63,14 +63,13 @@ Example:
 (defmethod log-event ((client logging-client) event)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-log-event event))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.logging.LoggingService/Ingest"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-ingest-response response-bytes)))))
+    (let* ((request-bytes (encode-log-event event))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.logging.LoggingService/Ingest"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-ingest-response response-bytes))))
 
 (defgeneric query-logs (client &key correlation-id agent-id level start-time end-time
                                     tags limit)
@@ -114,21 +113,20 @@ Example:
                                                     (limit 100))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-query-logs-request
-                              :correlation-id correlation-id
-                              :agent-id agent-id
-                              :level level
-                              :start-time start-time
-                              :end-time end-time
-                              :tags tags
-                              :limit limit))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.logging.LoggingService/QueryLogs"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-query-logs-response response-bytes)))))
+    (let* ((request-bytes (encode-query-logs-request
+                            :correlation-id correlation-id
+                            :agent-id agent-id
+                            :level level
+                            :start-time start-time
+                            :end-time end-time
+                            :tags tags
+                            :limit limit))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.logging.LoggingService/QueryLogs"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-query-logs-response response-bytes))))
 
 ;;;; Convenience Logging Methods
 

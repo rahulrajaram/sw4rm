@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-import tempfile
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -64,10 +63,7 @@ class FileBackend:
             raise SecretBackendError("secrets file is corrupted; fix or delete it") from e
 
     def _safe_write(self, data: Dict[str, Dict[str, str]]) -> None:
-        # mkstemp creates the file with mode 0600.
-        fd, temp_path = tempfile.mkstemp(dir=self._path.parent, prefix=".secrets.")
-        os.close(fd)
-        replace_file(Path(temp_path), self._path, json.dumps(data, indent=2))
+        replace_file(self._path, json.dumps(data, indent=2), private=True)
 
     def set(self, scope: Scope, key: SecretKey, value: SecretValue) -> None:
         data = self._load()

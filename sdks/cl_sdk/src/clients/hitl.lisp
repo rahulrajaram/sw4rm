@@ -78,14 +78,13 @@ Example:
 (defmethod escalate ((client hitl-client) invocation)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-hitl-invocation invocation))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.hitl.HitlService/Decide"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-hitl-decision response-bytes)))))
+    (let* ((request-bytes (encode-hitl-invocation invocation))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.hitl.HitlService/Decide"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-hitl-decision response-bytes))))
 
 (defgeneric respond (client decision-id selected-option &optional notes)
   (:documentation "Submit a human decision response.
@@ -113,14 +112,13 @@ Example:
                     &optional (notes ""))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-hitl-response-request decision-id selected-option notes))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.hitl.HitlService/Respond"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-hitl-response-response response-bytes)))))
+    (let* ((request-bytes (encode-hitl-response-request decision-id selected-option notes))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.hitl.HitlService/Respond"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-hitl-response-response response-bytes))))
 
 (defgeneric get-pending (client &optional operator-id)
   (:documentation "Get pending HITL invocations awaiting human decision.
@@ -155,14 +153,13 @@ Example:
 (defmethod get-pending ((client hitl-client) &optional operator-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-hitl-pending-request operator-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.hitl.HitlService/GetPending"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-hitl-pending-response response-bytes)))))
+    (let* ((request-bytes (encode-hitl-pending-request operator-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.hitl.HitlService/GetPending"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-hitl-pending-response response-bytes))))
 
 (defgeneric get-decision-status (client decision-id)
   (:documentation "Get the status of a HITL decision.
@@ -195,11 +192,10 @@ Example:
 (defmethod get-decision-status ((client hitl-client) decision-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-hitl-decision-status-request decision-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.hitl.HitlService/GetDecisionStatus"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-hitl-decision-status-response response-bytes)))))
+    (let* ((request-bytes (encode-hitl-decision-status-request decision-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.hitl.HitlService/GetDecisionStatus"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-hitl-decision-status-response response-bytes))))

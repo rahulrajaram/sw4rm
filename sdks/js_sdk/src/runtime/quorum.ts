@@ -2,12 +2,20 @@
 
 export class MinimumVotes {
   readonly kind = 'minimum_votes' as const;
-  constructor(readonly n: number) {}
+  constructor(readonly n: number) {
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new RangeError('minimum votes must be an integer of at least 0');
+    }
+  }
 }
 
 export class MinimumFraction {
   readonly kind = 'minimum_fraction' as const;
-  constructor(readonly fraction: number) {}
+  constructor(readonly fraction: number) {
+    if (!Number.isFinite(fraction) || fraction < 0) {
+      throw new RangeError('minimum fraction must be a finite number of at least 0');
+    }
+  }
 }
 
 export class RequireAll {
@@ -34,16 +42,18 @@ export class DecidedWithAvailable {
   readonly kind = 'decided_with_available' as const;
 }
 
-export type QuorumFailureAction =
-  | 'fail_closed'
-  | 'fail_with_abstain'
-  | 'fail_with_available';
+const FAILURE_ACTIONS = ['fail_closed', 'fail_with_abstain', 'fail_with_available'] as const;
+export type QuorumFailureAction = (typeof FAILURE_ACTIONS)[number];
 
 export class QuorumPolicy {
   constructor(
     readonly rule: QuorumRule,
     readonly onFailure: QuorumFailureAction,
-  ) {}
+  ) {
+    if (!FAILURE_ACTIONS.includes(onFailure)) {
+      throw new TypeError(`Unknown quorum failure action: ${String(onFailure)}`);
+    }
+  }
 }
 
 export interface QuorumOutcome<Vote> {
@@ -80,16 +90,19 @@ export function defaultPolicy(): QuorumPolicy {
   return new QuorumPolicy(new MinimumFraction(0.5), 'fail_closed');
 }
 
-/** Evaluate distinct requested critics without mutating votes or policy. */
+/**
+ * Evaluate the votes without mutating them or the policy. Each requested critic
+ * counts once, even if the roster or the votes repeat it.
+ */
 export function evaluateQuorum<Vote extends QuorumVote>(
   votes: readonly Vote[],
   requestedCritics: readonly string[],
   policy: QuorumPolicy,
 ): QuorumOutcome<Vote> {
   const votedIds = new Set(votes.map(criticId));
-  const requestedIds = new Set(requestedCritics);
-  const received = [...votedIds].filter((id) => requestedIds.has(id)).length;
-  const expected = requestedCritics.length;
+  const roster = [...new Set(requestedCritics)];
+  const received = roster.filter((id) => votedIds.has(id)).length;
+  const expected = roster.length;
   const required = threshold(policy.rule, expected);
   const allVotes = [...votes];
   if (received >= required) {
@@ -107,7 +120,7 @@ export function evaluateQuorum<Vote extends QuorumVote>(
     };
   }
   if (policy.onFailure === 'fail_with_abstain') {
-    const injectedVotes = requestedCritics
+    const injectedVotes = roster
       .filter((critic) => !votedIds.has(critic))
       .map((critic) => ({
         critic_id: critic,

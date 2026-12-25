@@ -43,7 +43,7 @@ def test_s3_save_is_durable_atomic(tmp_path: Path) -> None:
     buf.flush()
     path = tmp_path / "activity.json"
     assert path.exists()
-    assert not (tmp_path / "activity.tmp").exists()
+    assert [file.name for file in tmp_path.iterdir()] == ["activity.json"]
     data = json.loads(path.read_text())
     assert data["version"] == "1.0"
     assert "m1" in data["records"]

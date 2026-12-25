@@ -127,7 +127,7 @@ The SDK provides clients for all SW4RM protocol services:
 envelopes. Consumers participating in the router's at-least-once contract
 should use `stream_incoming_with_seq`, process the returned envelope, then
 call `ack_delivery(agent_id, seq, message_id, false)`. Use
-`ack_permanent_failure` when a message cannot be processed; an acknowledgement
+`ack_permanent_failure` only when a message can never be processed; an acknowledgement
 whose `recorded` field is false refers to a row that was already acknowledged
 or expired.
 
@@ -146,8 +146,8 @@ Configure service endpoints via the `Endpoints` struct:
 use sw4rm_sdk::*;
 
 let endpoints = Endpoints {
-    registry: "http://localhost:50051".to_string(),
-    router: "http://localhost:50052".to_string(),
+    registry: "http://localhost:50052".to_string(),
+    router: "http://localhost:50051".to_string(),
     // ... other services
     ..Default::default()
 };

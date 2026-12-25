@@ -216,13 +216,6 @@ was rejected before anything reached the network."))
   "True if the runtime provides the current channel constructor."
   (not (null (ignore-errors (cffi:foreign-symbol-pointer "grpc_channel_create")))))
 
-(defun grpc-channel-create-secure-fn ()
-  "Return a compatibility wrapper around the current channel constructor."
-  (when (grpc-channel-create-supported-p)
-    (lambda (credentials target args reserved)
-      (declare (ignore reserved))
-      (%grpc-channel-create target credentials args))))
-
 (defun grpc-channel-tls-root-certs (tls)
   "Normalize TLS input into PEM text suitable for grpc_ssl_credentials_create.
 
@@ -257,8 +250,12 @@ string, returning CHANNEL and CREDENTIALS as two values.
   (ensure-grpc-available)
   (unless (= (cffi:foreign-type-size :pointer) 8)
     (error "The native gRPC bindings currently require a 64-bit platform."))
+  (unless (grpc-channel-create-supported-p)
+    (error "The loaded libgrpc has no grpc_channel_create. Install grpc >= 1.50."))
   (if (not tls)
       (let ((credentials (%grpc-insecure-credentials-create)))
+        (when (cffi:null-pointer-p credentials)
+          (error "Insecure channel creation failed: credentials creation returned NULL"))
         (unwind-protect
              (let ((channel (%grpc-channel-create target credentials (cffi:null-pointer))))
                (if (cffi:null-pointer-p channel)
@@ -266,16 +263,12 @@ string, returning CHANNEL and CREDENTIALS as two values.
                    (values channel nil)))
           (%grpc-channel-credentials-release credentials)))
       (let ((root-certs (grpc-channel-tls-root-certs tls))
-            (creator (grpc-channel-create-secure-fn))
             (credentials nil))
-        (unless creator
-          (error "TLS channel support is unavailable: grpc_channel_create was not found."))
         (setf credentials (%grpc-ssl-credentials-create root-certs (cffi:null-pointer)
                                                        (cffi:null-pointer)))
         (when (or (null credentials) (cffi:null-pointer-p credentials))
           (error "TLS channel creation failed: credentials creation returned NULL"))
-        (let ((channel (funcall creator credentials target (cffi:null-pointer)
-                               (cffi:null-pointer))))
+        (let ((channel (%grpc-channel-create target credentials (cffi:null-pointer))))
           (if (or (null channel) (cffi:null-pointer-p channel))
               (progn
                 (%grpc-channel-credentials-release credentials)

@@ -56,14 +56,13 @@ Example:
 (defmethod send-envelope ((client router-client) envelope)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-send-message-request envelope))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.router.RouterService/SendMessage"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-send-message-response response-bytes)))))
+    (let* ((request-bytes (encode-send-message-request envelope))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.router.RouterService/SendMessage"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-send-message-response response-bytes))))
 
 (defgeneric open-stream (client agent-id handler-fn)
   (:documentation "Open a server-streaming connection for message delivery.
@@ -76,7 +75,7 @@ Args:
   client: The router-client instance.
   agent-id: Unique identifier of the agent opening the stream.
   handler-fn: Function called for each incoming message. Takes one argument:
-              the envelope plist.
+              the envelope plist, or NIL once when the stream ends normally.
 
 Returns:
   Stream handle (implementation-specific) that can be used to close the stream.
@@ -86,7 +85,8 @@ Signals:
 
 Example:
   (defun handle-incoming (envelope)
-    (format t \"Received: ~A~%\" (getf envelope :message-type)))
+    (when envelope
+      (format t \"Received: ~A~%\" (getf envelope :message-type))))
 
   (let ((stream (open-stream client \"agent-1\" #'handle-incoming)))
     ;; Stream is now active, handler-fn will be called for incoming messages
@@ -130,16 +130,15 @@ channel deliberately signals UNIMPLEMENTED when libgrpc is unavailable."))
                          &key (message-id "") (permanent-failure nil))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let ((request-bytes
-              (encode-delivery-ack-request agent-id seq
-                                           :message-id message-id
-                                           :permanent-failure permanent-failure)))
-        (decode-delivery-ack-response
-         (grpc-unary-call (client-channel client)
-                          "/sw4rm.router.RouterService/AckDelivery"
-                          request-bytes
-                          :deadline-ms (client-timeout-ms client)))))))
+    (let ((request-bytes
+            (encode-delivery-ack-request agent-id seq
+                                         :message-id message-id
+                                         :permanent-failure permanent-failure)))
+      (decode-delivery-ack-response
+       (grpc-unary-call (client-channel client)
+                        "/sw4rm.router.RouterService/AckDelivery"
+                        request-bytes
+                        :deadline-ms (client-timeout-ms client))))))
 
 (defgeneric route-info (client agent-id)
   (:documentation "Get routing information and diagnostics for an agent.
@@ -171,11 +170,10 @@ Example:
 (defmethod route-info ((client router-client) agent-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      ;; Stub: In real implementation, this would call gRPC RouterService.RouteInfo
-      (error 'rpc-error
-             :message "RouteInfo not implemented - requires gRPC integration"
-             :status-code "UNIMPLEMENTED" :details "Stub implementation"))))
+    ;; Stub: In real implementation, this would call gRPC RouterService.RouteInfo
+    (error 'rpc-error
+           :message "RouteInfo not implemented - requires gRPC integration"
+           :status-code "UNIMPLEMENTED" :details "Stub implementation")))
 
 ;;;; Streaming Utilities
 

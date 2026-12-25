@@ -65,6 +65,9 @@ class ACKLifecycleManager:
         ``received_update`` marks the envelope as our ACK for a received message
         and holds the update for that message's own record. Such an ACK is sent
         even if the buffer has no room to track it.
+
+        A router failure is reported in the result. A failure to save activity
+        raises: the records keep the router's answer and the next save retries.
         """
         message_id = envelope.get("message_id", "")
         activity_record = None
@@ -77,50 +80,38 @@ class ACKLifecycleManager:
                     raise
                 logger.warning("Sending ACK %s untracked: %s", message_id, e)
 
-            # Send to router
             response = self.router.send_message(envelope)
-
-            # Process router response
+        except Exception as e:
+            sent = False
+            accepted = False
+            reason = str(e)
+            stage, error_code = C.FAILED, self.error_mapper.map_exception(e)
+        else:
+            sent = True
             accepted = getattr(response, 'accepted', False)
             reason = getattr(response, 'reason', '')
+            stage = C.FULFILLED if accepted else C.REJECTED
+            error_code = C.ERROR_CODE_UNSPECIFIED if accepted else C.VALIDATION_ERROR
 
-            # Generate automatic ACK based on router response
-            if self.auto_ack and activity_record:
-                ack_stage = C.FULFILLED if accepted else C.REJECTED
-                error_code = C.ERROR_CODE_UNSPECIFIED if accepted else C.VALIDATION_ERROR
-                self._ack_record(activity_record, ack_stage, error_code, reason)
+        # Without auto_ack the caller finishes the records of its own messages.
+        # Nobody acknowledges our ACKs, so the router's answer finishes those.
+        record_outcome = activity_record is not None and (
+            self.auto_ack or received_update is not None or not sent
+        )
+        if record_outcome:
+            self._ack_record(activity_record, stage, error_code, reason)
+        if received_update is not None:
+            self._update_received(received_update, accepted, reason)
+        if record_outcome or received_update is not None:
+            self.buffer.flush()
 
-            if received_update is not None:
-                self._update_received(received_update, accepted, reason)
-            if self.auto_ack or received_update is not None:
-                self.buffer.flush()
-
-            return SendResult(
-                success=True,
-                message_id=message_id,
-                accepted=accepted,
-                reason=reason,
-                activity_record=activity_record
-            )
-
-        except Exception as e:
-            # Handle send failure using configurable error mapper
-            error_code = self.error_mapper.map_exception(e)
-
-            if activity_record:
-                self._ack_record(activity_record, C.FAILED, error_code, str(e))
-            if received_update is not None:
-                self._update_received(received_update, False, str(e))
-            if activity_record or received_update is not None:
-                self.buffer.flush()
-
-            return SendResult(
-                success=False,
-                message_id=message_id,
-                accepted=False,
-                reason=str(e),
-                activity_record=activity_record
-            )
+        return SendResult(
+            success=sent,
+            message_id=message_id,
+            accepted=accepted,
+            reason=reason,
+            activity_record=activity_record,
+        )
 
     def _ack_record(
         self, record: PersistentActivityRecord, stage: int, error_code: int, note: str
@@ -148,28 +139,26 @@ class ACKLifecycleManager:
         self.buffer.ack(update)
 
     def process_incoming_ack(self, envelope: Dict[str, Any]) -> Optional[PersistentActivityRecord]:
-        """Process an incoming ACK message and update activity records."""
-        try:
-            # Parse ACK from envelope payload
-            if envelope.get("message_type") != C.ACKNOWLEDGEMENT:
-                return None
+        """Process an incoming ACK message and update activity records.
 
-            payload = envelope.get("payload", b"")
-            if isinstance(payload, bytes):
-                ack_data = json.loads(payload.decode('utf-8'))
-            else:
-                ack_data = payload
-
-            # Update activity buffer
-            updated_record = self.buffer.ack(ack_data)
-            if updated_record:
-                self.buffer.flush()
-            
-            return updated_record
-
-        except (json.JSONDecodeError, KeyError) as e:
-            print(f"[ACK] Failed to process incoming ACK: {e}")
+        Returns None if the envelope is not an ACK or the message it names is
+        not tracked. Raises ValueError if the ACK cannot be read.
+        """
+        if envelope.get("message_type") != C.ACKNOWLEDGEMENT:
             return None
+
+        payload = envelope.get("payload", b"")
+        try:
+            ack_data = json.loads(payload) if isinstance(payload, bytes) else payload
+            if not ack_data["ack_for_message_id"]:
+                raise ValueError("ack_for_message_id is empty")
+            updated_record = self.buffer.ack(ack_data)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            raise ValueError(f"unusable ACK payload: {e!r}") from e
+
+        if updated_record:
+            self.buffer.flush()
+        return updated_record
 
     def send_ack(self, ack_for_message_id: str, stage: int, error_code: int = C.ERROR_CODE_UNSPECIFIED, note: str = "") -> SendResult:
         """Send an ACK message for a received message.
@@ -272,7 +261,11 @@ class MessageProcessor:
         self._default_handler = handler
 
     def process_message(self, envelope: Dict[str, Any]) -> SendResult:
-        """Process an incoming message with automatic ACK handling."""
+        """Process an incoming message with automatic ACK handling.
+
+        A handler error is answered with a FAILED ACK. A failure to save
+        activity raises instead, because it says nothing about the message.
+        """
         message_type = envelope.get("message_type", C.MESSAGE_TYPE_UNSPECIFIED)
         message_id = envelope.get("message_id", "")
 
@@ -281,33 +274,25 @@ class MessageProcessor:
         if message_type == C.ACKNOWLEDGEMENT:
             try:
                 self.ack_manager.process_incoming_ack(envelope)
-            except Exception as e:
+            except ValueError as e:
                 logger.warning("Ignoring unusable ACK %s: %s", message_id, e)
                 return SendResult(success=False, message_id=message_id, accepted=False, reason=str(e))
             return SendResult(success=True, message_id=message_id, accepted=True, reason="ACK processed")
 
+        # Send RECEIVED ACK immediately, and READ ACK before processing
+        self.ack_manager.auto_ack_received(envelope)
+        self.ack_manager.auto_ack_read(message_id)
+
+        handler = self._message_handlers.get(message_type, self._default_handler)
+        if handler is None:
+            return self.ack_manager.auto_ack_rejected(
+                message_id,
+                f"No handler for message type {message_type}",
+                C.UNSUPPORTED_MESSAGE_TYPE,
+            )
         try:
-            # Send RECEIVED ACK immediately
-            self.ack_manager.auto_ack_received(envelope)
-
-            # Send READ ACK before processing
-            self.ack_manager.auto_ack_read(message_id)
-
-            # Find and execute handler
-            handler = self._message_handlers.get(message_type, self._default_handler)
-            
-            if handler:
-                result = handler(envelope)
-                # Send FULFILLED ACK on successful processing
-                return self.ack_manager.auto_ack_fulfilled(message_id, f"Processed by {handler.__name__}")
-            else:
-                # No handler available - reject
-                return self.ack_manager.auto_ack_rejected(
-                    message_id, 
-                    f"No handler for message type {message_type}",
-                    C.UNSUPPORTED_MESSAGE_TYPE
-                )
-
+            handler(envelope)
         except Exception as e:
-            # Send FAILED ACK on processing error
             return self.ack_manager.auto_ack_failed(message_id, e)
+        name = getattr(handler, "__name__", type(handler).__name__)
+        return self.ack_manager.auto_ack_fulfilled(message_id, f"Processed by {name}")

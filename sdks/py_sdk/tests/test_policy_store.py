@@ -374,23 +374,6 @@ class TestJSONFilePolicyStore:
             sanitized_file = Path(tmpdir) / "org_team_policy.json"
             assert sanitized_file.exists()
 
-    def test_malformed_json_handling(self):
-        """Test that malformed JSON files are skipped during list operations."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = JSONFilePolicyStore(tmpdir)
-
-            # Create a valid policy
-            store.save_policy(EffectivePolicy(policy_id="valid_policy"))
-
-            # Create a malformed JSON file
-            malformed_file = Path(tmpdir) / "malformed.json"
-            with open(malformed_file, "w") as f:
-                f.write("{ this is not valid json")
-
-            # list_policies should skip the malformed file
-            policies = store.list_policies()
-            assert policies == ["valid_policy"]
-
     def test_complex_policy_roundtrip(self):
         """Test that complex policies survive save/load roundtrip."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -487,3 +470,22 @@ class TestPolicyStoreComparison:
             assert len(history) == 3, f"Failed for {store_type}"
             assert history[0].negotiation.max_rounds == 5, f"Failed for {store_type}"
             assert history[2].negotiation.max_rounds == 15, f"Failed for {store_type}"
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [b"", b'{"policy_id": "p", "vers', b"{}", b"[]", b'{"policy_id": "p", "versions": [1]}', b"\xff"],
+)
+def test_damaged_policy_file_is_reported_and_left_alone(tmp_path, damaged):
+    store = JSONFilePolicyStore(tmp_path)
+    path = tmp_path / "p.json"
+    path.write_bytes(damaged)
+    for use in (
+        lambda: store.save_policy(EffectivePolicy(policy_id="p")),
+        lambda: store.get_policy("p"),
+        lambda: store.get_policy_history("p"),
+        store.list_policies,
+    ):
+        with pytest.raises(ValueError, match="p.json"):
+            use()
+    assert path.read_bytes() == damaged

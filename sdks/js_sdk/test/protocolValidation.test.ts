@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import fs from 'node:fs';
@@ -36,57 +36,59 @@ const contract: { messages: Record<string, unknown[]> } = JSON.parse(
   zlib.gunzipSync(fs.readFileSync(path.join(root, 'tests/conformance_vectors/wire_vectors.json.gz'))).toString('utf8'));
 
 describe('ProtocolClient prototype-reserved map keys', () => {
-  const client = new ProtocolClient({ address: '127.0.0.1:59999' });
-  const startWorkflow = '/sw4rm.workflow.WorkflowService/StartWorkflow' as Parameters<
-    ProtocolClient['call']>[0];
+  const startWorkflow = '/sw4rm.workflow.WorkflowService/StartWorkflow' as const;
+  let server: grpc.Server;
+  let client: ProtocolClient;
+  let received: any;
 
-  it('accepts an own __proto__ map key and round-trips it byte-exactly', () => {
-    // JSON.parse creates __proto__ as an own enumerable property; object
-    // literals would set the prototype instead.
+  beforeAll(async () => {
+    const protos = path.join(root, 'protos');
+    const service = protoLoader.loadSync(path.join(protos, 'workflow.proto'), {
+      includeDirs: [protos], keepCase: true,
+    })['sw4rm.workflow.WorkflowService'] as grpc.ServiceDefinition;
+    server = new grpc.Server();
+    server.addService(service, {
+      StartWorkflow(call: any, done: any) {
+        received = call.request;
+        done(null, { success: true });
+      },
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      server.bindAsync('127.0.0.1:0', grpc.ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound));
+    });
+    client = new ProtocolClient({ address: `127.0.0.1:${port}`, deadlineMs: 5000 });
+  });
+  afterAll(() => {
+    client?.close();
+    server?.forceShutdown();
+  });
+
+  // JSON.parse creates __proto__ as an own property; an object literal would
+  // set the prototype instead.
+  it.each([
+    '{"__proto__":"polluted","normal":"kept"}',
+    '{"normal":"value","constructor":"stored","toString":"stored","":"empty key"}',
+  ])('sends the map %s to the server unchanged', async (metadata) => {
+    await client.call(startWorkflow, { workflow_id: 'wf-1', metadata: JSON.parse(metadata) });
+    expect(Object.entries(received.metadata).sort()).toEqual(Object.entries(JSON.parse(metadata)).sort());
+  });
+
+  it('round-trips an own __proto__ map key byte-exactly', () => {
     const request = JSON.parse(
       '{"workflow_id":"wf-1","metadata":{"__proto__":"polluted","normal":"kept"}}',
     );
-    // Validation no longer rejects prototype-reserved map keys (D1):
-    // dispatch is attempted (and fails on the dead endpoint), but never with
-    // a __proto__ TypeError.  Use the codec probe to prove byte-exactness.
     const type = 'sw4rm.workflow.StartWorkflowRequest';
     const index = Object.keys(contract.messages).indexOf(type);
     const probe = probes[`Message${index}`];
     const wire = probe.requestSerialize(request as grpc.protobuf.Message);
     const decoded = probe.requestDeserialize(wire) as Record<string, any>;
-    expect(Object.keys(decoded.metadata).sort()).toEqual(['__proto__', 'normal']);
-    expect(decoded.metadata.normal).toBe('kept');
-    // The __proto__ entry is a real own property carrying the value.
-    expect(decoded.metadata.__proto__).toBe('polluted');
-    // Byte-exact: re-serializing the round-tripped message reproduces the bytes.
     expect(Buffer.from(probe.requestSerialize(decoded))).toEqual(Buffer.from(wire));
-    // The client stays usable for subsequent validation checks.
-    client.close();
   });
 
   it('rejects a __proto__ message field name the same way', () => {
     const request = JSON.parse('{"workflow_id":"wf-1","__proto__":"x"}');
     expect(() => client.call(startWorkflow, request)).toThrow(TypeError);
     expect(() => client.call(startWorkflow, request)).toThrow(/__proto__/);
-  });
-
-  it('round-trips normal map keys exactly, including Object.prototype names', () => {
-    const type = 'sw4rm.workflow.StartWorkflowRequest';
-    const index = Object.keys(contract.messages).indexOf(type);
-    const probe = probes[`Message${index}`];
-    const request = {
-      workflow_id: 'wf-1',
-      metadata: {
-        normal: 'value',
-        constructor: 'shadows-but-stores',
-        toString: 'also-stores',
-        '': 'empty-key-is-legal',
-      },
-    };
-    const wire = probe.requestSerialize(request as grpc.protobuf.Message);
-    const decoded = probe.requestDeserialize(wire) as Record<string, any>;
-    expect(Object.keys(decoded.metadata).sort())
-      .toEqual(['', 'constructor', 'normal', 'toString']);
-    expect(decoded.metadata).toEqual(request.metadata);
   });
 });

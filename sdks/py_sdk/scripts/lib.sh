@@ -29,9 +29,23 @@ check_port_free() {
   fi
 }
 
+# Succeed if process $1 is running and its command line matches one of the
+# patterns that follow. A stale pidfile can name a PID that now belongs to
+# something else.
+pid_matches() {
+  local pid="$1" command pattern
+  shift
+  command="$(ps -ww -p "$pid" -o args= 2>/dev/null)" || return 1
+  for pattern in "$@"; do
+    [[ "$command" =~ $pattern ]] && return 0
+  done
+  return 1
+}
+
 # Kill local service processes: first via the given PIDFILES (TERM, then KILL
 # if still alive), then via pattern-matched process kills for stale or missing
-# pidfiles. Arguments before `--` are pidfiles; arguments after are `pkill -f`
+# pidfiles. A PID from a pidfile is signalled only while its command line matches
+# one of the patterns. Arguments before `--` are pidfiles; arguments after are `pkill -f`
 # patterns. Never fails the caller under `set -e` when no process matches.
 kill_from_pidfiles_then_patterns() {
   local -a pidfiles=() patterns=()
@@ -50,14 +64,16 @@ kill_from_pidfiles_then_patterns() {
   for pidfile in "${pidfiles[@]}"; do
     if [[ -f "$pidfile" ]]; then
       pid="$(cat "$pidfile" 2>/dev/null)"
-      if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      if [[ "$pid" =~ ^[0-9]+$ ]] && pid_matches "$pid" "${patterns[@]}"; then
         kill "$pid" 2>/dev/null || true
         for _attempt in 1 2 3 4 5 6 7 8 9 10; do
-          kill -0 "$pid" 2>/dev/null || break
+          pid_matches "$pid" "${patterns[@]}" || break
           sleep 0.2
         done
-        # Still alive after the TERM grace window: force kill.
-        kill -9 "$pid" 2>/dev/null || true
+        # Still our service after the TERM grace window: force kill.
+        if pid_matches "$pid" "${patterns[@]}"; then
+          kill -9 "$pid" 2>/dev/null || true
+        fi
       fi
       rm -f "$pidfile"
     fi

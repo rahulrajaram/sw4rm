@@ -3,6 +3,7 @@ use crate::proto::sw4rm::registry::registry_service_client::RegistryServiceClien
 use crate::proto::sw4rm::registry::{
     AgentDescriptor as ProtoAgentDescriptor, DeregisterAgentRequest, DeregisterAgentResponse,
     HeartbeatRequest, HeartbeatResponse, RegisterAgentRequest, RegisterAgentResponse,
+    RegistrationType,
 };
 use crate::types::AgentDescriptor;
 use crate::{Error, Result};
@@ -63,7 +64,7 @@ impl RegistryClient {
             modalities_supported: agent.modalities_supported.clone(),
             reasoning_connectors: agent.reasoning_connectors.clone(),
             public_key: agent.public_key.clone(),
-            registration_type: 0,
+            registration_type: RegistrationType::StandardAgent as i32,
             max_concurrent_delegations: 0,
         };
 
@@ -214,7 +215,7 @@ mod tests {
             modalities_supported: vec!["application/json".to_string()],
             reasoning_connectors: Vec::new(),
             public_key: Vec::new(),
-            registration_type: 0,
+            registration_type: RegistrationType::StandardAgent as i32,
             max_concurrent_delegations: 0,
         };
 

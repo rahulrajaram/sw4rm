@@ -48,6 +48,24 @@ _FIELDS = (
     ("hlc_timestamp", str),
     ("ttl_ms", int),
 )
+# Received envelopes may carry the MessageType name instead of its number.
+_MESSAGE_TYPES = {
+    name: getattr(C, name)
+    for name in (
+        "MESSAGE_TYPE_UNSPECIFIED",
+        "CONTROL",
+        "DATA",
+        "HEARTBEAT",
+        "NOTIFICATION",
+        "ACKNOWLEDGEMENT",
+        "HITL_INVOCATION",
+        "WORKTREE_CONTROL",
+        "NEGOTIATION",
+        "TOOL_CALL",
+        "TOOL_RESULT",
+        "TOOL_ERROR",
+    )
+}
 _KNOWN = {name for name, _ in _FIELDS} | {"timestamp", "payload"}
 _NOT_COVERED = {"state", "audit_proof", "audit_policy_id", "effective_policy_id"}
 
@@ -78,7 +96,9 @@ def _envelope_digest(envelope: Any) -> bytes:
     for name, kind in _FIELDS:
         value = get(name)
         if name == "message_type" and isinstance(value, str) and not value.isdigit():
-            value = getattr(C, value)
+            if value not in _MESSAGE_TYPES:
+                raise ValueError(f"unknown message type {value!r}")
+            value = _MESSAGE_TYPES[value]
         parts.append(str(int(value or 0)) if kind is int else (value or ""))
     if timestamp is None:
         parts += ["", ""]
@@ -101,10 +121,18 @@ def compute_envelope_hash(envelope: Any) -> str:
         Hex-encoded SHA-256 hash
 
     Raises:
-        ValueError: If the dict has a field that is not part of an envelope,
-            because leaving it out silently would give false assurance
+        ValueError: If the message type name is unknown, or the dict has a field
+            that is not part of an envelope, because leaving it out silently
+            would give false assurance
     """
     return _envelope_digest(envelope).hex()
+
+
+def _require_key(key: bytes) -> bytes:
+    """Refuse a missing key, which would otherwise mean an unkeyed proof."""
+    if not key:
+        raise ValueError("a keyed audit proof needs a key that is not empty")
+    return key
 
 
 def _proof_data(envelope: Any, proof: AuditProof, key: Optional[bytes]) -> bytes:
@@ -118,8 +146,6 @@ def _proof_data(envelope: Any, proof: AuditProof, key: Optional[bytes]) -> bytes
     )
     if key is None:
         return hashlib.sha256(message).digest()
-    if not key:
-        raise ValueError("an audit proof key must not be empty")
     return hmac.new(key, message, hashlib.sha256).digest()
 
 
@@ -156,7 +182,7 @@ def create_keyed_proof(
     Every holder can, so a shared key does not show which of them did. Use a
     random key of at least 32 bytes.
     """
-    return _create(envelope, actor_id, action, key)
+    return _create(envelope, actor_id, action, _require_key(key))
 
 
 def verify_audit_proof(envelope: Any, proof: AuditProof) -> bool:
@@ -175,6 +201,7 @@ def verify_keyed_proof(envelope: Any, proof: AuditProof, *, key: bytes) -> bool:
 
     A simple proof is rejected, so nobody can swap one in for a keyed proof.
     """
+    key = _require_key(key)
     return proof.proof_type == HMAC_SHA256 and hmac.compare_digest(
         proof.proof_data, _proof_data(envelope, proof, key)
     )

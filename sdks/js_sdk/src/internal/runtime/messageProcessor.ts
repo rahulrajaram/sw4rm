@@ -19,7 +19,8 @@ export enum MessageType {
 
 export interface EnvelopeLike {
   message_id: string;
-  message_type: MessageType;
+  /** The number, or the name that a received envelope carries, e.g. 'DATA'. */
+  message_type: MessageType | string;
   correlation_id: string;
   payload?: Uint8Array;
 }
@@ -46,7 +47,10 @@ export class MessageProcessor {
   async process(env: EnvelopeLike) {
     try {
       this.ack.mark(env.message_id, AckStage.RECEIVED);
-      const handler = this.handlers.get(env.message_type) ?? this.defaultHandler;
+      const type = typeof env.message_type === 'string'
+        ? MessageType[env.message_type as keyof typeof MessageType]
+        : env.message_type;
+      const handler = this.handlers.get(type) ?? this.defaultHandler;
       if (!handler) return; // silently drop if no handler configured
       await handler(env);
       this.ack.mark(env.message_id, AckStage.FULFILLED);

@@ -15,7 +15,10 @@ from sw4rm.exceptions import SW4RMError
 
 
 class ActivityBufferLoadError(SW4RMError):
-    """Raised when activity-buffer persistence exists but cannot be loaded.
+    """Raised when saved activity is damaged or malformed.
+
+    Problems reaching it, such as missing permissions or a locked database,
+    keep their own exception, because the saved records may still be good.
 
     A corrupted persistence file previously failed silently and reset the
     buffer to empty, erasing the recovery story. Callers now decide the
@@ -23,8 +26,22 @@ class ActivityBufferLoadError(SW4RMError):
     """
 
 
+def _file_state(stat: os.stat_result) -> tuple[int, ...]:
+    """Values that change when a file is replaced or edited."""
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
 _BYTE_FIELDS = ("payload", "audit_proof")
 _BYTE_FIELDS_MARKER = "_bytes_fields"
+
+
+_RECORD_TYPES = {
+    "direction": str,
+    "ts_ms": int,
+    "ack_stage": int,
+    "error_code": int,
+    "ack_note": str,
+}
 
 
 def _encode_envelope(envelope: Any) -> Any:
@@ -100,6 +117,10 @@ def _decode_record(record: Any) -> Dict[str, Any]:
         raise ValueError(f"record {record.get('message_id')!r} is missing required fields")
     if not isinstance(record["message_id"], str):
         raise ValueError("record message_id must be a string")
+    for name, kind in _RECORD_TYPES.items():
+        value = record.get(name, kind())
+        if not isinstance(value, kind) or isinstance(value, bool):
+            raise ValueError(f"record field {name!r} must be {kind.__name__}")
     return {**record, "envelope": _decode_envelope(record["envelope"])}
 
 
@@ -136,6 +157,9 @@ def _validated_snapshot(data: Any) -> tuple[Dict[str, Dict[str, Any]], List[str]
 class PersistenceBackend(Protocol):
     """Interface for activity buffer persistence backends.
 
+    ``load_records`` raises ``ActivityBufferLoadError`` if what is stored is
+    damaged. ``save_records`` must then still work, and replace it.
+
     A backend can also define
     ``save_changes(changed: List[Dict[str, Any]], removed: List[str]) -> bool``
     to store only what changed since the last save. ``removed`` applies first.
@@ -169,6 +193,7 @@ class JSONFilePersistence:
     def __init__(self, file_path: str = "sw4rm_activity.json"):
         self.file_path = Path(file_path)
         self._journal = ActivityJournal(Path(f"{self.file_path}.journal"))
+        self._snapshot: Optional[tuple[int, ...]] = None  # the file the log extends
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
         """Save records to JSON file with fsync-durable atomic write."""
@@ -183,7 +208,8 @@ class JSONFilePersistence:
         text = json.dumps(data, indent=2)
 
         self._journal.stop()
-        replace_file(self.file_path.with_suffix('.tmp'), self.file_path, text)
+        replace_file(self.file_path, text)
+        self._snapshot = _file_state(self.file_path.stat())
         self._journal.clear()
         self._journal.start(generation, len(text))
 
@@ -192,7 +218,10 @@ class JSONFilePersistence:
         put = [_encode_record(record) for record in changed]
         for record in put:
             _decode_record(record)
-        if not self.file_path.exists():
+        try:
+            if _file_state(self.file_path.stat()) != self._snapshot:
+                return False  # Loading would ignore a log that extends another file.
+        except FileNotFoundError:
             return False
         return self._journal.append({"remove": removed, "put": put})
 
@@ -201,13 +230,19 @@ class JSONFilePersistence:
 
         Returns ({}, []) when the file does not exist (fresh start).
         Raises ActivityBufferLoadError on corruption — callers decide the
-        failure policy; silent reset hides data loss.
+        failure policy; silent reset hides data loss. A file that cannot be
+        read raises its own OSError.
         """
-        if not self.file_path.exists():
+        self._journal.stop()
+        try:
+            with open(self.file_path, "rb") as file:
+                self._snapshot = _file_state(os.fstat(file.fileno()))
+                raw = file.read()
+        except FileNotFoundError:
             return {}, []
 
         try:
-            text = self.file_path.read_text(encoding="utf-8")
+            text = raw.decode("utf-8")
             data = json.loads(text)
             records, order = _validated_snapshot(data)
             ordered = {message_id: records[message_id] for message_id in order}
@@ -218,7 +253,7 @@ class JSONFilePersistence:
                     record = _decode_record(stored)
                     ordered[record["message_id"]] = record
             return ordered, list(ordered)
-        except (ValueError, TypeError, KeyError, OSError) as e:
+        except (ValueError, TypeError, KeyError) as e:
             self._journal.stop()
             raise ActivityBufferLoadError(
                 f"Activity buffer persistence file is corrupted: {self.file_path}: {e}"
@@ -257,11 +292,43 @@ class PersistentActivityRecord:
         return cls(**data)
 
 
+def _rows(encoded: List[Dict[str, Any]]) -> List[tuple]:
+    """Turn encoded records into rows for ``activity_records``."""
+    return [
+        (
+            rec["message_id"],
+            rec.get("ts_ms", 0),
+            rec["direction"],
+            json.dumps(rec["envelope"]),
+            rec.get("ack_stage", 0),
+            rec.get("error_code", 0),
+            rec.get("ack_note", ""),
+        )
+        for rec in encoded
+    ]
+
+
+def _is_damage(exc: BaseException) -> bool:
+    """Whether a database error is about the file's contents.
+
+    Python raises plain DatabaseError for a damaged file, and OperationalError
+    for locks, permissions, disk errors and a table with the wrong columns.
+    """
+    import sqlite3
+
+    return type(exc) is sqlite3.DatabaseError or (
+        isinstance(exc, sqlite3.OperationalError)
+        and ("no such column" in str(exc) or "has no column" in str(exc))
+    )
+
+
 class SQLitePersistence:
     """SQLite-backed persistence for activity buffer.
 
     Stores one row per activity record, preserving insertion order via an
     auto-increment sequence. Saving changes touches only the changed rows.
+    A full save starts a new database file if the current one is damaged, or is
+    not the one the earlier saves went to.
 
     Schema:
       activity_records(
@@ -282,28 +349,43 @@ class SQLitePersistence:
         # so saves share one connection.
         self._writer = None
         self._writer_lock = threading.Lock()
-        self._ensure_db()
+        # The file that holds everything saved so far, or None if none does.
+        self._file: Optional[tuple[int, int]] = None
+        try:
+            self._connect().close()
+            self._file = self._current_file()
+        except Exception as exc:
+            if not _is_damage(exc):  # Loading reports damage.
+                raise
 
     def close(self) -> None:
         """Close the connection that saves use. The next save opens a new one."""
         with self._writer_lock:
-            writer, self._writer = self._writer, None
+            self._close_writer()
+
+    def _close_writer(self) -> None:
+        writer, self._writer = self._writer, None
         if writer is not None:
             writer.close()
 
+    def _current_file(self) -> Optional[tuple[int, int]]:
+        """Identify the file now at ``db_path``, or None if there is none."""
+        try:
+            stat = os.stat(self.db_path)
+        except FileNotFoundError:
+            return None
+        return (stat.st_dev, stat.st_ino)
+
     def _connect(self):
+        """Open the database, creating it if it does not exist."""
         import sqlite3  # Local import to avoid hard dependency where unavailable
         con = sqlite3.connect(self.db_path, check_same_thread=False)
-        # Safer defaults for durability and responsiveness in low-throughput use
-        con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA synchronous=FULL;")
-        con.execute("PRAGMA foreign_keys=ON;")
-        con.execute("PRAGMA busy_timeout=5000;")
-        return con
-
-    def _ensure_db(self) -> None:
-        con = self._connect()
         try:
+            # Safer defaults for durability and responsiveness in low-throughput use
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute("PRAGMA synchronous=FULL;")
+            con.execute("PRAGMA foreign_keys=ON;")
+            con.execute("PRAGMA busy_timeout=5000;")
             con.execute(
                 """
                 CREATE TABLE IF NOT EXISTS activity_records (
@@ -322,103 +404,146 @@ class SQLitePersistence:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_message_id ON activity_records(message_id);"
             )
             con.commit()
-        finally:
+        except BaseException:
             con.close()
+            raise
+        return con
 
     def save_records(self, records: Dict[str, Dict[str, Any]], order: List[str]) -> None:
         """Replace everything stored with ``records``, inserted in ``order``."""
         encoded_records = {mid: _encode_record(record) for mid, record in records.items()}
         _validated_snapshot({"records": encoded_records, "order": order})
-        self._write("DELETE FROM activity_records;", [()], [encoded_records[mid] for mid in order])
+        rows = _rows([encoded_records[mid] for mid in order])
+        with self._writer_lock:
+            if not self._holds_saved_records():
+                self._remove_files()
+            try:
+                self._replace_all(rows)
+            except Exception as exc:
+                if not _is_damage(exc):
+                    raise
+                self._remove_files()
+                self._replace_all(rows)
 
     def save_changes(self, changed: List[Dict[str, Any]], removed: List[str]) -> bool:
-        """Store only the changed and removed rows, in one transaction."""
+        """Store only the changed and removed rows, in one transaction.
+
+        Returns False if a full save is due, because the file is damaged or is
+        not the one that holds the earlier saves.
+        """
         encoded = [_encode_record(record) for record in changed]
         for record in encoded:
             _decode_record(record)
-        self._write(
-            "DELETE FROM activity_records WHERE message_id = ?;",
-            [(message_id,) for message_id in removed],
-            encoded,
-        )
-        return True
-
-    def _write(self, delete: str, delete_rows: List[tuple], encoded: List[Dict[str, Any]]) -> None:
-        """Run ``delete`` for each row, then insert or update ``encoded`` records."""
+        rows = _rows(encoded)
         with self._writer_lock:
-            if self._writer is None:
-                self._writer = self._connect()
-            con = self._writer
-            with con:  # commits, or rolls back if anything below fails
-                cur = con.cursor()
-                cur.execute("BEGIN IMMEDIATE;")
-                cur.executemany(delete, delete_rows)
-                cur.executemany(
-                    """
-                    INSERT INTO activity_records (
-                        message_id, ts_ms, direction, envelope_json,
-                        ack_stage, error_code, ack_note
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(message_id) DO UPDATE SET
-                        ts_ms = excluded.ts_ms,
-                        direction = excluded.direction,
-                        envelope_json = excluded.envelope_json,
-                        ack_stage = excluded.ack_stage,
-                        error_code = excluded.error_code,
-                        ack_note = excluded.ack_note;
-                    """,
-                    [
-                        (
-                            str(rec["message_id"]),
-                            int(rec.get("ts_ms", 0)),
-                            str(rec["direction"]),
-                            json.dumps(rec["envelope"]),
-                            int(rec.get("ack_stage", 0)),
-                            int(rec.get("error_code", 0)),
-                            str(rec.get("ack_note", "")),
-                        )
-                        for rec in encoded
-                    ],
+            if not self._holds_saved_records():
+                return False
+            try:
+                self._write(
+                    "DELETE FROM activity_records WHERE message_id = ?;",
+                    [(message_id,) for message_id in removed],
+                    rows,
                 )
+            except Exception as exc:
+                if not _is_damage(exc):
+                    raise
+                self._file = None
+                return False
+            # The open connection keeps writing to a file that was moved away.
+            return self._holds_saved_records()
+
+    def _holds_saved_records(self) -> bool:
+        """Whether ``db_path`` is still the file the earlier saves went to."""
+        return self._file is not None and self._file == self._current_file()
+
+    def _remove_files(self) -> None:
+        """Delete the database, with the side files that could damage a new one."""
+        self._close_writer()
+        self._file = None
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
+
+    def _replace_all(self, rows: List[tuple]) -> None:
+        if self._writer is None:
+            self._writer = self._connect()
+        target = self._file or self._current_file()
+        self._write("DELETE FROM activity_records;", [()], rows)
+        self._file = target
+        if not self._holds_saved_records():
+            raise OSError(f"{self.db_path} was replaced during a save")
+
+    def _write(self, delete: str, delete_rows: List[tuple], rows: List[tuple]) -> None:
+        """Run ``delete`` for each row, then insert or update ``rows``."""
+        if self._writer is None:
+            self._writer = self._connect()
+        with self._writer as con:  # commits, or rolls back if anything below fails
+            cur = con.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.executemany(delete, delete_rows)
+            cur.executemany(
+                """
+                INSERT INTO activity_records (
+                    message_id, ts_ms, direction, envelope_json,
+                    ack_stage, error_code, ack_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    ts_ms = excluded.ts_ms,
+                    direction = excluded.direction,
+                    envelope_json = excluded.envelope_json,
+                    ack_stage = excluded.ack_stage,
+                    error_code = excluded.error_code,
+                    ack_note = excluded.ack_note;
+                """,
+                rows,
+            )
 
     def load_records(self) -> tuple[Dict[str, Dict[str, Any]], List[str]]:
-        """Load records ordered by insertion sequence."""
-        con = self._connect()
-        try:
-            cur = con.cursor()
-            cur.execute(
-                "SELECT message_id, ts_ms, direction, envelope_json, ack_stage, error_code, ack_note\n                 FROM activity_records ORDER BY seq ASC;"
-            )
-            rows = cur.fetchall()
-        finally:
-            con.close()
+        """Load records ordered by insertion sequence.
 
+        Raises ActivityBufferLoadError if the database or a row is damaged.
+        Other database errors, such as a lock or a missing permission, are
+        raised as they are.
+        """
         records: Dict[str, Dict[str, Any]] = {}
-        order: List[str] = []
-        for (mid, ts_ms, direction, envelope_json, ack_stage, error_code, ack_note) in rows:
+        try:
+            for mid, ts_ms, direction, envelope_json, ack_stage, error_code, ack_note in self._read_rows():
+                records[mid] = _decode_record({
+                    "message_id": mid,
+                    "ts_ms": ts_ms,
+                    "direction": direction,
+                    "envelope": json.loads(envelope_json),
+                    "ack_stage": ack_stage,
+                    "error_code": error_code,
+                    "ack_note": ack_note,
+                })
+        except Exception as exc:
+            if not isinstance(exc, (ValueError, TypeError)) and not _is_damage(exc):
+                raise
+            self._file = None
+            raise ActivityBufferLoadError(
+                f"Activity buffer database is corrupted: {self.db_path}: {exc}"
+            ) from exc
+        return records, list(records)
+
+    def _read_rows(self) -> List[tuple]:
+        with self._writer_lock:
+            con = self._connect()
             try:
-                envelope = _decode_envelope(json.loads(envelope_json))
-            except (ValueError, TypeError) as exc:
-                raise ActivityBufferLoadError(
-                    f"Activity buffer SQLite record {mid!r} is corrupted: {exc}"
-                ) from exc
-            data = {
-                "message_id": mid,
-                "ts_ms": int(ts_ms),
-                "direction": direction,
-                "envelope": envelope,
-                "ack_stage": int(ack_stage),
-                "error_code": int(error_code),
-                "ack_note": ack_note,
-            }
-            records[mid] = data
-            order.append(mid)
-        return records, order
+                if self._current_file() != self._file:
+                    self._close_writer()  # It may have an earlier file open.
+                    self._file = self._current_file()
+                # Text that is not UTF-8 then raises UnicodeDecodeError.
+                con.text_factory = lambda raw: raw.decode("utf-8")
+                return con.execute(
+                    """
+                    SELECT message_id, ts_ms, direction, envelope_json,
+                           ack_stage, error_code, ack_note
+                    FROM activity_records ORDER BY seq ASC;
+                    """
+                ).fetchall()
+            finally:
+                con.close()
 
     def clear(self) -> None:
-        con = self._connect()
-        try:
-            con.execute("DELETE FROM activity_records;")
-            con.commit()
-        finally:
-            con.close()
+        """Remove every record."""
+        self.save_records({}, [])

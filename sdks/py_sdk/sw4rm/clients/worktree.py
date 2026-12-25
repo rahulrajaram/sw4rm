@@ -26,7 +26,7 @@ class WorktreeClient:
 
     Example:
         >>> import grpc
-        >>> channel = grpc.insecure_channel("localhost:50054")
+        >>> channel = grpc.insecure_channel("localhost:50055")
         >>> client = WorktreeClient(channel)
         >>> client.bind("agent-1", "repo-main", "wt-feature")
     """

@@ -13,7 +13,7 @@ This module supports configuration loading from multiple sources:
 - Programmatic configuration
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Optional
 import json
@@ -28,19 +28,24 @@ class Endpoints:
     """Addresses for all SW4RM services.
 
     Router and registry are required for basic operation. Additional services
-    are set to default ports matching the Rust SDK.
+    are set to default ports matching the Rust SDK. Addresses are ``host:port``,
+    ready for a gRPC channel; an ``http://`` prefix is removed.
     """
 
     router_addr: str = field(default_factory=C.get_default_router_addr)
     registry_addr: str = field(default_factory=C.get_default_registry_addr)
-    scheduler_addr: str = "http://localhost:50053"
-    hitl_addr: str = "http://localhost:50054"
-    worktree_addr: str = "http://localhost:50055"
-    tool_addr: str = "http://localhost:50056"
-    connector_addr: str = "http://localhost:50057"
-    negotiation_addr: str = "http://localhost:50058"
-    reasoning_addr: str = "http://localhost:50059"
-    logging_addr: str = "http://localhost:50060"
+    scheduler_addr: str = "localhost:50053"
+    hitl_addr: str = "localhost:50054"
+    worktree_addr: str = "localhost:50055"
+    tool_addr: str = "localhost:50056"
+    connector_addr: str = "localhost:50057"
+    negotiation_addr: str = "localhost:50058"
+    reasoning_addr: str = "localhost:50059"
+    logging_addr: str = "localhost:50060"
+
+    def __post_init__(self) -> None:
+        for item in fields(self):
+            setattr(self, item.name, C.plaintext_target(getattr(self, item.name)))
 
 
 @dataclass
@@ -149,6 +154,10 @@ class SW4RMConfig:
     metrics_sample_rate: float = 1.0
     log_level: str = "INFO"
     feature_flags: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.router_addr = C.plaintext_target(self.router_addr)
+        self.registry_addr = C.plaintext_target(self.registry_addr)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SW4RMConfig":

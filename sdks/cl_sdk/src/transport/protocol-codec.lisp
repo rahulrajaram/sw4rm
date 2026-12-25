@@ -89,8 +89,8 @@
       (:int64 (%protocol-signed raw 64))
       (:uint32 (ldb (byte 32 0) raw))
       (:uint64 raw)
-      (:double (field-double (list (cons 1 raw)) 1))
-      (:float (field-float (list (cons 1 raw)) 1)))))
+      (:double (%u64-to-double-float (%little-endian-integer raw)))
+      (:float (%u32-to-single-float (%little-endian-integer raw))))))
 
 (defun %protocol-last-map-values (entries)
   (loop for (entry . rest) on entries

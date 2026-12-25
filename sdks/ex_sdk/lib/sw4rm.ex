@@ -1,6 +1,6 @@
 defmodule Sw4rm do
   @moduledoc """
-  Elixir SDK for the SW4RM multi-agent coordination protocol (v0.6.0).
+  Elixir SDK for the SW4RM multi-agent coordination protocol.
 
   SW4RM provides infrastructure for orchestrating autonomous coding agents
   across shared repositories. This SDK implements the full protocol including:
@@ -40,7 +40,10 @@ defmodule Sw4rm do
   - `{:ok, _} | {:error, _}` tuples everywhere; exceptions only in `!` variants
   """
 
+  @external_resource Path.expand("../mix.exs", __DIR__)
+  @version Mix.Project.config()[:version]
+
   @doc "Returns the SDK version string."
   @spec version() :: String.t()
-  def version, do: "0.6.0"
+  def version, do: @version
 end

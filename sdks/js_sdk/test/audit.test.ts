@@ -144,6 +144,14 @@ describe('integers', () => {
   });
 });
 
+describe('integer text', () => {
+  it.each(['0x10', ' ', ' 7', '7 ', '1e3', '-', '7n'])('refuses %j', (text) => {
+    expect(() => computeEnvelopeHash({ ...envelope, ttl_ms: text })).toThrow(RangeError);
+    expect(() => computeEnvelopeHash({ ...envelope, timestamp: { seconds: text, nanos: 0 } as any }))
+      .toThrow(RangeError);
+  });
+});
+
 describe('received envelopes', () => {
   // Sends each message back as the server decoded it, through the real clients.
   let server: grpc.Server;

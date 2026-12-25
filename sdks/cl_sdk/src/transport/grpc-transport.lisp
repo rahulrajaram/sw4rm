@@ -54,36 +54,31 @@ Initialises the gRPC library if needed.
 Pass :tls with root-certificate contents, a path string, or T for defaults.
 Construction is ownership-safe: if completion-queue creation or the wrapper
 instance signals, the already-created native channel, credentials, and queue
-are released before the condition propagates."
+are released, and the library initialization is undone, before the condition
+propagates."
   (ensure-grpc-available)
   (grpc-init)
-  (let ((grpc-target (%normalize-grpc-target target))
-        (cq nil)
-        (wrapper nil))
-    (let* ((created (multiple-value-list
-                     (if tls
-                         (grpc-channel-create grpc-target :tls tls)
-                         (grpc-channel-create grpc-target))))
-           (channel (pop created))
-           (credentials (pop created)))
-      (unwind-protect
-           (progn
-             (setf cq (grpc-cq-create))
-             (setf wrapper (make-instance 'grpc-channel
-                                          :raw-channel channel
-                                          :credentials credentials
-                                          :completion-queue cq
-                                          :target target))
-             wrapper)
-        ;; Once WRAPPER exists it owns the native resources; before that, any
-        ;; failure path must release them here.
-        (unless wrapper
-          (when cq
-            (grpc-cq-destroy cq))
-          (when (and channel (not (cffi:null-pointer-p channel)))
-            (grpc-channel-destroy channel))
-          (when (and credentials (not (cffi:null-pointer-p credentials)))
-            (%grpc-channel-credentials-release credentials)))))))
+  (let ((channel nil) (credentials nil) (cq nil) (wrapper nil))
+    (unwind-protect
+         (progn
+           (multiple-value-setq (channel credentials)
+             (grpc-channel-create (%normalize-grpc-target target) :tls tls))
+           (setf cq (grpc-cq-create))
+           (setf wrapper (make-instance 'grpc-channel
+                                        :raw-channel channel
+                                        :credentials credentials
+                                        :completion-queue cq
+                                        :target target)))
+      ;; Once WRAPPER exists it owns the native resources; before that, any
+      ;; failure path must release them here.
+      (unless wrapper
+        (when cq
+          (grpc-cq-destroy cq))
+        (when channel
+          (grpc-channel-destroy channel))
+        (when credentials
+          (%grpc-channel-credentials-release credentials))
+        (grpc-shutdown)))))
 
 (defstruct grpc-call-resource channel pointer queue)
 
@@ -145,7 +140,8 @@ are released before the condition propagates."
   "Map a gRPC status code integer to a CL condition and signal it.
 Does nothing for OK (0)."
   (unless (zerop status-code)
-    (let ((status-name (case status-code
+    (let ((details (if (plusp (length details)) details method))
+          (status-name (case status-code
                          (1  "CANCELLED")
                          (2  "UNKNOWN")
                          (3  "INVALID_ARGUMENT")
@@ -169,19 +165,19 @@ Does nothing for OK (0)."
          (error 'rpc-timeout
                 :message (format nil "~A: deadline exceeded" method)
                 :status-code status-name
-                :details (or details method)))
+                :details details))
         ;; UNAVAILABLE → rpc-unavailable (retryable by with-retry)
         ((= status-code +grpc-status-unavailable+)
          (error 'rpc-unavailable
                 :message (format nil "~A: service unavailable" method)
                 :status-code status-name
-                :details (or details method)))
+                :details details))
         ;; Everything else → rpc-error (not retryable)
         (t
          (error 'rpc-error
                 :message (format nil "~A: ~A" method status-name)
                 :status-code status-name
-                :details (or details method)))))))
+                :details details))))))
 
 ;;; -----------------------------------------------------------------------
 ;;;  Synchronous unary RPC

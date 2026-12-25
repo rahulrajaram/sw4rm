@@ -188,6 +188,8 @@ fn compute_threshold(rule: QuorumRule, expected: usize) -> Result<usize> {
 }
 
 /// Evaluate collected votes against a policy.
+///
+/// A critic that `requested_critics` repeats is counted and asked for once.
 pub fn evaluate<V, S>(
     votes: &[V],
     requested_critics: &[S],
@@ -198,9 +200,14 @@ where
     S: AsRef<str>,
 {
     let voted_ids: HashSet<&str> = votes.iter().map(CriticId::critic_id).collect();
-    let requested_ids: HashSet<&str> = requested_critics.iter().map(AsRef::as_ref).collect();
-    let expected = requested_critics.len();
-    let received = voted_ids.intersection(&requested_ids).count();
+    let mut seen = HashSet::new();
+    let roster: Vec<&str> = requested_critics
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|critic| seen.insert(*critic))
+        .collect();
+    let expected = roster.len();
+    let received = roster.iter().filter(|c| voted_ids.contains(*c)).count();
     let threshold = compute_threshold(policy.rule, expected)?;
     let all_votes = votes.to_vec();
 
@@ -221,11 +228,11 @@ where
             reason: "Quorum not met — escalating to HITL".to_string(),
         }),
         FailureAction::FailWithAbstain => QuorumFailure::DecidedWithAbstains(DecidedWithAbstains {
-            injected_votes: requested_critics
+            injected_votes: roster
                 .iter()
-                .filter(|critic| !voted_ids.contains(critic.as_ref()))
+                .filter(|critic| !voted_ids.contains(*critic))
                 .map(|critic_id| AbstainVote {
-                    critic_id: critic_id.as_ref().to_string(),
+                    critic_id: critic_id.to_string(),
                     score: 0.0,
                     confidence: 0.0,
                     passed: false,
@@ -328,5 +335,23 @@ mod tests {
         .unwrap();
         assert!(outcome.met);
         assert_eq!(outcome.threshold, 0);
+    }
+
+    #[test]
+    fn unusable_fractions_are_rejected() {
+        for fraction in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+            // An empty roster must not hide a bad rule.
+            for requested in [&["a", "b"][..], &[]] {
+                let outcome = evaluate::<Vote, _>(
+                    &[],
+                    requested,
+                    QuorumPolicy::new(
+                        QuorumRule::MinimumFraction(MinimumFraction::new(fraction)),
+                        FailureAction::FailClosed,
+                    ),
+                );
+                assert!(matches!(outcome, Err(Error::Config(_))), "{fraction}");
+            }
+        }
     }
 }

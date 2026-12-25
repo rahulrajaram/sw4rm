@@ -26,7 +26,7 @@ representations, portable idempotency, local-only helpers and verification.
 - **Activity buffer**: Persistent message tracking with reconciliation
 - **Worktree state**: Policy-driven binding management
 - **Voting aggregation**: Confidence-weighted strategies for negotiation decisions
-- **Secret management**: Encrypted credential storage with audit logging
+- **Secret management**: Environment and file backends; the file holds plaintext with mode 0600 and can only be written on SBCL
 - **State machine**: 12-state agent lifecycle matching the protocol spec
 - **LLM client layer**: Provider-agnostic Groq/Anthropic/mock clients with adaptive rate limiting
 
@@ -39,15 +39,19 @@ delivery sequence as `:delivery-seq`:
 ```lisp
 (let ((stream (open-stream client "worker-1"
                            (lambda (envelope)
-                             (process-envelope envelope)
-                             (ack-delivery client "worker-1"
-                                           (stream-item-seq envelope)
-                                           :message-id (getf envelope :message-id))))))
+                             ;; NIL means the stream ended.
+                             (when envelope
+                               (process-envelope envelope)
+                               (ack-delivery client "worker-1"
+                                             (stream-item-seq envelope)
+                                             :message-id (getf envelope :message-id)))))))
   (declare (ignore stream)))
 ```
 
 Call `ack-delivery` only after the side effect completes. Unacknowledged rows
-may be redelivered after the router lease expires. When libgrpc is unavailable
+may be redelivered after the router lease expires. `ack-delivery` retries a
+timed-out call, so `:recorded nil` can also mean that an earlier attempt was
+recorded. When libgrpc is unavailable
 the SDK retains its documented placeholder channel and signals `UNIMPLEMENTED`
 for network calls; it does not claim a native gRPC implementation in that
 mode.
@@ -127,7 +131,7 @@ Dependencies (resolved automatically via Quicklisp):
 
 - **Echo agent**: [`examples/echo-agent.lisp`](examples/echo-agent.lisp) - Core message loop pattern with Three-ID envelopes, state transitions, and retry semantics
 - **Negotiation voting**: [`examples/negotiation-voting.lisp`](examples/negotiation-voting.lisp) - Multi-agent voting and aggregation strategies
-- **Secret management**: [`examples/secret-management.lisp`](examples/secret-management.lisp) - Encrypted credential storage with audit trails
+- **Secret management**: [`examples/secret-management.lisp`](examples/secret-management.lisp) - Environment and file backends behind one resolver
 
 Run an example:
 

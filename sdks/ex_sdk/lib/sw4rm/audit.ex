@@ -109,27 +109,28 @@ defmodule Sw4rm.Audit do
   Check that a simple proof matches this envelope and its own details.
 
   A no-op proof proves nothing and is rejected. So is a keyed proof, which needs
-  `verify_keyed_proof/3`.
+  `verify_keyed_proof/3`, and anything that is not a `Proof` struct.
   """
-  @spec verify_simple_proof(Proof.t(), map()) :: boolean()
+  @spec verify_simple_proof(term(), map()) :: boolean()
   def verify_simple_proof(%Proof{proof_type: :sha256_hash} = proof, envelope),
     do: proof.proof_data == proof_data(envelope, proof, nil)
 
-  def verify_simple_proof(%Proof{}, _envelope), do: false
+  def verify_simple_proof(_proof, _envelope), do: false
 
   @doc """
   Check that a holder of `key` made this proof for this envelope.
 
   A simple proof is rejected, so nobody can swap one in for a keyed proof.
+  So is anything that is not a `Proof` struct.
   """
-  @spec verify_keyed_proof(Proof.t(), map(), binary()) :: boolean()
+  @spec verify_keyed_proof(term(), map(), binary()) :: boolean()
   def verify_keyed_proof(%Proof{proof_type: :hmac_sha256} = proof, envelope, key)
       when is_binary(key) and key != "" do
     is_binary(proof.proof_data) and
       same_bytes?(proof.proof_data, proof_data(envelope, proof, key))
   end
 
-  def verify_keyed_proof(%Proof{}, _envelope, key) when is_binary(key) and key != "", do: false
+  def verify_keyed_proof(_proof, _envelope, key) when is_binary(key) and key != "", do: false
 
   defp create(envelope, type, key, opts) do
     now = System.system_time(:second)

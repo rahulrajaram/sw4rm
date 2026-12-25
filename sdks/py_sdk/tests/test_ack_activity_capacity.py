@@ -1,5 +1,6 @@
 """A full activity log must never stop message handling or acknowledgement."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -166,3 +167,67 @@ def test_malformed_ack_is_not_answered(tmp_path, payload):
     agent = make(tmp_path, max_items=8)
     agent.processor.process_message({**message("bad", C.ACKNOWLEDGEMENT), "payload": payload})
     assert agent.router.sent == []
+
+
+@pytest.mark.parametrize("payload", [
+    b"not json", b"\xff", b"[]", b"{}", b'{"ack_for_message_id": "m1", "ack_stage": "x"}', None,
+])
+def test_malformed_ack_is_reported_as_a_failure(tmp_path, payload):
+    agent = make(tmp_path, max_items=8)
+    agent.buffer.record_outgoing(message("m1"))
+    ack = {**message("bad", C.ACKNOWLEDGEMENT), "payload": payload}
+    result = agent.processor.process_message(ack)
+    assert not result.success and not result.accepted
+    assert agent.buffer.get("m1").ack_stage == C.ACK_STAGE_UNSPECIFIED
+    with pytest.raises(ValueError):
+        agent.manager.process_incoming_ack(ack)
+
+
+def test_a_failed_save_does_not_change_what_the_router_answered(tmp_path, monkeypatch):
+    agent = make(tmp_path, max_items=8)
+    agent.buffer.record_incoming(message("m1"))
+
+    def full_disk():
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(agent.buffer, "flush", full_disk)
+        with pytest.raises(OSError, match="disk full"):
+            agent.manager.auto_ack_fulfilled("m1", "done")
+    agent.buffer.flush()
+    saved = PersistentActivityBuffer(persistence=JSONFilePersistence(tmp_path / "activity.json"))
+    assert (saved.get("m1").ack_stage, saved.get("m1").ack_note) == (C.FULFILLED, "done")
+    assert saved.get(agent.router.sent[0]["message_id"]).ack_stage == C.FULFILLED
+
+
+def test_a_failed_save_does_not_send_failed_after_fulfilled(tmp_path, monkeypatch):
+    agent = make(tmp_path, max_items=8)
+    real = agent.buffer.flush
+
+    def flush():
+        if agent.handled:
+            raise OSError("disk full")
+        real()
+
+    monkeypatch.setattr(agent.buffer, "flush", flush)
+    with pytest.raises(OSError, match="disk full"):
+        agent.processor.process_message(message("m1"))
+    stages = [json.loads(sent["payload"])["ack_stage"] for sent in agent.router.sent]
+    assert stages == [C.RECEIVED, C.READ, C.FULFILLED]
+
+
+@pytest.mark.parametrize("mode", ["accept", "refuse", "raise"])
+def test_our_own_acks_do_not_fill_the_buffer_without_auto_ack(tmp_path, mode):
+    agent = make(tmp_path, max_items=8, mode=mode)
+    agent.manager.auto_ack = False
+    for i in range(30):
+        agent.processor.process_message(message(f"m{i}"))
+    assert agent.buffer.unacked() == []
+    assert agent.buffer.get("m29").ack_stage == C.FULFILLED
+
+
+def test_without_auto_ack_a_sent_message_waits_for_its_ack(tmp_path):
+    agent = make(tmp_path, max_items=8)
+    agent.manager.auto_ack = False
+    agent.manager.send_message_with_ack(message("out"))
+    assert [r.message_id for r in agent.manager.get_unacked_outgoing()] == ["out"]

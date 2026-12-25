@@ -221,6 +221,30 @@ class InMemoryPolicyStore(PolicyStoreABC):
         return list(self._policies[policy_id])
 
 
+def _read_policy_file(path: Path) -> Optional[dict]:
+    """Return the contents of a policy file, or None if there is no such file.
+
+    A damaged file is an error: treating it as empty would erase it on the next
+    save.
+    """
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        data = json.loads(content)
+    except ValueError as exc:
+        raise ValueError(f"Policy file is damaged: {path}: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("policy_id"), str)
+        or not isinstance(data.get("versions"), list)
+        or not all(isinstance(version, dict) for version in data["versions"])
+    ):
+        raise ValueError(f"Policy file is damaged: {path}: not a policy history")
+    return data
+
+
 class JSONFilePolicyStore(PolicyStoreABC):
     """File-based implementation of PolicyStore using JSON.
 
@@ -279,15 +303,13 @@ class JSONFilePolicyStore(PolicyStoreABC):
 
         Raises:
             KeyError: If no policy with the given ID exists.
+            ValueError: If the policy file is damaged.
         """
-        policy_file = self._get_policy_file(policy_id)
-        if not policy_file.exists():
+        data = _read_policy_file(self._get_policy_file(policy_id))
+        if data is None:
             raise KeyError(f"Policy not found: {policy_id}")
 
-        with open(policy_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        versions = data.get("versions", [])
+        versions = data["versions"]
         if not versions:
             raise KeyError(f"Policy has no versions: {policy_id}")
 
@@ -305,6 +327,9 @@ class JSONFilePolicyStore(PolicyStoreABC):
 
         Returns:
             The policy_id of the saved policy.
+
+        Raises:
+            ValueError: If the existing policy file is damaged. It is left as it is.
         """
         # Generate version if not set or if using default
         if not policy.version or policy.version == "1.0":
@@ -317,12 +342,8 @@ class JSONFilePolicyStore(PolicyStoreABC):
         policy_file = self._get_policy_file(policy.policy_id)
 
         # Load existing versions or create new structure
-        if policy_file.exists():
-            with open(policy_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            versions = data.get("versions", [])
-        else:
-            versions = []
+        stored = _read_policy_file(policy_file)
+        versions = stored["versions"] if stored is not None else []
 
         # Append new version
         versions.append(policy.to_dict())
@@ -334,7 +355,6 @@ class JSONFilePolicyStore(PolicyStoreABC):
         }
 
         replace_file(
-            policy_file.with_suffix(".tmp"),
             policy_file,
             json.dumps(data, indent=2, ensure_ascii=False),
         )
@@ -349,20 +369,17 @@ class JSONFilePolicyStore(PolicyStoreABC):
 
         Returns:
             List of policy IDs matching the prefix, sorted alphabetically.
+
+        Raises:
+            ValueError: If a policy file is damaged.
         """
         policy_ids = []
 
         for file_path in self.storage_dir.glob("*.json"):
-            # Read policy_id from file
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    policy_id = data.get("policy_id", "")
-                    if policy_id and (not prefix or policy_id.startswith(prefix)):
-                        policy_ids.append(policy_id)
-            except (json.JSONDecodeError, IOError):
-                # Skip malformed files
-                continue
+            data = _read_policy_file(file_path)
+            # The file may have been deleted since the directory was listed.
+            if data is not None and data["policy_id"].startswith(prefix):
+                policy_ids.append(data["policy_id"])
 
         return sorted(policy_ids)
 
@@ -379,13 +396,11 @@ class JSONFilePolicyStore(PolicyStoreABC):
 
         Raises:
             KeyError: If no policy with the given ID exists.
+            ValueError: If the policy file is damaged.
         """
-        policy_file = self._get_policy_file(policy_id)
-        if not policy_file.exists():
+        data = _read_policy_file(self._get_policy_file(policy_id))
+        if data is None:
             raise KeyError(f"Policy not found: {policy_id}")
 
-        with open(policy_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        versions = data.get("versions", [])
+        versions = data["versions"]
         return [EffectivePolicy.from_dict(v) for v in versions]

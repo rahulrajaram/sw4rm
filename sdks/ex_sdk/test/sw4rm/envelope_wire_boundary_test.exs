@@ -29,6 +29,20 @@ defmodule Sw4rm.EnvelopeWireBoundaryTest do
     end
   end
 
+  test "a rejected line feed is reported on the field that has it" do
+    for {producer, operation, field} <- [
+          {"a\nb", "op", "producer_id"},
+          {"a", "op\n", "operation"}
+        ] do
+      error =
+        assert_raise Sw4rm.Error.Validation, fn ->
+          Envelope.compute_idempotency_token(producer, operation, "")
+        end
+
+      assert error.field == field
+    end
+  end
+
   test "SDK envelope composes with protobuf without losing lineage or timestamp" do
     envelope =
       Envelope.new(

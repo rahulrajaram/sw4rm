@@ -173,7 +173,7 @@ Manages worktree bindings and state transitions for agents that need file system
 from sw4rm.clients.worktree import WorktreeClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50062")  # Worktree service port
+channel = grpc.insecure_channel("localhost:50055")  # Worktree service port
 worktree = WorktreeClient(channel)
 
 # Bind agent to a worktree (UNBOUND -> BOUND_HOME)
@@ -219,7 +219,7 @@ Executes tool calls with unary and streaming support.
 from sw4rm.clients.tool import ToolClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50063")  # Tool service port
+channel = grpc.insecure_channel("localhost:50056")  # Tool service port
 tool_client = ToolClient(channel)
 
 # Execute a unary tool call
@@ -299,7 +299,7 @@ from datetime import datetime, timezone
 import grpc
 import json
 
-channel = grpc.insecure_channel("localhost:50066")  # Logging service port
+channel = grpc.insecure_channel("localhost:50060")  # Logging service port
 logging_client = LoggingClient(channel)
 
 ts = Timestamp()
@@ -389,7 +389,7 @@ Manages multi-agent negotiation sessions for collaborative decision-making.
 from sw4rm.clients.negotiation import NegotiationClient
 import grpc
 
-channel = grpc.insecure_channel("localhost:50064")  # Negotiation service port
+channel = grpc.insecure_channel("localhost:50058")  # Negotiation service port
 neg_client = NegotiationClient(channel)
 
 # Open a negotiation session
@@ -502,6 +502,10 @@ agent.run()
 # Complete the task
 agent.complete()
 assert agent.state == AgentState.COMPLETED
+
+# After cleanup and reporting the result, take the next task
+agent.ready()
+assert agent.state == AgentState.RUNNABLE
 ```
 
 ### State Machine
@@ -516,7 +520,7 @@ The agent runtime implements a 12-state lifecycle state machine:
 - WAITING_RESOURCES: Waiting for resources
 - SUSPENDED: Preempted/suspended
 - RESUMED: Resuming from suspension
-- COMPLETED: Successfully finished
+- COMPLETED: Finished its task; `ready()` makes it runnable again
 - FAILED: Encountered a failure
 - SHUTTING_DOWN: Shutting down
 - RECOVERING: Recovering from failure
@@ -978,13 +982,15 @@ Ensure services are running and accessible:
 nc -zv localhost 50051  # Router
 nc -zv localhost 50052  # Registry
 nc -zv localhost 50053  # Scheduler
-nc -zv localhost 50062  # Worktree
-nc -zv localhost 50063  # Tool
-nc -zv localhost 50064  # Negotiation
 
-# Start reference services
-cd ../../examples/reference-services/
-./start_services_local.sh
+# If you run your own services on the default ports
+nc -zv localhost 50055  # Worktree
+nc -zv localhost 50056  # Tool
+nc -zv localhost 50058  # Negotiation
+
+# Start the reference Router, Registry and Scheduler
+cd reference-services
+./start_services.sh --local
 ```
 
 ### Priority Validation Error

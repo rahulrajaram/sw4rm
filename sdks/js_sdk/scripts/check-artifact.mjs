@@ -22,7 +22,7 @@ try {
     assert.equal(sdk.version, manifest.version);
     // Test runners supply `require` to ES modules; only plain Node shows a lapse.
     const { hlc_timestamp } = sdk.buildEnvelope({ producer_id: 'a', message_type: 2 });
-    assert.equal(hlc_timestamp.split(':0:')[1], hostname());
+    assert.equal(hlc_timestamp.split(':0:')[1], hostname() || 'unknown');
     const router = new sdk.RouterClient({ address: '127.0.0.1:1' });
     assert.equal(typeof router.ackDelivery, 'function');
     // Construction loads every packaged schema. Inspect the actual RPC binding.

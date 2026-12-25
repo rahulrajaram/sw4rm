@@ -101,33 +101,86 @@ portable fsync API."
   #-sbcl
   (declare (ignore directory)))
 
-(defun %atomic-json-write (path records &key prepare)
+#+sbcl
+(defun %file-mode (file)
+  "Return the permission bits of FILE, a native name or a file descriptor."
+  (logand #o7777 (sb-posix:stat-mode (if (integerp file)
+                                         (sb-posix:fstat file)
+                                         (sb-posix:stat file)))))
+
+(defun %create-private-file (path &optional mode)
+  "Create PATH, readable and writable only by its owner, and return its stream.
+If MODE is given, the still empty file is then changed to MODE.
+Return NIL if PATH exists. Signal an error if the mode cannot be guaranteed."
+  #+sbcl
+  (let ((name (sb-ext:native-namestring (merge-pathnames path)))
+        (stream nil))
+    (let ((fd (handler-case
+                  (sb-posix:open name (logior sb-posix:o-wronly sb-posix:o-creat
+                                              sb-posix:o-excl)
+                                 #o600)
+                (sb-posix:syscall-error (e)
+                  (if (= (sb-posix:syscall-errno e) sb-posix:eexist)
+                      (return-from %create-private-file nil)
+                      (error e))))))
+      (unwind-protect
+           (progn
+             (cond (mode
+                    (unless (= mode (%file-mode fd))
+                      (sb-posix:fchmod fd mode)))
+                   ;; Some filesystems accept a mode and ignore it.
+                   ((plusp (logand #o077 (%file-mode fd)))
+                    (error "The filesystem does not keep ~A private to its owner" name)))
+             (setf stream (sb-sys:make-fd-stream fd :output t :buffering :full
+                                                    :external-format :default
+                                                    :file name)))
+        (unless stream
+          (sb-posix:close fd)
+          (sb-posix:unlink name)))))
+  #-sbcl
+  (declare (ignore mode))
+  #-sbcl
+  (error "Cannot create ~A with private permissions on ~A"
+         path (lisp-implementation-type)))
+
+(defun %open-temporary-sibling (path private)
+  "Create a new file with a unique name next to PATH. Return its stream and path.
+Unless PRIVATE, it has the permissions of an existing PATH (on SBCL)."
+  (let* ((target (probe-file path))
+         (mode #+sbcl (and target (not private)
+                           (%file-mode (sb-ext:native-namestring target)))
+               #-sbcl (progn target nil)))
+    (loop
+      (let* ((name (format nil ".~A-~A" (pathname-name path) (uuid:make-v4-uuid)))
+             (tmp (merge-pathnames (make-pathname :name name :type "tmp") path))
+             (stream (if (or private mode)
+                         (%create-private-file tmp mode)
+                         (open tmp :direction :output
+                                   :if-exists nil :if-does-not-exist :create))))
+        (when stream
+          (return (values stream tmp)))))))
+
+(defun %atomic-json-write (path records &key private)
   "Write RECORDS through a synced sibling and atomic rename.
 
-PREPARE, if given, is called with the sibling's path before anything is
-written to it."
-  (let* ((tmp (merge-pathnames
-               (make-pathname :name (format nil ".~A" (pathname-name path))
-                              :type "tmp")
-               path)))
-    (handler-case
-        (progn
-          (with-open-file (stream tmp
-                                 :direction :output
-                                 :if-exists :supersede
-                                 :if-does-not-exist :create)
-            (when prepare (funcall prepare tmp))
-            (json:encode-json records stream)
-            (%sync-output-stream stream))
-          ;; RENAME-FILE would give a target without a type the type "tmp".
-          (rename-file tmp (make-pathname :type (or (pathname-type path) :unspecific)
-                                          :defaults path))
-          (%sync-directory (make-pathname :name nil :type nil :defaults path))
-          t)
-      (error (e)
-        (when (probe-file tmp)
-          (delete-file tmp))
-        (error e)))))
+Each call has its own sibling, so writers in other processes cannot mix their
+output with this one; the last rename wins. If PRIVATE, the file is created
+with mode 0600, and the write fails if that is not possible."
+  (multiple-value-bind (stream tmp) (%open-temporary-sibling path private)
+    (let ((renamed nil))
+      (unwind-protect
+           (progn
+             (with-open-stream (stream stream)
+               (json:encode-json records stream)
+               (%sync-output-stream stream))
+             ;; RENAME-FILE would give a target without a type the type "tmp".
+             (rename-file tmp (make-pathname :type (or (pathname-type path) :unspecific)
+                                             :defaults path))
+             (setf renamed t))
+        (unless renamed
+          (uiop:delete-file-if-exists tmp))))
+    (%sync-directory (make-pathname :name nil :type nil :defaults path))
+    t))
 
 (defmethod save-records ((backend json-file-persistence) records &key (namespace nil))
   "Save records to a JSON file.

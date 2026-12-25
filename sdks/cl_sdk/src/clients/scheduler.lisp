@@ -28,12 +28,13 @@ priorities, and resource constraints."))
 (defmethod shutdown-agent ((client scheduler-client) agent-id
                            &key grace-period-seconds grace-period-nanos)
   (ensure-connected client)
-  (decode-shutdown-agent-response
-   (grpc-unary-call
-    (client-channel client)
-    "/sw4rm.scheduler.SchedulerService/ShutdownAgent"
-    (encode-shutdown-agent-request agent-id grace-period-seconds grace-period-nanos)
-    :deadline-ms (client-timeout-ms client))))
+  (with-retry ((client-retry-max-attempts client))
+    (decode-shutdown-agent-response
+     (grpc-unary-call
+      (client-channel client)
+      "/sw4rm.scheduler.SchedulerService/ShutdownAgent"
+      (encode-shutdown-agent-request agent-id grace-period-seconds grace-period-nanos)
+      :deadline-ms (client-timeout-ms client)))))
 
 (defgeneric submit-task (client agent-id task-id &key priority scope params content-type)
   (:documentation "Submit a task to the scheduler for execution.
@@ -73,17 +74,16 @@ Example:
     (error "Priority must be between -19 and 20, got ~A" priority))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-submit-task-request
-                             agent-id task-id
-                             :priority priority :scope scope
-                             :params params :content-type content-type))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerService/SubmitTask"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-submit-task-response response-bytes)))))
+    (let* ((request-bytes (encode-submit-task-request
+                           agent-id task-id
+                           :priority priority :scope scope
+                           :params params :content-type content-type))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerService/SubmitTask"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-submit-task-response response-bytes))))
 
 (defgeneric preempt-agent (client agent-id task-id &optional reason)
   (:documentation "Request preemption of a running task.
@@ -109,14 +109,13 @@ Example:
 (defmethod preempt-agent ((client scheduler-client) agent-id task-id &optional (reason ""))
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-preempt-request agent-id task-id reason))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerService/RequestPreemption"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-preempt-response response-bytes)))))
+    (let* ((request-bytes (encode-preempt-request agent-id task-id reason))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerService/RequestPreemption"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-preempt-response response-bytes))))
 
 (defgeneric poll-activity-buffer (client agent-id)
   (:documentation "Poll the activity buffer for an agent's task queue.
@@ -146,14 +145,13 @@ Example:
 (defmethod poll-activity-buffer ((client scheduler-client) agent-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-poll-activity-buffer-request agent-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerService/PollActivityBuffer"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-poll-activity-buffer-response response-bytes)))))
+    (let* ((request-bytes (encode-poll-activity-buffer-request agent-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerService/PollActivityBuffer"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-poll-activity-buffer-response response-bytes))))
 
 (defgeneric purge-activity (client agent-id task-ids)
   (:documentation "Purge completed/failed tasks from the activity buffer.
@@ -179,11 +177,10 @@ Example:
 (defmethod purge-activity ((client scheduler-client) agent-id task-ids)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-purge-activity-request agent-id task-ids))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.scheduler.SchedulerService/PurgeActivity"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-purge-activity-response response-bytes)))))
+    (let* ((request-bytes (encode-purge-activity-request agent-id task-ids))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.scheduler.SchedulerService/PurgeActivity"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-purge-activity-response response-bytes))))

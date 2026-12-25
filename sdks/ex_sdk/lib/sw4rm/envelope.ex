@@ -186,10 +186,11 @@ defmodule Sw4rm.Envelope do
       when is_binary(producer_id) and is_binary(operation) and is_binary(canonical_bytes) do
     # LF is the bytes-v1 digest field separator: an embedded LF in either
     # field would make the prefix ambiguous, so reject it loudly (R43).
-    if String.contains?(producer_id, "\n") or String.contains?(operation, "\n") do
+    for {field, value} <- [{"producer_id", producer_id}, {"operation", operation}],
+        String.contains?(value, "\n") do
       raise Sw4rm.Error.Validation,
-        message: "producer_id/operation must not contain LF (bytes-v1 digest prefix)",
-        field: "producer_id",
+        message: "#{field} must not contain LF (bytes-v1 digest prefix)",
+        field: field,
         constraint: "no LF"
     end
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -71,13 +72,43 @@ def test_reconstructed_json_reaches_the_post_loop_path(monkeypatch) -> None:
     assert full_text == payload
 
 
-def test_large_stream_is_not_truncated(monkeypatch) -> None:
-    """A stream larger than a typical 64 KiB pipe still round-trips whole."""
-    payload = '{"report": "' + ("x" * 200_000) + '"}'
-    fake = FakeProcess(_delta_lines(payload))
-    result_obj, full_text = _run(fake, monkeypatch)
-    assert result_obj == json.loads(payload)
-    assert full_text == payload
+def _fake_cli(tmp_path, monkeypatch, body: str) -> None:
+    """Put a real `claude` executable in place of the CLI."""
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!{sys.executable}\nimport json, sys, time\n{body}")
+    cli.chmod(0o755)
+    monkeypatch.setattr(svc.shutil, "which", lambda name: str(cli))
+    monkeypatch.setattr(svc, "_transcript_append", lambda *args: None)
+    monkeypatch.setattr(svc, "_session_dir", lambda: tmp_path)
+    monkeypatch.setattr(svc, "_SESSION_READY", False)
+
+
+def test_output_larger_than_the_pipe_does_not_deadlock(monkeypatch, tmp_path) -> None:
+    """Waiting for the child before reading its output would hang here."""
+    _fake_cli(tmp_path, monkeypatch, (
+        "for part in ['{\"report\": \"'] + ['x' * 1000] * 300 + ['\"}']:\n"
+        "    print(json.dumps({'type': 'content_block_delta',\n"
+        "                      'delta': {'type': 'text_delta', 'text': part}}))\n"
+    ))
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(svc.subprocess, "Popen", popen)
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(svc.run_claude_stream_json("ping")), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=30)
+    hung = worker.is_alive()
+    if hung:
+        started[0].kill()
+    assert not hung
+    assert results[0][0] == {"report": "x" * 300_000}
 
 
 def test_empty_stream_returns_none_without_nameerror(monkeypatch) -> None:
@@ -113,7 +144,7 @@ def test_plan_and_dispatch_generate_shared_path(monkeypatch) -> None:
     result = {
         "frontend": {"prompt": "build the ui", "expected_artifacts": ["frontend/index.html"]},
         "backend": {"prompt": "build the api"},
-        "commands": {"frontend": {"run_cmd": "serve 5173"}, "backend": {"run_cmd": "serve 8000"}},
+        "commands": {"frontend": {"run_cmd": "npm start"}, "backend": {"run_cmd": "python3 server.py"}},
     }
     sessions = {}
     ok = svc._plan_and_dispatch_generate(None, "agent-1", "corr-1", result, sessions)
@@ -124,7 +155,7 @@ def test_plan_and_dispatch_generate_shared_path(monkeypatch) -> None:
     sess = sessions["corr-1"]
     assert sess["plan"]["frontend"]["prompt"].startswith("build the ui")
     assert "Respond with JSON ONLY" in json.loads(sent[0][1])["params"]["prompt"]
-    assert sess["run_cmds"] == {"frontend": "serve 5173", "backend": "serve 8000"}
+    assert sess["run_argvs"] == {"frontend": ["npm", "start"], "backend": ["python3", "server.py"]}
 
     bad = svc._plan_and_dispatch_generate(None, "agent-1", "corr-2", {"frontend": {"prompt": "x"}}, sessions)
     assert bad is False
@@ -171,6 +202,7 @@ def test_child_is_reaped_when_the_result_arrives(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(svc.shutil, "which", lambda name: str(cli))
     monkeypatch.setattr(svc.subprocess, "Popen", popen)
     monkeypatch.setattr(svc, "_CLAUDE_EXIT_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(svc, "_transcript_append", lambda *args: None)
     monkeypatch.setattr(svc, "_read_session_id", lambda: None)
     try:
         assert svc.run_claude_stream_json("ping") == ({"ok": 1}, '{"ok": 1}')
@@ -179,3 +211,49 @@ def test_child_is_reaped_when_the_result_arrives(monkeypatch, tmp_path) -> None:
     finally:
         started[0].kill()
         started[0].wait()
+
+
+RESULT = "print(json.dumps({'type': 'result', 'session_id': 'sid-1', 'result': '{\"ok\": 1}'}))\n"
+
+
+def test_a_successful_call_is_continued_by_the_next(monkeypatch, tmp_path) -> None:
+    _fake_cli(tmp_path, monkeypatch, RESULT)
+    events = []
+    monkeypatch.setattr(svc, "_transcript_append", events.append)
+    assert "--resume" not in svc._claude_command("one")
+    assert svc.run_claude_stream_json("one")[0] == {"ok": 1}
+    assert svc._claude_command("two")[-2:] == ["--resume", "sid-1"]
+    assert [(e["event"], e["session_id"]) for e in events] == [("llm_call", "sid-1")]
+
+
+def test_a_failed_call_is_not_continued(monkeypatch, tmp_path) -> None:
+    _fake_cli(tmp_path, monkeypatch, "print('No conversation found')\n")
+    svc._write_session_id("sid-1")
+    monkeypatch.setattr(svc, "_SESSION_READY", True)
+    assert svc.run_claude_stream_json("one") == (None, "")
+    assert "--resume" not in svc._claude_command("two")
+
+
+def test_streamed_answer_keeps_the_session_and_transcript(monkeypatch, tmp_path) -> None:
+    """The answer is streamed text, and the result event only names the session."""
+    _fake_cli(tmp_path, monkeypatch, (
+        "print(json.dumps({'type': 'content_block_delta',\n"
+        "                  'delta': {'type': 'text_delta', 'text': '{\"ok\": 1}'}}))\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'sid-2'}))\n"
+    ))
+    events = []
+    monkeypatch.setattr(svc, "_transcript_append", events.append)
+    assert svc.run_claude_stream_json("one")[0] == {"ok": 1}
+    assert svc._read_session_id() == "sid-2"
+    assert [e["event"] for e in events] == ["llm_stream_summary", "llm_call"]
+
+
+@pytest.mark.parametrize("fenced", [
+    '```json\n{"a": 1}\n```',
+    '```json\n{"a": 1}```',
+    '```json {"a": 1}```',
+    '```\n{"a": 1}',
+    ' {"a": 1} ',
+])
+def test_code_fence_is_removed(fenced) -> None:
+    assert svc._strip_code_fence(fenced) == '{"a": 1}'

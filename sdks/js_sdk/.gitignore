@@ -9,3 +9,5 @@ coverage/
 .nyc_output/
 .cache/
 *.tsbuildinfo
+reference-services/agents/generated_app/
+reference-services/agents/.*_session_id

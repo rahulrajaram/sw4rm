@@ -23,7 +23,7 @@ class NegotiationClient:
 
     Example:
         >>> import grpc
-        >>> channel = grpc.insecure_channel("localhost:50056")
+        >>> channel = grpc.insecure_channel("localhost:50058")
         >>> client = NegotiationClient(channel)
         >>> client.open(
         ...     negotiation_id="neg-1",

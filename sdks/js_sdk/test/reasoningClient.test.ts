@@ -83,7 +83,10 @@ describe('ReasoningClient proto binding', () => {
 
     await client.summarize(
       'session-1',
-      [{ kind: 'turn', content: 'hello', seq: 1, at: '2026-01-01T00:00:00Z' }],
+      [
+        { kind: 'turn', content: 'hello', seq: 1, at: '2026-01-01T00:00:00Z' },
+        { kind: 'turn', content: 'bye', seq: '9007199254740993', at: '2026-01-01T00:00:01Z' },
+      ],
       256,
       'brief',
     );
@@ -93,6 +96,7 @@ describe('ReasoningClient proto binding', () => {
       session_id: 'session-1',
       segments: [
         { kind: 'turn', content: 'hello', seq: 1, at: '2026-01-01T00:00:00Z' },
+        { kind: 'turn', content: 'bye', seq: '9007199254740993', at: '2026-01-01T00:00:01Z' },
       ],
       max_tokens: 256,
       mode: 'brief',

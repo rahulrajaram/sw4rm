@@ -422,10 +422,15 @@ impl PersistentActivityBufferInner {
     fn load_from_persistence(&mut self) -> Result<()> {
         let (records_data, order) = self.persistence.load_records()?;
         self.by_id = records_data;
-        self.order = order;
-        // Older snapshots can list a redelivered message more than once.
+        // Older snapshots can list a redelivered message more than once. Its
+        // latest place counts, as it does for a redelivery.
         let mut seen = HashSet::new();
-        self.order.retain(|id| seen.insert(id.clone()));
+        self.order = order
+            .into_iter()
+            .rev()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        self.order.reverse();
         // Trim to capacity, keeping every unfinished record even if that leaves
         // the buffer over its limit.
         while self.order.len() > self.max_items && self.drop_oldest_finished() {}
@@ -719,5 +724,33 @@ mod tests {
         drop(buffer);
 
         assert_eq!(ids(&persistent(&path, 2)), ["a", "b", "d"]);
+    }
+
+    #[test]
+    fn repeated_ids_in_a_saved_order_keep_the_latest_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.json");
+        let record = |id: &str| {
+            let mut record =
+                PersistentActivityRecord::new(id.to_string(), "in".to_string(), json!({}));
+            record.ack_stage = constants::ack_stage::FULFILLED;
+            record
+        };
+        let saved = json!({
+            "records": {"a": record("a"), "b": record("b")},
+            "order": ["a", "b", "a"],
+            "version": "1.0",
+        });
+        std::fs::write(&path, saved.to_string()).unwrap();
+
+        let open = |capacity| {
+            let store = Box::new(JsonFilePersistence::new(&path));
+            let buffer = PersistentActivityBuffer::new(capacity, Some(store)).unwrap();
+            let recent = buffer.recent(10).unwrap();
+            recent.into_iter().map(|r| r.message_id).collect::<Vec<_>>()
+        };
+        assert_eq!(open(10), ["a", "b"]);
+        // The older message is the one dropped to fit a smaller buffer.
+        assert_eq!(open(1), ["a"]);
     }
 }

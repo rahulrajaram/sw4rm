@@ -4,8 +4,9 @@ Shared vectors consumed by Python, JS/TS, Rust, Elixir and Common Lisp adapter t
 
 ## Suites
 
-- `wire_vectors.json`: generated from the root protos; 15 services, 57 RPCs,
-  128 non-map-entry messages and 512 cases including defaults and presence.
+- `wire_vectors.json.gz`: generated from the root protos; 15 services, 57 RPCs,
+  128 non-map-entry messages and 640 cases: `sample`, `edge`, `empty`,
+  `presence` and `single` for each message.
   Run `python scripts/generate_sdk_wire_contract.py` to detect drift or add
   `--write` after a reviewed schema change. Never hand-edit generated vectors.
 - `idempotency_vectors.json`: the portable bytes-v1 token algorithm; legacy

@@ -644,7 +644,11 @@ export class InMemoryPolicyStore implements PolicyStore {
 
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { replaceFile } from '../internal/files.js';
+import { isMissing, replaceFile } from '../internal/files.js';
+
+function isStoredPolicy(value: unknown): value is EffectivePolicy {
+  return typeof (value as EffectivePolicy | null)?.policyId === 'string';
+}
 
 /**
  * JSON file-based implementation of PolicyStore.
@@ -766,21 +770,32 @@ export class JsonFilePolicyStore implements PolicyStore {
   }
 
   /**
-   * Load versions from a file.
+   * Load versions from a file. Only a missing file means there are none yet.
+   *
+   * @throws PolicyStoreError if the file is damaged: treating it as empty would
+   * erase it on the next save.
    */
   private async loadFromFile(policyId: string): Promise<EffectivePolicy[]> {
     const filePath = this.getFilePath(policyId);
+    let data: string;
     try {
-      const data = await fsp.readFile(filePath, 'utf-8');
-      const parsed = JSON.parse(data);
-      // Handle both array (version history) and single object (legacy)
-      if (Array.isArray(parsed)) {
-        return parsed;
-      }
-      return [parsed];
-    } catch {
-      return [];
+      data = await fsp.readFile(filePath, 'utf-8');
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch (error) {
+      throw new PolicyStoreError(`Policy file is damaged: ${filePath}: ${String(error)}`);
+    }
+    // Handle both array (version history) and single object (legacy)
+    const versions: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+    if (!versions.every(isStoredPolicy)) {
+      throw new PolicyStoreError(`Policy file is damaged: ${filePath}: not a policy history`);
+    }
+    return versions;
   }
 
   /**
@@ -789,9 +804,8 @@ export class JsonFilePolicyStore implements PolicyStore {
   private async saveToFile(policyId: string, versions: EffectivePolicy[]): Promise<void> {
     await this.initialize();
     const filePath = this.getFilePath(policyId);
-    const tempPath = `${filePath}.tmp.${Date.now()}`;
     const data = JSON.stringify(versions, null, 2);
-    await replaceFile(tempPath, filePath, data);
+    await replaceFile(filePath, data);
   }
 
   async getPolicy(policyId: string): Promise<EffectivePolicy | null> {
@@ -820,21 +834,13 @@ export class JsonFilePolicyStore implements PolicyStore {
     return policyId;
   }
 
-  async listPolicies(prefix?: string): Promise<string[]> {
-    try {
-      await this.initialize();
-      const files = await fsp.readdir(this.directory);
-      const policyIds = files
-        .filter((f) => f.endsWith('.json'))
-        .map((f) => f.slice(0, -5)); // Remove .json extension
-
-      if (prefix === undefined) {
-        return policyIds;
-      }
-      return policyIds.filter((id) => id.startsWith(prefix));
-    } catch {
-      return [];
-    }
+  async listPolicies(prefix = ''): Promise<string[]> {
+    await this.initialize();
+    const files = await fsp.readdir(this.directory);
+    return files
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => f.slice(0, -5)) // Remove .json extension
+      .filter((id) => id.startsWith(prefix));
   }
 
   async deletePolicy(policyId: string): Promise<boolean> {

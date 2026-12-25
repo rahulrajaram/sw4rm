@@ -2,19 +2,36 @@
 from __future__ import annotations
 
 import os
+import stat
+import uuid
 from pathlib import Path
+from typing import Optional
 
 
-def replace_file(temp_path: Path, path: Path, text: str) -> None:
-    """Write ``text`` to ``temp_path``, then move it over ``path``.
+def replace_file(path: Path, text: str, *, private: bool = False) -> None:
+    """Write ``text`` to a new file in the same directory, then move it over ``path``.
 
-    Both files must be in the same directory. An existing ``temp_path`` keeps
-    its permissions. Everything is on disk before this returns, and a failure
-    leaves no temporary file behind.
+    An existing ``path`` keeps its permissions; with ``private`` only the owner
+    can read the result. Everything is on disk before this returns, and a
+    failure leaves no temporary file behind.
     """
+    if private:
+        mode: Optional[int] = 0o600
+    else:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            mode = None  # the usual permissions of a new file
+
+    # The name is new, so writers never share a file. Everything goes through
+    # the open file, because the name could by then lead somewhere else.
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if mode is None else 0o600)
     try:
-        with open(temp_path, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            if mode is not None and os.name != "nt":
+                os.fchmod(f.fileno(), mode)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp_path, path)

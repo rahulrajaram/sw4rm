@@ -374,7 +374,7 @@ impl AgentRuntime {
         // Answering an ACK with an ACK would make two agents acknowledge each
         // other forever.
         if msg_type == message_type::ACKNOWLEDGEMENT {
-            if let Err(e) = ack_manager.process_incoming_ack(&envelope) {
+            if let Err(e) = ack_manager.receive_ack(&envelope).await {
                 tracing::warn!("Unusable ACK {}: {}", message_id, e);
             }
             return match Self::dispatch_message(agent, envelope).await {

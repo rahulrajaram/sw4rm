@@ -207,6 +207,16 @@ defmodule Sw4rm.AuditTest do
       end
     end
 
+    test "anything that is not a proof struct" do
+      envelope = envelope()
+
+      for {proof, verify} <- both_kinds(envelope), bad <- [nil, "", Map.from_struct(proof)] do
+        refute verify.(bad, envelope)
+        refute InMemory.verify_proof(auditor(), bad, envelope)
+        refute InMemory.verify_proof(auditor(key: @key), bad, envelope)
+      end
+    end
+
     test "the other kind, also when relabelled" do
       envelope = envelope()
       [{simple, verify_simple}, {keyed, verify_keyed}] = both_kinds(envelope)

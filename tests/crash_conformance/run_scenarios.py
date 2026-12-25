@@ -102,6 +102,20 @@ def _room_stub(port: int):
     return negotiation_room_pb2_grpc.NegotiationRoomServiceStub(channel)
 
 
+def _next_delivery(stream):
+    """The next streamed item, or None if the call deadline passes without one.
+
+    An incoming stream stays open when nothing is pending, so the deadline is
+    how a lost message shows up. Other RPC errors are harness errors.
+    """
+    try:
+        return next(stream, None)
+    except grpc.RpcError as error:
+        if error.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+            return None
+        raise
+
+
 # ---------------------------------------------------------------- scenarios
 
 
@@ -122,10 +136,9 @@ def scenario_s2a_accept_survives_kill(h: CrashHarness) -> tuple[str, str]:
     stub2 = _router_stub(port2)
     # Drain the consumer stream; the accepted message must arrive.
     stream2 = stub2.StreamIncoming(router_pb2.StreamRequest(agent_id="consumer-1"), timeout=10)
-    for item in stream2:
-        if item.msg.message_id == "s2a-msg":
-            return "pass", "accepted message delivered after restart"
-        break
+    item = _next_delivery(stream2)
+    if item is not None and item.msg.message_id == "s2a-msg":
+        return "pass", "accepted message delivered after restart"
     return "fail", "accepted message lost after restart (at-most-once)"
 
 
@@ -145,13 +158,12 @@ def scenario_s2b_yield_loss_redelivery(h: CrashHarness) -> tuple[str, str]:
     time.sleep(0.3)
     # Reconnect: unacked item must be redelivered.
     stream2 = stub.StreamIncoming(router_pb2.StreamRequest(agent_id="consumer-1"), timeout=10)
-    try:
-        redelivered = next(iter(stream2))
-        if redelivered.seq == first.seq and redelivered.msg == first.msg:
-            return "pass", "unacked item redelivered on reconnect (at-least-once)"
-        return "fail", f"redelivered seq {redelivered.seq} != original {first.seq}"
-    except grpc.RpcError:
+    redelivered = _next_delivery(stream2)
+    if redelivered is None:
         return "fail", "no redelivery after unacked receive (yield-time deletion)"
+    if redelivered.seq == first.seq and redelivered.msg == first.msg:
+        return "pass", "unacked item redelivered on reconnect (at-least-once)"
+    return "fail", f"redelivered seq {redelivered.seq} != original {first.seq}"
 
 
 def scenario_s1_votes_survive_kill(h: CrashHarness) -> tuple[str, str]:

@@ -62,35 +62,19 @@ fn file_backend_enforces_0600() {
     let mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode2, 0o600);
     // a successful write must not leave the plaintext temp behind
-    assert_eq!(
-        std::fs::metadata(&path.with_extension("tmp")).is_ok(),
-        false,
-        "a successful write must not leave the plaintext temp behind"
-    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[test]
-#[cfg(unix)]
-fn rename_failure_does_not_leak_secret_tmp_file() {
+fn an_unreadable_file_fails_the_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("secrets.json");
-    let fb = FileBackend::new(Some(path.clone())).expect("file backend");
-    // Replace the target with a directory: renaming a file over it fails
-    // (EISDIR), which must surface the error and not leave the plaintext
-    // secrets.json.tmp behind (R33).
+    let backend = FileBackend::new(Some(path.clone())).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let key = SecretKey::new("provider.example.api_key");
-    let result = fb.set(&Scope::global(), &key, &SecretValue::new("secret").unwrap());
-    assert!(
-        result.is_err(),
-        "renaming a file over a directory must fail"
-    );
-    assert_eq!(
-        std::fs::metadata(&path.with_extension("tmp")).is_ok(),
-        false,
-        "plaintext temp file must be cleaned up on rename failure"
-    );
+    let value = SecretValue::new("secret").unwrap();
+    assert!(backend.set(&Scope::global(), &key, &value).is_err());
 }
 
 #[test]
@@ -119,16 +103,17 @@ fn damaged_file_is_refused_and_left_alone() {
 
 #[cfg(unix)]
 #[test]
-fn replaced_file_is_private_even_after_an_interrupted_write() {
+fn a_new_file_is_private_and_ignores_a_planted_temporary_file() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("secrets.json");
-    // Left behind by a crash, with permissions that others can read.
-    std::fs::write(dir.path().join("secrets.tmp"), "old").unwrap();
+    let planted = dir.path().join("secrets.json.tmp");
+    std::fs::write(&planted, "old").unwrap();
 
     FileBackend::new(Some(path.clone())).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "old");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

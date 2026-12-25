@@ -46,6 +46,11 @@ class ApprovalRequest:
     diff_tolerance: float = 0.2
     timeout_seconds: float = 300.0
 
+    def __post_init__(self) -> None:
+        """An approval needs a vote, so a threshold of zero makes no sense."""
+        if self.quorum_threshold < 1:
+            raise ValueError("quorum_threshold must be at least 1")
+
 
 @dataclass(frozen=True)
 class ApprovalResult:

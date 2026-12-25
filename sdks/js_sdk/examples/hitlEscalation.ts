@@ -505,7 +505,7 @@ async function scenario5_SdkClientDemo(): Promise<void> {
 
   // Demonstrate the SDK interface (without actual connection)
   console.log('HITLClient interface:');
-  console.log('  const client = new HITLClient({ address: "hitl.example.com:50053" });');
+  console.log('  const client = new HITLClient({ address: "hitl.example.com:50054" });');
   console.log('');
   console.log('  // Submit invocation');
   console.log('  const decision = await client.decide({');

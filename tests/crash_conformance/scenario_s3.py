@@ -59,12 +59,12 @@ def _writer_script(path: Path, target: str) -> str:
     return textwrap.dedent(
         f"""
         import builtins
+        import os
         from sw4rm import _activity_journal
         from sw4rm.activity_buffer import PersistentActivityBuffer
         from sw4rm.persistence import JSONFilePersistence
 
         path = {str(path)!r}
-        temp_path = path.rsplit(".", 1)[0] + ".tmp"
         persistence = JSONFilePersistence(path)
         buffer = PersistentActivityBuffer(persistence=persistence)
         buffer.record_outgoing({{
@@ -92,12 +92,22 @@ def _writer_script(path: Path, target: str) -> str:
 
         def synchronized_open(file, *args, **kwargs):
             handle = original_open(file, *args, **kwargs)
-            if str(file) in (path, temp_path) and args and args[0] == "w":
+            if str(file) == path and args and args[0] == "w":
                 # Opening a live file with mode='w' truncates it before this
-                # marker. Atomic implementations open only their temp file.
+                # marker. Atomic implementations write a new file instead.
                 print("BOUNDARY:" + str(file), flush=True)
                 input()
             return handle
+
+        original_fsync = os.fsync
+
+        def synchronized_fsync(fd):
+            # The new snapshot is written in full, but nothing refers to it yet.
+            name = os.readlink(f"/proc/self/fd/{{fd}}")
+            if name.endswith(".tmp") and os.path.dirname(name) == os.path.dirname(path):
+                print("BOUNDARY:" + name, flush=True)
+                input()
+            original_fsync(fd)
 
         def half_append(file, text, *, create):
             with original_open(file, "a") as handle:
@@ -109,6 +119,7 @@ def _writer_script(path: Path, target: str) -> str:
             _activity_journal.append_file = half_append
         else:
             persistence.save_changes = lambda changed, removed: False
+        os.fsync = synchronized_fsync
         builtins.open = synchronized_open
         buffer.flush()
         print("UNEXPECTED-COMPLETE", flush=True)
@@ -183,9 +194,14 @@ def _kill_during_write(workdir: Path, target: str) -> tuple[str, str]:
         child.stdin.write(b"GO\n")
         child.stdin.flush()
         boundary = _read_until(child, "BOUNDARY:", 60.0)
-        targets = [log_path] if target == "log" else [path, path.with_suffix(".tmp")]
-        expected_boundaries = {f"BOUNDARY:{name}" for name in targets}
-        if boundary not in expected_boundaries:
+        stopped_at = Path(boundary.removeprefix("BOUNDARY:"))
+        if target == "log":
+            expected = stopped_at == log_path
+        else:  # the live file, or a temporary file next to it, whatever its name
+            expected = stopped_at == path or (
+                stopped_at.parent == path.parent and stopped_at.suffix == ".tmp"
+            )
+        if not expected:
             return "fail", f"writer reached an unexpected boundary: {boundary}"
 
         child.send_signal(signal.SIGKILL)

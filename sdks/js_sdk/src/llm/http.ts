@@ -92,15 +92,13 @@ export async function* readSseData(
   let buffer = '';
   let exhausted = false;
   try {
-    for (;;) {
+    while (!exhausted) {
       const { done, value } = await reader.read();
-      if (done) {
-        exhausted = true;
-        return;
-      }
-      buffer += decoder.decode(value, { stream: true });
+      exhausted = done;
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+      // The last line is incomplete until the stream ends.
+      buffer = done ? '' : lines.pop() ?? '';
       for (const line of lines) {
         const trimmed = line.trim();
         if (trimmed.startsWith('data: ')) yield trimmed.slice(6);

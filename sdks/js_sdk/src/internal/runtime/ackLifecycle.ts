@@ -63,10 +63,15 @@ export class ACKLifecycleManager {
   /** Call `listener` whenever this message's state is set. Returns an unsubscribe function. */
   onUpdate(messageId: string, listener: () => void): () => void {
     const listeners = this.listeners.get(messageId) ?? new Set();
-    this.listeners.set(messageId, listeners.add(listener));
+    // A new function each time, so that unsubscribing twice, or late, cannot
+    // remove another subscription.
+    const own = () => listener();
+    this.listeners.set(messageId, listeners.add(own));
     return () => {
-      listeners.delete(listener);
-      if (listeners.size === 0) this.listeners.delete(messageId);
+      listeners.delete(own);
+      if (listeners.size === 0 && this.listeners.get(messageId) === listeners) {
+        this.listeners.delete(messageId);
+      }
     };
   }
 

@@ -20,8 +20,7 @@ export class JSONFilePersistence implements PersistenceBackend {
 
   private async safeWrite(file: string, data: string) {
     await fsp.mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    await replaceFile(tmp, file, data);
+    await replaceFile(file, data);
   }
 
   async saveActivity(records: any[]): Promise<void> {

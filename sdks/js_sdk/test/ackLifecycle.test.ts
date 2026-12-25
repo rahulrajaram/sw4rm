@@ -36,6 +36,26 @@ describe('ACK lifecycle', () => {
     expect(ids(small)).toEqual(['m10048', 'm10049']);
   });
 
+  it('does not let an old unsubscribe remove a newer listener', () => {
+    const m = new ACKLifecycleManager();
+    let calls = 0;
+    const listener = () => { calls += 1; };
+    const stopFirst = m.onUpdate('mid', listener);
+    stopFirst();
+    const stopSecond = m.onUpdate('mid', listener);
+    stopFirst();
+    m.mark('mid', AckStage.RECEIVED);
+    expect(calls).toBe(1);
+
+    const stopThird = m.onUpdate('mid', listener); // The same function, twice.
+    stopThird();
+    m.mark('mid', AckStage.READ);
+    expect(calls).toBe(2);
+    stopSecond();
+    m.mark('mid', AckStage.FULFILLED);
+    expect(calls).toBe(2);
+  });
+
   it('rejects a limit that could not hold an entry', () => {
     expect(() => new ACKLifecycleManager({ maxEntries: 0 })).toThrow(RangeError);
   });

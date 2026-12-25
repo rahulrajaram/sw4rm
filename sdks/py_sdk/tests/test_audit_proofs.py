@@ -115,14 +115,20 @@ def test_each_check_accepts_only_its_own_kind(envelope) -> None:
     assert NoOpAuditor().verify_proof(envelope, noop)
 
 
-def test_an_empty_key_is_refused(envelope) -> None:
-    with pytest.raises(ValueError):
-        create_keyed_proof(envelope, "agent-1", key=b"")
+def test_an_auditor_refuses_an_empty_key() -> None:
     with pytest.raises(ValueError):
         InMemoryAuditor(key=b"")
-    keyed = create_keyed_proof(envelope, "agent-1", key=KEY)
+
+
+@pytest.mark.parametrize("key", [b"", None])
+def test_a_keyed_proof_needs_a_key(envelope, key) -> None:
     with pytest.raises(ValueError):
-        verify_keyed_proof(envelope, keyed, key=b"")
+        create_keyed_proof(envelope, "agent-1", key=key)
+    # Anyone can make this one: it has the unkeyed hash and a keyed label.
+    forged = replace(create_simple_proof(envelope, "agent-1"), proof_type="hmac_sha256")
+    for proof in (create_keyed_proof(envelope, "agent-1", key=KEY), forged):
+        with pytest.raises(ValueError):
+            verify_keyed_proof(envelope, proof, key=key)
 
 
 @pytest.mark.parametrize("key", [None, KEY])
@@ -135,6 +141,25 @@ def test_auditor_names_its_own_agent_and_covers_the_action(envelope, key) -> Non
     assert auditor.verify_proof(envelope, proof)
     assert not auditor.verify_proof(envelope, replace(proof, action="reject"))
     assert InMemoryAuditor(key=key).create_proof(envelope, "send").actor_id == "agent-1"
+
+
+def test_an_empty_actor_is_not_replaced_by_the_producer(envelope) -> None:
+    auditor = InMemoryAuditor(actor_id="")
+    assert auditor.create_proof(envelope, "receive").actor_id == ""
+    assert auditor.record(envelope, "receive").actor_id == ""
+
+
+def test_a_message_type_name_means_its_number(envelope) -> None:
+    for name, number in common_pb2.MessageType.items():
+        assert compute_envelope_hash({**envelope, "message_type": name}) == compute_envelope_hash(
+            {**envelope, "message_type": number}
+        )
+
+
+@pytest.mark.parametrize("name", ["UNSUPPORTED_MESSAGE_TYPE", "FAILED", "os", "data", ""])
+def test_any_other_message_type_name_is_an_error(envelope, name) -> None:
+    with pytest.raises(ValueError, match="message type"):
+        compute_envelope_hash({**envelope, "message_type": name})
 
 
 def test_the_receiver_of_a_message_can_check_its_proof(kind, envelope) -> None:

@@ -45,15 +45,34 @@
     (:message (wire-json-message (fifth field) value))
     (otherwise value)))
 
+(defun wire-equal (name actual expected)
+  "Compare encoded messages byte for byte, but allow any order of map entries.
+Protobuf does not define that order, and implementations differ."
+  (let ((map-fields (loop for field in (sw4rm-sdk::protocol-message-fields name)
+                          when (sixth field) collect (second field))))
+    (flet ((fields (bytes)
+             (let ((fields (sw4rm-sdk::%decode-fields-typed bytes)))
+               (cons (remove-if (lambda (field) (member (car field) map-fields)) fields)
+                     (loop for number in map-fields
+                           collect (sort (loop for (key nil . raw) in fields
+                                               when (= key number)
+                                                 collect (ironclad:byte-array-to-hex-string raw))
+                                         #'string<))))))
+      (if map-fields
+          (and (= (length actual) (length expected))
+               (equalp (fields actual) (fields expected)))
+          (equalp actual expected)))))
+
 (test canonical-message-vectors
   "Compare Lisp encoding and decoding to the Python protobuf implementation."
   (dolist (vector (%json-array->list (%json-object-get (wire-contract-data) "vectors")))
     (let* ((name (%json-object-get vector "type"))
            (expected (wire-json-message name (%json-object-get vector "value")))
            (wire (ironclad:hex-string-to-byte-array (%json-object-get vector "wire_hex"))))
-      (is (equalp wire (sw4rm-sdk:encode-protocol-message name expected))
+      (is (wire-equal name (sw4rm-sdk:encode-protocol-message name expected) wire)
           "Wire encoding differs for ~A" (%json-object-get vector "id"))
-      (is (equalp expected (sw4rm-sdk:decode-protocol-message name wire))
+      (is (equalp (wire-normalize-message name expected)
+                  (wire-normalize-message name (sw4rm-sdk:decode-protocol-message name wire)))
           "Wire decoding differs for ~A" (%json-object-get vector "id")))))
 
 (test all-canonical-rpc-paths-present
@@ -71,9 +90,9 @@
          (verbose
           (make-array 4 :element-type '(unsigned-byte 8)
                       :initial-contents '(18 2 104 105))))
-    (is (not (assoc :idempotency-token
-                    (sw4rm-sdk:decode-protocol-message "sw4rm.common.Envelope"
-                                                        varint-under-string-field)))
+    (is (eq :absent
+            (getf (sw4rm-sdk:decode-protocol-message "sw4rm.common.Envelope" varint-under-string-field)
+                  :idempotency-token :absent))
         "varint payload under a string field number is skipped")
     ;; Positive control: the same field number with the correct wire type
     ;; still decodes to its string value.
@@ -85,9 +104,9 @@
     ;; length-delimited payload under the same number must be skipped too.
     (let* ((length-under-enum-field
             (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(58 1 77))))
-      (is (not (assoc :message-type
-                      (sw4rm-sdk:decode-protocol-message "sw4rm.common.Envelope"
-                                                          length-under-enum-field)))
+      (is (eq :absent
+            (getf (sw4rm-sdk:decode-protocol-message "sw4rm.common.Envelope" length-under-enum-field)
+                  :message-type :absent))
           "length-delimited payload under an enum field number is skipped"))))
 
 (test canonical-codec-rejects-invalid-data
@@ -144,8 +163,10 @@
             (progn
               (setf (symbol-function 'sw4rm-sdk:grpc-unary-call)
                     (lambda (,channel ,method ,request &key (deadline-ms 30000) metadata)
-                      (declare (ignore metadata))
-                      (let ((,deadline deadline-ms)) ,response)))
+                      (declare (ignore metadata) (ignorable ,channel ,method ,request))
+                      (let ((,deadline deadline-ms))
+                        (declare (ignorable ,deadline))
+                        ,response)))
               ,@body)
          (setf (symbol-function 'sw4rm-sdk:grpc-unary-call) ,original)))))
 
@@ -184,6 +205,46 @@
                                  :address "unused" :channel :test :timeout-ms 900)))
       (is (getf (sw4rm-sdk:start-workflow client "wf-1" :workflow-data "{\"input\":1}"
                                         :metadata '(("trace" . "test"))) :success)))))
+
+(defun %octets (&rest contents)
+  (coerce contents '(simple-array (unsigned-byte 8) (*))))
+
+(test transient-failures-are-retried
+  "Start and shutdown follow the client's retry limit like the other calls."
+  (flet ((attempts (response call)
+           (let ((count 0))
+             (with-protocol-unary (channel method request deadline)
+                 (if (= 1 (incf count))
+                     (error 'sw4rm-sdk::rpc-unavailable
+                            :message "down" :status-code "UNAVAILABLE" :details "")
+                     response)
+               (funcall call))
+             count)))
+    (let ((scheduler (make-instance 'sw4rm-sdk:scheduler-client
+                                    :address "unused" :channel :test))
+          (workflow (make-instance 'sw4rm-sdk:workflow-client
+                                   :address "unused" :channel :test)))
+      (is (= 2 (attempts (%octets 8 1)
+                         (lambda ()
+                           (is (getf (sw4rm-sdk:shutdown-agent scheduler "agent-1") :ok))))))
+      (is (= 2 (attempts (%octets 24 1)
+                         (lambda ()
+                           (is (getf (sw4rm-sdk:start-workflow workflow "wf-1")
+                                     :success)))))))))
+
+(test late-success-is-not-sent-again
+  "A response that has arrived is returned, even if the timeout has passed."
+  (let ((count 0))
+    (with-protocol-unary (channel method request deadline)
+        (progn (sleep 0.05)
+               ;; The router reports a second ACK as not recorded.
+               (if (= 1 (incf count)) (%octets 8 1) (%octets)))
+      (is (getf (sw4rm-sdk:ack-delivery
+                 (make-instance 'sw4rm-sdk:router-client
+                                :address "unused" :channel :test :timeout-ms 5)
+                 "agent-1" 7)
+                :recorded)))
+    (is (= 1 count))))
 
 (defmacro with-protocol-stream ((channel method request deadline) response &body body)
   "Observe stream establishment at the transport boundary without libgrpc.

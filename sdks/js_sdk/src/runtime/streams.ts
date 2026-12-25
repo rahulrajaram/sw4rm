@@ -8,52 +8,66 @@ export interface ResilientOptions {
   multiplier?: number;
 }
 
+/** Stop reconnecting and close the current stream. */
+export type ResilientStream = EventEmitter & { stop(): void };
+
+/**
+ * Receive an agent's messages, opening a new stream whenever one fails or ends.
+ *
+ * Emits `data` for each message, and `reconnecting` just before each new
+ * attempt with the next delay and the error, if any, that ended the last one.
+ * Delays grow up to `maxBackoffMs` and start again from `initialBackoffMs` once
+ * a stream has worked.
+ */
 export function createResilientIncomingStream(
   router: RouterClient,
   agentId: string,
   opts?: ResilientOptions,
-): EventEmitter {
-  const emitter = new EventEmitter();
-  let backoff = opts?.initialBackoffMs ?? 500;
+): ResilientStream {
+  const initialBackoff = opts?.initialBackoffMs ?? 500;
   const maxBackoff = opts?.maxBackoffMs ?? 8000;
   const mult = opts?.multiplier ?? 2;
+  let backoff = initialBackoff;
   let stopped = false;
-  let current: grpc.ClientReadableStream<any> | null = null;
+  let current: grpc.ClientReadableStream<any> | undefined;
+  let timer: NodeJS.Timeout | undefined;
 
   const start = () => {
-    if (stopped) return;
     const stream = router.streamIncoming(agentId);
+    const startedAt = Date.now();
     current = stream;
-    stream.on('data', (msg) => emitter.emit('data', msg));
-    stream.on('error', async () => {
-      if (stopped) return;
-      await new Promise(r => setTimeout(r, backoff));
+    let finished = false;
+    const worked = () => { backoff = initialBackoff; };
+    // A failed gRPC stream can emit both `error` and `end`.
+    const finish = (error?: Error) => {
+      if (stopped || finished) return;
+      finished = true;
+      // A quiet stream proves itself only by staying open.
+      if (Date.now() - startedAt > maxBackoff) worked();
+      const delay = backoff;
       backoff = Math.min(maxBackoff, backoff * mult);
-      emitter.emit('reconnecting', backoff);
-      start();
+      timer = setTimeout(() => {
+        emitter.emit('reconnecting', backoff, error);
+        if (!stopped) start();
+      }, delay);
+    };
+    stream.on('metadata', worked);
+    stream.on('data', (msg) => {
+      worked();
+      if (!stopped) emitter.emit('data', msg);
     });
-    stream.on('end', async () => {
-      if (stopped) return;
-      await new Promise(r => setTimeout(r, backoff));
-      backoff = Math.min(maxBackoff, backoff * mult);
-      emitter.emit('reconnecting', backoff);
-      start();
-    });
+    stream.on('error', finish);
+    stream.on('end', () => finish());
   };
 
-  // public controls
-  // @ts-expect-error augment emitter
-  emitter.stop = () => {
-    stopped = true;
-    try {
-      if (current && typeof (current as any).cancel === 'function') {
-        (current as any).cancel();
-      }
-    } catch {
-      // Ignore cancel errors
-    }
-    current = null;
-  };
+  const emitter: ResilientStream = Object.assign(new EventEmitter(), {
+    stop: () => {
+      stopped = true;
+      clearTimeout(timer);
+      current?.cancel?.();
+      current = undefined;
+    },
+  });
 
   start();
   return emitter;

@@ -117,9 +117,10 @@
       (if (zerop val)
           (check (null f))
           (check (< (abs (- (field-double fields 3 0.0d0) val)) 1d-12)))))
-  (let* ((nan-bytes (make-array 8 :element-type '(unsigned-byte 8)
-                                :initial-contents '(0 0 0 0 0 0 #xF8 #x7F)))
-         (fields (list (cons 3 nan-bytes)))
+  ;; Tag 25 is field 3 as fixed64.
+  (let* ((nan-bytes (make-array 9 :element-type '(unsigned-byte 8)
+                                :initial-contents '(25 0 0 0 0 0 0 #xF8 #x7F)))
+         (fields (decode-fields nan-bytes))
          (decoded (field-double fields 3 0.0d0)))
     (check (sb-ext:float-nan-p decoded))))
 

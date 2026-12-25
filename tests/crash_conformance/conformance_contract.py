@@ -33,7 +33,7 @@ def result_errors(result: Mapping[str, Any]) -> tuple[str, ...]:
         (result.get("status") in RESULT_STATUSES, "invalid status"),
         (isinstance(result.get("invariant"), str) and bool(result.get("invariant")), "missing invariant"),
         (isinstance(result.get("detail"), str) and bool(result.get("detail")), "missing detail"),
-        (type(duration) in (int, float) and math.isfinite(duration) and duration >= 0, "invalid duration"),
+        (type(duration) in (int, float) and 0 <= duration < math.inf, "invalid duration"),
     )
     return tuple(f"{name}: {message}" for valid, message in rules if not valid)
 

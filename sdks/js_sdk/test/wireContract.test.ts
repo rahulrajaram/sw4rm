@@ -32,12 +32,13 @@ describe('all canonical protobuf messages', () => {
       const probe = probes[`Message${index}`];
       const expected = requestValue(vector.type, vector.value);
       const wire = Buffer.from(vector.wire_hex, 'hex');
-      expect(probe.requestDeserialize(wire)).toEqual(expected);
+      const decoded = probe.requestDeserialize(wire);
+      expect(decoded).toEqual(expected);
       expect(probe.requestDeserialize(probe.requestSerialize(expected))).toEqual(expected);
-      // Byte canonicality: re-encoding must reproduce the recorded bytes
-      // exactly; the corpus writes map keys in sorted order, which matches
-      // protobufjs insertion order from the JSON value (R24).
-      expect(probe.requestSerialize(expected)).toEqual(wire);
+      // Re-encoding must reproduce the recorded bytes exactly. Start from the
+      // decoded message, which keeps its map entries in wire order: protobuf
+      // does not define that order, so the JSON value may list them otherwise.
+      expect(probe.requestSerialize(decoded)).toEqual(wire);
     });
   }
 });

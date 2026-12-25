@@ -19,12 +19,29 @@ class MinimumVotes:
 
     n: int
 
+    def __post_init__(self) -> None:
+        """Reject a count that any set of votes, even an empty one, would pass."""
+        if not isinstance(self.n, int) or isinstance(self.n, bool) or self.n < 0:
+            raise ValueError(f"minimum votes must be an integer >= 0, got {self.n!r}")
+
 
 @dataclass(frozen=True)
 class MinimumFraction:
     """Require the ceiling of expected critics times ``fraction``."""
 
     fraction: float
+
+    def __post_init__(self) -> None:
+        """Reject a fraction that does not give a usable threshold."""
+        if (
+            not isinstance(self.fraction, (int, float))
+            or isinstance(self.fraction, bool)
+            or not math.isfinite(self.fraction)
+            or self.fraction < 0
+        ):
+            raise ValueError(
+                f"minimum fraction must be a finite number >= 0, got {self.fraction!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -117,8 +134,12 @@ def _compute_threshold(rule: QuorumRule, expected: int) -> int:
 def evaluate(
     votes: List[Vote], requested_critics: Sequence[str], policy: QuorumPolicy
 ) -> QuorumOutcome:
-    """Evaluate collected votes against a policy without runtime dependencies."""
+    """Evaluate collected votes against a policy without runtime dependencies.
 
+    Each requested critic counts once, even if the roster or the votes repeat it.
+    """
+
+    requested_critics = list(dict.fromkeys(requested_critics))
     voted_ids = {_critic_id(vote) for vote in votes}
     expected = len(requested_critics)
     received = len(voted_ids & set(requested_critics))

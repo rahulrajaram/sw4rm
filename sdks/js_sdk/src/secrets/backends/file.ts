@@ -41,9 +41,8 @@ export class FileBackend implements SecretsBackend {
   }
 
   private safeWrite(obj: Record<string, Record<string, string>>) {
-    const tmp = join(dirname(this.path), `.secrets.${Date.now()}.${Math.random().toString(16).slice(2)}`)
     try {
-      replaceFileSync(tmp, this.path, JSON.stringify(obj, null, 2), 0o600)
+      replaceFileSync(this.path, JSON.stringify(obj, null, 2), 0o600)
       this.enforceFilePerms()
     } catch (e: any) {
       throw new SecretBackendError(String(e))

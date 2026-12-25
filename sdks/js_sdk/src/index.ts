@@ -51,7 +51,7 @@ export {
 } from './internal/envelope.js';
 export * from './internal/errorMapping.js';
 export {
-  ClientOptions,
+  type ClientOptions,
   BaseClient,
   // Skip RetryPolicy — canonical version exported from agentConfig.js
 } from './internal/baseClient.js';
@@ -61,13 +61,13 @@ export * from './internal/worktreeState.js';
 export * from './internal/worktreePolicy.js';
 export * from './internal/runtime/activityBuffer.js';
 export {
-  AckState,
+  type AckState,
   ACKLifecycleManager,
-  ACKLifecycleOptions,
+  type ACKLifecycleOptions,
   // Skip AckStage — canonical version exported from constants/index.js
 } from './internal/runtime/ackLifecycle.js';
 export {
-  EnvelopeLike,
+  type EnvelopeLike,
   MessageProcessor,
   // Skip MessageType — canonical version exported from constants/index.js
 } from './internal/runtime/messageProcessor.js';

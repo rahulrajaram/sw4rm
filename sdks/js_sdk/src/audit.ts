@@ -191,6 +191,10 @@ function integer(value: unknown): string {
   if (typeof value === 'number' && !Number.isSafeInteger(value)) {
     throw new RangeError(`envelope integer ${value} is not exact; pass it as a string`);
   }
+  // BigInt also reads hexadecimal and blank text, which other SDKs refuse.
+  if (typeof value === 'string' && !/^(-?\d+)?$/.test(value)) {
+    throw new RangeError(`envelope integer ${JSON.stringify(value)} is not decimal text`);
+  }
   return BigInt((value ?? 0) as string | number | bigint).toString();
 }
 

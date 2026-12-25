@@ -9,17 +9,20 @@ Invariants:
 
 from __future__ import annotations
 
+import sqlite3
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
-pytest.importorskip("grpc")
+grpc = pytest.importorskip("grpc")
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "reference-services" / "coordination"))
+# Only the parent directory, as coordination/server.py does.
+sys.path.insert(0, str(Path(__file__).parent.parent / "reference-services"))
 
 from sw4rm.protos import negotiation_room_pb2  # noqa: E402
-from negotiation_room_state_store import NegotiationRoomStateStore  # noqa: E402
+from coordination.negotiation_room_state_store import NegotiationRoomStateStore  # noqa: E402
 
 
 def _db(tmp_path: Path) -> str:
@@ -27,7 +30,7 @@ def _db(tmp_path: Path) -> str:
 
 
 def _make_room(tmp_path: Path):
-    from negotiation_room_service import NegotiationRoomServiceImpl
+    from coordination.negotiation_room_service import NegotiationRoomServiceImpl
 
     return NegotiationRoomServiceImpl(db_path=_db(tmp_path))
 
@@ -61,6 +64,9 @@ class _Ctx:
 
     def set_details(self, details):
         self.details = details
+
+    def add_callback(self, callback):
+        return True
 
 
 def test_s1_state_survives_kill_mid_vote_collection(tmp_path: Path) -> None:
@@ -99,11 +105,11 @@ def test_s1_state_survives_kill_mid_vote_collection(tmp_path: Path) -> None:
     assert {v.critic_id for v in votes.votes} == {"critic-1", "critic-2"}
 
     # The pre-kill duplicate-vote guard still holds across restart.
-    dup = room2.SubmitVote(
+    room2.SubmitVote(
         negotiation_room_pb2.SubmitVoteRequest(vote=_vote("art-1", "critic-1")),
         ctx2,
     )
-    assert ctx2.code is not None  # ALREADY_EXISTS
+    assert ctx2.code == grpc.StatusCode.ALREADY_EXISTS
 
     # A third critic votes post-restart; decision work continues normally.
     ctx3 = _Ctx()
@@ -152,3 +158,62 @@ def test_clear_all_clears_persistence(tmp_path: Path) -> None:
     store = NegotiationRoomStateStore(_db(tmp_path))
     assert store.load_proposals() == {}
     assert store.load_votes() == {}
+
+
+def _decision(artifact_id: str):
+    return negotiation_room_pb2.NegotiationDecision(
+        artifact_id=artifact_id, outcome=negotiation_room_pb2.APPROVED
+    )
+
+
+def test_replayed_undecided_proposal_can_be_waited_for(tmp_path: Path) -> None:
+    _make_room(tmp_path).SubmitProposal(
+        negotiation_room_pb2.SubmitProposalRequest(proposal=_proposal("art-4")), _Ctx()
+    )
+    room = _make_room(tmp_path)
+
+    decide = threading.Timer(0.2, room.store_decision, (_decision("art-4"),))
+    decide.start()
+    ctx = _Ctx()
+    response = room.WaitForDecision(
+        negotiation_room_pb2.WaitForDecisionRequest(artifact_id="art-4", timeout_seconds=10), ctx
+    )
+    decide.join()
+    assert ctx.code is None
+    assert response.decision.outcome == negotiation_room_pb2.APPROVED
+
+
+def test_failed_write_can_be_retried(tmp_path: Path, monkeypatch) -> None:
+    """A write that failed leaves nothing in memory, so the retry succeeds."""
+    room = _make_room(tmp_path)
+    steps = [
+        ("upsert_proposal", lambda ctx: room.SubmitProposal(
+            negotiation_room_pb2.SubmitProposalRequest(proposal=_proposal("art-5")), ctx)),
+        ("insert_vote", lambda ctx: room.SubmitVote(
+            negotiation_room_pb2.SubmitVoteRequest(vote=_vote("art-5", "critic-1")), ctx)),
+        ("upsert_decision", lambda ctx: room.store_decision(_decision("art-5"))),
+    ]
+
+    def disk_full(*args):
+        raise sqlite3.OperationalError("disk full")
+
+    for write, call in steps:
+        with monkeypatch.context() as patch:
+            patch.setattr(room._state_store, write, disk_full)
+            with pytest.raises(sqlite3.OperationalError):
+                call(_Ctx())
+        ctx = _Ctx()
+        assert call(ctx)
+        assert ctx.code is None
+
+
+@pytest.mark.parametrize("field", ["score", "confidence"])
+def test_vote_that_is_not_a_number_is_refused(tmp_path: Path, field: str) -> None:
+    room = _make_room(tmp_path)
+    room.SubmitProposal(
+        negotiation_room_pb2.SubmitProposalRequest(proposal=_proposal("art-6")), _Ctx()
+    )
+    ctx = _Ctx()
+    vote = _vote("art-6", "critic-1", **{field: float("nan")})
+    room.SubmitVote(negotiation_room_pb2.SubmitVoteRequest(vote=vote), ctx)
+    assert ctx.code == grpc.StatusCode.INVALID_ARGUMENT

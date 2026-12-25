@@ -72,8 +72,9 @@ NegotiationRoom.add_critique(room, "art-1", %Critique{
 
 ### Router consumer acknowledgements
 
-`Sw4rm.Clients.Router.stream_incoming/2` returns `StreamItem` values with the
-router delivery sequence in `seq`. A consumer must acknowledge a delivery
+`Sw4rm.Clients.Router.stream_incoming/2` returns a stream of
+`{:ok, item}` tuples, where the `StreamItem` has the router delivery sequence in
+`seq`, or `{:error, %GRPC.RPCError{}}` if the stream fails. A consumer must acknowledge a delivery
 after its side effect completes; unacknowledged rows can be redelivered after
 the router lease expires:
 
@@ -81,10 +82,15 @@ the router lease expires:
 {:ok, stream} = Sw4rm.Clients.Router.stream_incoming(
   %Sw4rm.Proto.Router.StreamRequest{agent_id: "worker-1"}
 )
-Enum.each(stream, fn item ->
-  process(item.msg)
-  {:ok, _} = Sw4rm.Clients.Router.ack_delivery("worker-1", item.seq,
-    message_id: item.msg.message_id)
+Enum.each(stream, fn
+  {:ok, item} ->
+    process(item.msg)
+    {:ok, _} = Sw4rm.Clients.Router.ack_delivery("worker-1", item.seq,
+      message_id: item.msg.message_id)
+
+  {:error, error} ->
+    # The stream has ended. Subscribe again to continue.
+    IO.warn("router stream failed: #{Exception.message(error)}")
 end)
 ```
 

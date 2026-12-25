@@ -94,8 +94,8 @@ defmodule Sw4rm.Delegation do
       response = send_fn.(%{request | to_agent: current_target})
 
       # Deduct wall-time elapsed during this hop from the budget
-      hop_elapsed = now_ms_fn.() - hop_start
-      budget = deduct_wall_time(request.budget, hop_elapsed)
+      hop_end = now_ms_fn.()
+      budget = deduct_wall_time(request.budget, hop_end - hop_start)
       request = %{request | budget: budget}
 
       cond do
@@ -108,7 +108,7 @@ defmodule Sw4rm.Delegation do
             attempts: attempts
           }
 
-        budget_exhausted?(budget, now_ms_fn.()) ->
+        budget_exhausted?(budget, hop_end) ->
           deadline_exhausted_result(attempts)
 
         not is_redirect?(response) ->

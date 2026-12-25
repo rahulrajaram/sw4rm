@@ -1,7 +1,7 @@
 ;;;; base.lisp - Base gRPC client infrastructure for SW4RM
 ;;;;
 ;;;; Provides base client class, connection management, retry logic,
-;;;; and deadline handling for all SW4RM gRPC service clients.
+;;;; and metadata handling for all SW4RM gRPC service clients.
 
 (in-package :sw4rm-sdk)
 
@@ -145,7 +145,7 @@ Example:
 (defun %metadata-key-name (key)
   "Normalize a metadata KEY to the lowercase string form gRPC requires."
   (etypecase key
-    (string key)
+    (string (string-downcase key))
     (symbol (string-downcase (symbol-name key)))))
 
 (defmethod make-metadata ((client base-client) &rest kvpairs)
@@ -167,41 +167,10 @@ becomes \"correlation-id\").  Octet-vector values require a key with the
                     (error "Metadata value for ~A is an octet vector; the key must end in -bin" name))
                   (cons name value))))
 
-;;;; Deadline and Retry Utilities
-
-(defmacro with-deadline ((timeout-ms) &body body)
-  "Execute BODY with a deadline (timeout).
-
-If BODY does not complete within TIMEOUT-MS milliseconds, signals
-RPC-TIMEOUT. This is used internally by RPC call implementations.
-
-Args:
-  timeout-ms: Maximum execution time in milliseconds.
-
-Signals:
-  RPC-TIMEOUT: If execution exceeds the deadline.
-
-Returns:
-  The value(s) returned by BODY.
-
-Example:
-  (with-deadline (5000)
-    (call-remote-service))
-
-Implementation Note:
-This is a simplified implementation. A production version would use
-threading or async I/O to enforce hard deadlines."
-  (let ((start (gensym "START-"))
-        (elapsed (gensym "ELAPSED-")))
-    `(let ((,start (get-internal-real-time)))
-       (unwind-protect
-            (progn ,@body)
-         (let ((,elapsed (floor (* 1000 (- (get-internal-real-time) ,start))
-                               internal-time-units-per-second)))
-           (when (> ,elapsed ,timeout-ms)
-             (error 'rpc-timeout
-                    :message (format nil "Operation exceeded deadline of ~Ams" ,timeout-ms)
-                    :status-code "DEADLINE_EXCEEDED" :details "Timeout")))))))
+;;;; Retry Utilities
+;;;; Each call passes the client timeout to libgrpc as the RPC deadline. Do not
+;;;; check elapsed time here as well: a response that has arrived would then be
+;;;; reported as a timeout and an RPC that took effect would be sent again.
 
 (defmacro with-retry ((max-attempts &key (backoff-ms 100) (backoff-multiplier 2.0)) &body body)
   "Execute BODY with exponential backoff retry on transient failures.

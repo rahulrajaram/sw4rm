@@ -57,7 +57,10 @@ export async function sendMessageWithAck(
   inboundStream.on('error', reject);
   let timeout: NodeJS.Timeout | undefined;
   try {
-    await router.sendMessage(envelope);
+    const sent = router.sendMessage(envelope);
+    // A stream failure ends the wait even if the send is still pending.
+    await Promise.race([sent, received]);
+    await sent;
     checkStage();
     timeout = setTimeout(() => {
       reject(new Error('ACK RECEIVED timeout exceeded'));

@@ -57,14 +57,13 @@ Example:
 (defmethod register-activity ((client activity-client) artifact)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-append-artifact-request artifact))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.activity.ActivityService/AppendArtifact"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-append-artifact-response response-bytes)))))
+    (let* ((request-bytes (encode-append-artifact-request artifact))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.activity.ActivityService/AppendArtifact"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-append-artifact-response response-bytes))))
 
 (defgeneric deregister-activity (client artifact-id)
   (:documentation "Remove an artifact from the activity log.
@@ -88,14 +87,13 @@ Example:
 (defmethod deregister-activity ((client activity-client) artifact-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-deregister-activity-request artifact-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.activity.ActivityService/RemoveArtifact"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-deregister-activity-response response-bytes)))))
+    (let* ((request-bytes (encode-deregister-activity-request artifact-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.activity.ActivityService/RemoveArtifact"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-deregister-activity-response response-bytes))))
 
 (defgeneric list-activities (client negotiation-id &optional kind)
   (:documentation "List artifacts for a negotiation session.
@@ -131,14 +129,13 @@ Example:
 (defmethod list-activities ((client activity-client) negotiation-id &optional kind)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-list-artifacts-request negotiation-id kind))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.activity.ActivityService/ListArtifacts"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-list-artifacts-response response-bytes)))))
+    (let* ((request-bytes (encode-list-artifacts-request negotiation-id kind))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.activity.ActivityService/ListArtifacts"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-list-artifacts-response response-bytes))))
 
 (defgeneric get-artifact (client artifact-id)
   (:documentation "Retrieve a specific artifact by ID.
@@ -167,11 +164,10 @@ Example:
 (defmethod get-artifact ((client activity-client) artifact-id)
   (ensure-connected client)
   (with-retry ((client-retry-max-attempts client))
-    (with-deadline ((client-timeout-ms client))
-      (let* ((request-bytes (encode-get-artifact-request artifact-id))
-             (response-bytes (grpc-unary-call
-                              (client-channel client)
-                              "/sw4rm.activity.ActivityService/GetArtifact"
-                              request-bytes
-                              :deadline-ms (client-timeout-ms client))))
-        (decode-get-artifact-response response-bytes)))))
+    (let* ((request-bytes (encode-get-artifact-request artifact-id))
+           (response-bytes (grpc-unary-call
+                            (client-channel client)
+                            "/sw4rm.activity.ActivityService/GetArtifact"
+                            request-bytes
+                            :deadline-ms (client-timeout-ms client))))
+      (decode-get-artifact-response response-bytes))))

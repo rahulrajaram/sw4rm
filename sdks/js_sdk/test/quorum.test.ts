@@ -32,6 +32,13 @@ describe('runtime-neutral quorum policy', () => {
     expect(evaluateQuorum([vote('critic-1')], critics.slice(0, 3), new QuorumPolicy(new MinimumFraction(0.5), 'fail_closed')).threshold).toBe(2);
   });
 
+  it('rejects rules and policies that make no sense', () => {
+    for (const n of [-1, 1.5, NaN, Infinity]) expect(() => new MinimumVotes(n)).toThrow(RangeError);
+    for (const f of [-0.1, NaN, Infinity]) expect(() => new MinimumFraction(f)).toThrow(RangeError);
+    expect(() => new QuorumPolicy(new RequireAll(), 'fail_open' as any)).toThrow(TypeError);
+    expect(new MinimumVotes(0).n + new MinimumFraction(0).fraction).toBe(0);
+  });
+
   it('creates the same explicit failure actions as Python', () => {
     const abstain = evaluateQuorum([vote('critic-1'), vote('critic-2')], critics, new QuorumPolicy(new MinimumVotes(4), 'fail_with_abstain'));
     expect(abstain.action).toBeInstanceOf(DecidedWithAbstains);

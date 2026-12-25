@@ -182,11 +182,11 @@ bit level so no floating-point comparison can trap."
 Returns an alist of (field-number . raw-value) where raw-value is:
   - integer for varint fields (wire type 0)
   - octet vector for length-delimited fields (wire type 2)
-  - ignored for wire types 1 and 5 (64-bit, 32-bit fixed).
-The wire type is dropped for backward compatibility; the schema decoder
-uses %DECODE-FIELDS-TYPED to keep number/type pairs (R37)."
-  (mapcar (lambda (entry) (cons (car entry) (cddr entry)))
-          (%decode-fields-typed buffer start end)))
+  - (WIRE-TYPE . octets) for 64-bit and 32-bit fixed fields (wire types 1, 5)
+The representations are distinct so that the FIELD-* readers can skip a field
+whose wire type contradicts the schema."
+  (loop for (number wire-type . raw) in (%decode-fields-typed buffer start end)
+        collect (cons number (if (member wire-type '(1 5)) (cons wire-type raw) raw))))
 
 (defun %decode-fields-typed (buffer &optional (start 0) (end nil))
   "Parse protobuf wire fields, returning ((NUMBER WIRE-TYPE . RAW) ...).
@@ -234,61 +234,47 @@ number matches a schema field but whose type contradicts it (R37)."
              (incf pos 4))))))
     (nreverse fields)))
 
-(defun field-value (fields field-number &optional default)
-  "Retrieve value for FIELD-NUMBER from decoded fields alist."
-  (let ((pair (assoc field-number fields)))
-    (if pair (cdr pair) default)))
+(deftype %octets () '(simple-array (unsigned-byte 8) (*)))
+
+(defun %field-raw (fields field-number type)
+  "Return the first raw value of FIELD-NUMBER that has TYPE, or NIL."
+  (cdr (find-if (lambda (field)
+                  (and (= (car field) field-number) (typep (cdr field) type)))
+                fields)))
 
 (defun field-string (fields field-number)
   "Retrieve a string field from decoded fields."
-  (let ((raw (field-value fields field-number)))
-    (if (and raw (typep raw '(simple-array (unsigned-byte 8) (*))))
-        (babel:octets-to-string raw :encoding :utf-8)
-        (or raw ""))))
+  (let ((raw (%field-raw fields field-number '%octets)))
+    (if raw (babel:octets-to-string raw :encoding :utf-8) "")))
 
 (defun field-bytes (fields field-number)
   "Retrieve a bytes field from decoded fields."
-  (let ((raw (field-value fields field-number)))
-    (if (and raw (typep raw '(simple-array (unsigned-byte 8) (*))))
-        raw
-        (make-array 0 :element-type '(unsigned-byte 8)))))
+  (or (%field-raw fields field-number '%octets)
+      (make-array 0 :element-type '(unsigned-byte 8))))
 
 (defun field-int (fields field-number &optional (default 0))
   "Retrieve an integer/enum/bool field from decoded fields."
-  (let ((raw (field-value fields field-number)))
-    (if (integerp raw) raw default)))
+  (or (%field-raw fields field-number 'integer) default))
+
+(defun %little-endian-integer (octets)
+  (loop for octet across octets for shift from 0 by 8
+        sum (ash octet shift)))
 
 (defun field-double (fields field-number &optional (default 0.0d0))
   "Retrieve a double field from decoded fields (wire type 1)."
-  (let ((raw (field-value fields field-number)))
-    (if (and raw
-             (typep raw '(simple-array (unsigned-byte 8) (*)))
-             (>= (length raw) 8))
-        (let ((bits 0))
-          (dotimes (i 8)
-            (setf bits (logior bits (ash (aref raw i) (* i 8)))))
-          (%u64-to-double-float bits))
-        default)))
+  (let ((raw (%field-raw fields field-number '(cons (eql 1)))))
+    (if raw (%u64-to-double-float (%little-endian-integer (cdr raw))) default)))
 
 (defun field-float (fields field-number &optional (default 0.0))
   "Retrieve a float field from decoded fields (wire type 5)."
-  (let ((raw (field-value fields field-number)))
-    (if (and raw
-             (typep raw '(simple-array (unsigned-byte 8) (*)))
-             (>= (length raw) 4))
-        (let ((bits 0))
-          (dotimes (i 4)
-            (setf bits (logior bits (ash (aref raw i) (* i 8)))))
-          (%u32-to-single-float bits))
-        default)))
+  (let ((raw (%field-raw fields field-number '(cons (eql 5)))))
+    (if raw (%u32-to-single-float (%little-endian-integer (cdr raw))) default)))
 
 (defun field-repeated-strings (fields field-number)
   "Collect all string values for a repeated string field."
   (loop for (fn . val) in fields
-        when (= fn field-number)
-        collect (if (typep val '(simple-array (unsigned-byte 8) (*)))
-                    (babel:octets-to-string val :encoding :utf-8)
-                    "")))
+        when (and (= fn field-number) (typep val '%octets))
+        collect (babel:octets-to-string val :encoding :utf-8)))
 
 ;;; -----------------------------------------------------------------------
 ;;;  Map<string,string> encoding (for HeartbeatRequest.health)
@@ -388,7 +374,8 @@ ENVELOPE is a plist as returned by make-envelope."
   "Decode protobuf wire bytes into an envelope plist.
 A message without a timestamp has no :TIMESTAMP key, because the key itself
 means that a timestamp was sent."
-  (let ((f (decode-fields buffer)))
+  (let* ((f (decode-fields buffer))
+         (timestamp (%field-raw f 14 '%octets)))
     (list* :message-id          (field-string f 1)
            :idempotency-token   (field-string f 2)
            :producer-id         (field-string f 3)
@@ -405,8 +392,8 @@ means that a timestamp was sent."
            :payload             (field-bytes f 15)
            :state               (field-int f 16 0)
            :parent-correlation-id (field-string f 100)
-           (when (assoc 14 f)
-             (list :timestamp (decode-timestamp-fields (field-bytes f 14)))))))
+           (when timestamp
+             (list :timestamp (decode-timestamp-fields timestamp))))))
 
 ;;; -----------------------------------------------------------------------
 ;;;  Router codecs  (router.proto)
@@ -1404,9 +1391,7 @@ Note: field 1 (Timestamp) is skipped; use string fields for time."
   "Decode an EvaluationReport.DeltaSummary message."
   (let ((f (decode-fields buffer)))
     (list :magnitude (field-float f 1 0.0)
-          :changed-paths (loop for (fn . val) in f
-                               when (= fn 2)
-                               collect (field-string (list (cons 2 val)) 2)))))
+          :changed-paths (field-repeated-strings f 2))))
 
 (defun encode-policy-evaluation-report (report)
   "Encode an EvaluationReport message."

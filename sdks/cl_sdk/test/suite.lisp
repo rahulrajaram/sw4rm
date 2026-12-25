@@ -20,6 +20,19 @@
 (def-suite sw4rm-suite :description "SW4RM CL SDK tests")
 (in-suite sw4rm-suite)
 
+(defmacro with-stubs (bindings &body body)
+  "Run BODY with each (NAME FUNCTION) in BINDINGS replacing a global function."
+  (let ((saved (loop for nil in bindings collect (gensym "SAVED"))))
+    `(let ,(loop for (name) in bindings for variable in saved
+                 collect `(,variable (symbol-function ',name)))
+       (unwind-protect
+            (progn
+              ,@(loop for (name function) in bindings
+                      collect `(setf (symbol-function ',name) ,function))
+              ,@body)
+         ,@(loop for (name) in bindings for variable in saved
+                 collect `(setf (symbol-function ',name) ,variable))))))
+
 
 ;;; =======================================================================
 ;;;  1. Constants Parity
@@ -385,11 +398,33 @@
                (sw4rm-sdk:quorum-outcome-threshold result)))
         (is (= (%json-object-get expected "all_vote_count")
                (length (sw4rm-sdk:quorum-outcome-all-votes result))))
-        (when action
-          (is (string= (%json-object-get expected "action")
-                       (string-downcase
-                        (substitute #\_ #\-
-                                    (symbol-name (getf action :type)))))))))))
+        (is (= (%json-object-get expected "expected")
+               (sw4rm-sdk:quorum-outcome-votes-expected result)))
+        (is (string= (%json-object-get expected "action")
+                     (if action
+                         (string-downcase
+                          (substitute #\_ #\- (symbol-name (getf action :type))))
+                         "none")))
+        (is (equal (%json-array->list (%json-object-get expected "injected"))
+                   (mapcar (lambda (vote) (getf vote :critic-id))
+                           (getf action :injected-votes))))))))
+
+(test quorum-rules-reject-invalid-values
+  "A bad rule or failure action is refused when it is built."
+  (dolist (n '(-1 1.5 2.0 nil "2"))
+    (signals error (sw4rm-sdk:make-minimum-votes n)))
+  (dolist (fraction '(-0.1 -1 nil "0.5" #c(1 1)))
+    (signals error (sw4rm-sdk:make-minimum-fraction fraction)))
+  (signals error (sw4rm-sdk:make-minimum-fraction
+                  (sw4rm-sdk::%u64-to-double-float #x7ff0000000000000)))
+  (signals error (sw4rm-sdk:make-minimum-fraction
+                  (sw4rm-sdk::%u64-to-double-float #x7ff8000000000000)))
+  (dolist (fraction '(0 1/2 0.5 1.5d0))
+    (is (= fraction (sw4rm-sdk:minimum-fraction-fraction
+                     (sw4rm-sdk:make-minimum-fraction fraction)))))
+  (signals error (sw4rm-sdk:make-quorum-policy (sw4rm-sdk:make-minimum-votes 0)
+                                               :fail-closed-typo))
+  (signals error (sw4rm-sdk:make-quorum-policy 2 :fail-closed)))
 
 ;;; =======================================================================
 ;;;  1d. Score aggregation vectors
@@ -445,17 +480,77 @@
                (format nil "sw4rm-cl-test-~D/" (random 1000000))
                (uiop:temporary-directory)))
          (backend (sw4rm-sdk:make-json-file-persistence dir))
-         (path (merge-pathnames "default.json" dir))
-         (tmp (merge-pathnames ".default.tmp" dir)))
+         (path (merge-pathnames "default.json" dir)))
     (unwind-protect
          (progn
            (is (= 1 (sw4rm-sdk:save-records backend '((:id 1)))))
            (is (= 1 (length (sw4rm-sdk:load-records backend))))
            (is (probe-file path))
-           (is (not (probe-file tmp))))
-      (when (probe-file path) (delete-file path))
-      (when (probe-file tmp) (delete-file tmp))
-      (when (probe-file dir) (uiop:delete-empty-directory dir)))))
+           (is (= 1 (length (uiop:directory-files dir)))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+#+sbcl
+(test persistence-save-keeps-permissions
+  "Replacing a file keeps its mode, also while the new content is written."
+  (uiop:with-temporary-file (:pathname path :type "json")
+    (dolist (mode '(#o600 #o640 #o664))
+      (sb-posix:chmod (namestring path) mode)
+      (let* ((pattern (make-pathname :name :wild :type "tmp" :defaults path))
+             (before (directory pattern))
+             (modes nil))
+        (sw4rm-sdk::%atomic-json-write
+         path (list (make-instance
+                     '%write-hook
+                     :function (lambda ()
+                                 (setf modes
+                                       (mapcar #'%secret-file-mode
+                                               (remove-if-not
+                                                (lambda (file)
+                                                  (search (pathname-name path)
+                                                          (pathname-name file)))
+                                                (set-difference (directory pattern) before
+                                                                :test #'equal))))))))
+        (is (equal (list mode) modes))
+        (is (= mode (%secret-file-mode path)))))))
+
+(defclass %write-hook () ((function :initarg :function))
+  (:documentation "A record that calls FUNCTION while it is being encoded."))
+
+(defmethod json:encode-json ((hook %write-hook) &optional (stream json:*json-output*))
+  (funcall (slot-value hook 'function))
+  (json:encode-json "hook" stream))
+
+(test persistence-writers-do-not-share-a-temporary-file
+  "A second writer that runs in the middle of a write must not damage it."
+  (let* ((dir (uiop:ensure-directory-pathname
+               (format nil "~Asw4rm-cl-test-~D" (uiop:temporary-directory)
+                       (random 1000000000))))
+         (outer (sw4rm-sdk:make-json-file-persistence dir))
+         (inner (sw4rm-sdk:make-json-file-persistence dir))
+         (filler (make-string 20000 :initial-element #\x))
+         (seen-by-inner nil))
+    (unwind-protect
+         (progn
+           (sw4rm-sdk:save-records
+            outer
+            (list filler
+                  (make-instance '%write-hook
+                                 :function (lambda ()
+                                             (sw4rm-sdk:save-records inner '("inner"))
+                                             (setf seen-by-inner
+                                                   (sw4rm-sdk:load-records inner))))
+                  "last"))
+           (is (equal '("inner") seen-by-inner))
+           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
+           (is (= 1 (length (uiop:directory-files dir))))
+           ;; A failed write keeps the old file and leaves nothing behind.
+           (signals error
+             (sw4rm-sdk:save-records
+              outer (list (make-instance '%write-hook
+                                         :function (lambda () (error "stop"))))))
+           (is (equal (list filler "hook" "last") (sw4rm-sdk:load-records outer)))
+           (is (= 1 (length (uiop:directory-files dir)))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
 
 ;;; =======================================================================
@@ -1924,6 +2019,8 @@
   (let ((client (make-instance 'sw4rm-sdk::registry-client :address "unused")))
     (is (equal '(("correlation-id" . "wf-1") ("agent-id" . "agent-1"))
                (sw4rm-sdk::make-metadata client :correlation-id "wf-1" :agent-id "agent-1")))
+    (is (equal '(("x-trace-id" . "Abc"))
+               (sw4rm-sdk::make-metadata client "X-Trace-Id" "Abc")))
     (let ((octets (make-array 3 :element-type '(unsigned-byte 8)
                                   :initial-contents '(1 2 3))))
       ;; -bin suffixed keys carry octet values.
@@ -1934,35 +2031,100 @@
 
 (test concurrent-first-connect-shares-one-channel
   "Concurrent first connects serialize; no native channel leaks (R18)."
-  (let ((creations 0) (disposals 0))
-    (let ((*grpc-available* t)
-          (original-make (symbol-function 'sw4rm-sdk::make-grpc-channel))
-          (original-destroy (symbol-function 'sw4rm-sdk::destroy-grpc-channel)))
+  (let ((creations 0) (disposals 0)
+        (counter-lock (bordeaux-threads:make-lock "test-counters"))
+        (saved-available *grpc-available*)
+        (client (make-instance 'sw4rm-sdk::registry-client :address "unused")))
+    (with-stubs ((sw4rm-sdk::make-grpc-channel
+                  (lambda (&rest args)
+                    (declare (ignore args))
+                    (bordeaux-threads:with-lock-held (counter-lock) (incf creations))
+                    ;; Give the other threads time to arrive.
+                    (sleep 0.05)
+                    (make-instance 'sw4rm-sdk:grpc-channel
+                                   :raw-channel :fake :target "fake:1")))
+                 (sw4rm-sdk::destroy-grpc-channel
+                  (lambda (channel)
+                    (declare (ignore channel))
+                    (bordeaux-threads:with-lock-held (counter-lock) (incf disposals)))))
       (unwind-protect
            (progn
-             (setf (symbol-function 'sw4rm-sdk::make-grpc-channel)
-                   (lambda (&rest args)
-                     (declare (ignore args))
-                     (incf creations)
-                     (make-instance 'sw4rm-sdk:grpc-channel
-                                    :raw-channel :fake
-                                    :target "fake:1")))
-             (setf (symbol-function 'sw4rm-sdk::destroy-grpc-channel)
-                   (lambda (channel)
-                     (declare (ignore channel))
-                     (incf disposals)))
-             (let* ((client (make-instance 'sw4rm-sdk::registry-client :address "unused"))
-                    (threads (loop for i below 8
-                                   collect (bordeaux-threads:make-thread
-                                            (lambda ()
-                                              (sw4rm-sdk::ensure-connected client))))))
-               (mapc #'bordeaux-threads:join-thread threads)
-               ;; Exactly one channel was created and every caller shares it.
-               (is (= 1 creations))
-               (is (not (null (sw4rm-sdk::client-channel client))))
-               (is (= 0 disposals))))
-        (setf (symbol-function 'sw4rm-sdk::make-grpc-channel) original-make)
-        (setf (symbol-function 'sw4rm-sdk::destroy-grpc-channel) original-destroy)))))
+             ;; New threads see the global value, not a dynamic binding.
+             (setf *grpc-available* t)
+             (mapc #'bordeaux-threads:join-thread
+                   (loop repeat 8
+                         collect (bordeaux-threads:make-thread
+                                  (lambda () (sw4rm-sdk::ensure-connected client))))))
+        (setf *grpc-available* saved-available)))
+    ;; Exactly one channel was created and every caller shares it.
+    (is (= 1 creations))
+    (is (typep (sw4rm-sdk::client-channel client) 'sw4rm-sdk:grpc-channel))
+    (is (= 0 disposals))))
+
+(test failed-channel-construction-undoes-initialization
+  "Each failing step releases what was made and balances grpc_init."
+  (let ((calls nil) (saved-available *grpc-available*))
+    (flet ((recorder (name &optional (result (constantly nil)))
+             (lambda (&rest args)
+               (declare (ignore args))
+               (push name calls)
+               (funcall result))))
+      (unwind-protect
+           (progn
+             (setf *grpc-available* t)
+             (with-stubs ((sw4rm-sdk::grpc-init (recorder :init))
+                          (sw4rm-sdk::grpc-shutdown (recorder :shutdown))
+                          (sw4rm-sdk::grpc-channel-destroy (recorder :destroy))
+                          (sw4rm-sdk::grpc-channel-create
+                           (recorder :create (lambda () (error "no channel"))))
+                          (sw4rm-sdk::grpc-cq-create
+                           (recorder :queue (lambda () (error "no queue")))))
+               (signals error (sw4rm-sdk::make-grpc-channel "localhost:1"))
+               (is (equal '(:init :create :shutdown) (reverse calls)))
+               (setf calls nil
+                     (symbol-function 'sw4rm-sdk::grpc-channel-create)
+                     (recorder :create (lambda () (values (cffi:make-pointer 8) nil))))
+               (signals error (sw4rm-sdk::make-grpc-channel "localhost:1"))
+               (is (equal '(:init :create :queue :destroy :shutdown) (reverse calls)))))
+        (setf *grpc-available* saved-available)))))
+
+(test insecure-channel-needs-constructor-and-credentials
+  "A missing symbol or NULL credentials is an error, not a native crash."
+  (let ((native-calls nil) (saved-available *grpc-available*))
+    (unwind-protect
+         (progn
+           (setf *grpc-available* t)
+           (with-stubs ((sw4rm-sdk::grpc-channel-create-supported-p (constantly nil))
+                        (sw4rm-sdk::%grpc-insecure-credentials-create
+                         (lambda () (push :credentials native-calls) (cffi:null-pointer)))
+                        (sw4rm-sdk::%grpc-channel-create
+                         (lambda (&rest args)
+                           (declare (ignore args))
+                           (push :channel native-calls)
+                           (cffi:null-pointer)))
+                        (sw4rm-sdk::%grpc-channel-credentials-release
+                         (lambda (credentials)
+                           (declare (ignore credentials))
+                           (push :release native-calls))))
+             (signals error (sw4rm-sdk::grpc-channel-create "localhost:1"))
+             (is (null native-calls))
+             (setf (symbol-function 'sw4rm-sdk::grpc-channel-create-supported-p)
+                   (constantly t))
+             (signals error (sw4rm-sdk::grpc-channel-create "localhost:1"))
+             (is (equal '(:credentials) native-calls))))
+      (setf *grpc-available* saved-available))))
+
+(test empty-status-details-fall-back-to-the-method
+  (dolist (status '(4 14 13))
+    (dolist (details '("" nil))
+      (handler-case
+          (progn (sw4rm-sdk::signal-grpc-status status "/service/Method" details)
+                 (fail "Status ~D was not signaled" status))
+        (sw4rm-sdk:rpc-error (condition)
+          (is (string= "/service/Method" (sw4rm-sdk::rpc-error-details condition))))))
+    (handler-case (sw4rm-sdk::signal-grpc-status status "/service/Method" "why")
+      (sw4rm-sdk:rpc-error (condition)
+        (is (string= "why" (sw4rm-sdk::rpc-error-details condition)))))))
 
 ;;; =======================================================================
 ;;;  7. Secrets Backend permissions
@@ -1974,10 +2136,33 @@
 
 (in-suite sw4rm-suite)
 
+#+sbcl
 (defun %secret-file-mode (path)
   "Return the permission bits of PATH (POSIX mode masked to rwxrwxrwx)."
   (logand #o777 (sb-posix:stat-mode (sb-posix:stat (namestring path)))))
 
+#-sbcl
+(test secrets-are-not-written-without-private-permissions
+  (uiop:with-temporary-file (:pathname path)
+    (delete-file path)
+    (signals secret-backend-error (set-secret (make-file-backend path) "k" "v"))
+    (is (not (probe-file path)))))
+
+#+sbcl
+(test private-file-is-created-0600
+  "The mode is set when the file is created, whatever the umask."
+  (let ((path (uiop:with-temporary-file (:pathname path) path))
+        (umask (sb-posix:umask 0)))
+    (unwind-protect
+         (let ((stream (sw4rm-sdk::%create-private-file path)))
+           (is (= #o600 (%secret-file-mode path)))
+           (close stream)
+           (is (null (sw4rm-sdk::%create-private-file path))
+               "an existing file is never reused"))
+      (sb-posix:umask umask)
+      (uiop:delete-file-if-exists path))))
+
+#+sbcl
 (test secret-file-is-written-0600
   "A freshly written secret file must be 0600, not umask-derived."
   (let* ((path (merge-pathnames
@@ -1993,6 +2178,7 @@
       (when (probe-file path)
         (delete-file path)))))
 
+#+sbcl
 (test existing-permissive-secret-file-is-tightened-on-load
   "Loading a permissive secret file must tighten it to 0600."
   (let* ((path (merge-pathnames
@@ -2022,6 +2208,7 @@
     (signals secret-backend-error (make-file-backend path))
     (is (string= "[{\"key\":\"k\",\"val" (uiop:read-file-string path)))))
 
+#+sbcl
 (test secret-file-without-an-extension-keeps-its-name
   "Replacing the file must not rename it or leave a temporary copy."
   (let* ((directory (uiop:ensure-directory-pathname
@@ -2256,3 +2443,43 @@
   (let ((envelope (list* :typo 1 (%audit-envelope))))
     (signals validation-error (compute-envelope-hash envelope))
     (signals validation-error (create-simple-proof envelope))))
+
+;;; =======================================================================
+;;;  Policy file store
+;;; =======================================================================
+
+(def-suite policy-store-suite :description "Policies kept in a JSON file"
+  :in sw4rm-suite)
+(in-suite policy-store-suite)
+
+(defmacro with-policy-file ((path) &body body)
+  "Run BODY with PATH naming a file, not created yet, in a directory of its own."
+  `(let* ((directory (uiop:ensure-directory-pathname
+                      (merge-pathnames (format nil "sw4rm-policy-~36R" (random (expt 36 12)
+                                                                               (make-random-state t)))
+                                       (uiop:temporary-directory))))
+          (,path (merge-pathnames "policies.json" directory)))
+     (ensure-directories-exist ,path)
+     (unwind-protect (progn ,@body)
+       (uiop:delete-directory-tree directory :validate t))))
+
+(test policies-survive-a-restart
+  (with-policy-file (path)
+    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
+      (dolist (id '("a" "b"))
+        (is (string= id (sw4rm-sdk::set-policy
+                         store (sw4rm-sdk::create-policy :policy-id id :name "first")))))
+      (is-true (sw4rm-sdk::delete-policy store "b")))
+    (let ((store (sw4rm-sdk::make-json-file-policy-store path)))
+      (is (string= "first" (sw4rm-sdk::policy-name (sw4rm-sdk::get-policy store "a"))))
+      (is (null (sw4rm-sdk::get-policy store "b"))))))
+
+(test damaged-policy-file-is-reported-and-left-alone
+  (dolist (damaged '("" "[{\"policyId\":\"a\"" "[{\"name\":\"a\"}]" "[] trailing" "5" "[1]"))
+    (with-policy-file (path)
+      (with-open-file (stream path :direction :output)
+        (write-string damaged stream))
+      (signals sw4rm-sdk::policy-store-error
+        (sw4rm-sdk::set-policy (sw4rm-sdk::make-json-file-policy-store path)
+                               (sw4rm-sdk::create-policy :policy-id "b")))
+      (is (string= damaged (uiop:read-file-string path))))))
