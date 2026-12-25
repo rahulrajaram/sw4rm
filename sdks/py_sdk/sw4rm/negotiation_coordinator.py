@@ -45,9 +45,11 @@ class NegotiationCoordinator:
         Scores that an aggregator of this SDK made from votes are not approved if
         fewer than 80 % of the critics passed the artifact (REVISION_REQUESTED),
         or if a vote has a confidence below 0.3 (ESCALATED_TO_HITL). No votes
-        are never an approval. Scores from elsewhere do not show how the critics
+        are never an approval. The low confidence counts before a low mean. Scores from elsewhere do not show how the critics
         voted, so check ``should_escalate`` on the votes as well.
         """
+        if scores._objection is DecisionOutcome.ESCALATED_TO_HITL:
+            return scores._objection
         decision = _sdk_decision(
             apply_policy(scores.weighted_mean, scores.std_dev, _thresholds(policy))
         )

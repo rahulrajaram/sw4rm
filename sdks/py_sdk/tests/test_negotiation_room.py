@@ -4,6 +4,7 @@ This module tests the NegotiationRoomClient and NegotiationCoordinator classes
 that implement the multi-agent artifact approval workflow described in
 SPEC_REQUESTS.md section 6.1.
 """
+import json
 import time
 from threading import Thread
 
@@ -1154,3 +1155,31 @@ def test_a_decision_that_exists_is_returned_even_without_time(client, sample_pro
     ))
     decision = client.wait_for_decision(sample_proposal.artifact_id, timeout_s=0)
     assert decision.outcome is DecisionOutcome.APPROVED
+
+
+@pytest.mark.parametrize("votes, outcome", [
+    (_votes((True, 0.9), (True, 0.2)), DecisionOutcome.ESCALATED_TO_HITL),
+    (_votes((True, 0.9), (False, 0.9)), DecisionOutcome.REVISION_REQUESTED),
+    (_votes((True, 0.9), (True, 0.9)), DecisionOutcome.APPROVED),
+])
+def test_scores_say_the_same_after_they_were_stored(coordinator, sample_policy, votes, outcome):
+    scores = aggregate_votes(votes)
+    decision = NegotiationDecision("a", outcome, votes, scores, "1", "", "r")
+    stored = json.loads(json.dumps(decision.to_dict()))
+    old = {**stored, "aggregated_score": {
+        name: value for name, value in stored["aggregated_score"].items() if name != "objection"
+    }}  # as 0.6.0 stored it
+    for loaded in (
+        AggregatedScore.from_dict(stored["aggregated_score"]),
+        NegotiationDecision.from_dict(stored).aggregated_score,
+        NegotiationDecision.from_dict(old).aggregated_score,
+    ):
+        assert loaded == scores
+        assert coordinator.apply_policy(loaded, sample_policy) is outcome
+
+
+def test_an_uncertain_vote_escalates_low_scores_too(coordinator, sample_policy):
+    """Spec 17.5: any vote with a confidence below 0.3 MUST escalate."""
+    vote = NegotiationVote("a", "c", 2.0, 0.1, False, [], [], [], "r")
+    scores = aggregate_votes([vote])
+    assert coordinator.apply_policy(scores, sample_policy) is DecisionOutcome.ESCALATED_TO_HITL

@@ -239,8 +239,10 @@ class AggregatedScore:
         """Convert aggregated score to dictionary representation.
 
         Returns:
-            Dictionary with all aggregated score fields.
+            Dictionary with all aggregated score fields. If the votes forbid an
+            approval, ``objection`` names the outcome that they call for instead.
         """
+        objection = {} if self._objection is None else {"objection": self._objection.name}
         return {
             "mean": self.mean,
             "min_score": self.min_score,
@@ -248,6 +250,7 @@ class AggregatedScore:
             "std_dev": self.std_dev,
             "weighted_mean": self.weighted_mean,
             "vote_count": self.vote_count,
+            **objection,
         }
 
     @classmethod
@@ -260,7 +263,7 @@ class AggregatedScore:
         Returns:
             AggregatedScore instance
         """
-        return cls(
+        score = cls(
             mean=data["mean"],
             min_score=data["min_score"],
             max_score=data["max_score"],
@@ -268,6 +271,9 @@ class AggregatedScore:
             weighted_mean=data["weighted_mean"],
             vote_count=data["vote_count"],
         )
+        if data.get("objection") is not None:
+            score._objection = DecisionOutcome[data["objection"]]
+        return score
 
 
 @dataclass
@@ -331,7 +337,8 @@ class NegotiationDecision:
         """
         outcome = DecisionOutcome[data["outcome"]]
         votes = [NegotiationVote.from_dict(v) for v in data["votes"]]
-        aggregated_score = AggregatedScore.from_dict(data["aggregated_score"])
+        # Releases up to 0.6.0 did not store with the scores what the votes say.
+        aggregated_score = _judged(AggregatedScore.from_dict(data["aggregated_score"]), votes)
         decided_at = datetime.fromisoformat(data["decided_at"]) if data.get("decided_at") else None
 
         return cls(
