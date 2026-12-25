@@ -8,7 +8,7 @@ npm install @sw4rm/js-sdk
 cargo add sw4rm-sdk
 ```
 
-For Elixir, add `{:sw4rm_sdk, "~> 0.7"}` to `deps` in `mix.exs`. Common Lisp is
+For Elixir, add `{:sw4rm_sdk, "~> 0.7.0"}` to `deps` in `mix.exs`. Common Lisp is
 loaded from a source checkout.
 
 The packages contain only the libraries. The reference servers run from a source

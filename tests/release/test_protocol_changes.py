@@ -44,6 +44,7 @@ def repository(tmp_path):
 
 @pytest.mark.parametrize("path, text", [
     (PROTO, BASE[PROTO].replace("// Sends.", "/* Sends one\n message. */")),
+    (PROTO, BASE[PROTO].replace("{ string url = 1; }", "{\n  string url=1 ;\n}")),
     (SPEC, BASE[SPEC].replace("7.2", "7.125")),
     ("sdks/py_sdk/client.py", "timeout = 30\n"),
 ])
@@ -65,12 +66,16 @@ def test_protocol_changes_are_found(repository, path, text):
     assert protocol_changes(repository, "master", "HEAD")
 
 
-def test_a_url_in_a_string_is_not_a_comment(repository):
-    before = 'option url = "http://a";\n'
+@pytest.mark.parametrize("before, after", [
+    ('option url = "http://a";\n', 'option url = "http://b";\n'),
+    ("option url = 'http://a';\n", "option url = 'http://b';\n"),
+    ('option text = "a b";\n', 'option text = "a  b";\n'),
+])
+def test_the_text_of_a_string_counts(repository, before, after):
     _git(repository, "checkout", "master")
     _commit(repository, {PROTO: before}, "option")
     _git(repository, "checkout", "-B", "work")
-    _commit(repository, {PROTO: before.replace("//a", "//b")}, "other host")
+    _commit(repository, {PROTO: after}, "other text")
     assert protocol_changes(repository, "master", "HEAD")
 
 

@@ -91,6 +91,12 @@ def test_a_name_that_the_sdk_does_not_have_is_found_with_its_line(language, code
     assert wrong_names(language, code) == [problem]
 
 
+def test_a_package_can_be_in_several_protos():
+    code = 'call("/sw4rm.scheduler.SchedulerService/SubmitTask"); ' \
+           'call("/sw4rm.scheduler.SchedulerPolicyService/HitlAction")'
+    assert wrong_names("js", code) == []
+
+
 def test_every_name_in_a_page_is_really_checked():
     """Break each checked name in the pages, one at a time; each must be reported."""
     names = {"ts": r"new (\w+Client)\(", "typescript": r"new (\w+Client)\(", "rust": r"(\w+Client)::new", "elixir": r"(Stub)\.",

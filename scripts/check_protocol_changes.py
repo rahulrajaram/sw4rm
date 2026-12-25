@@ -24,7 +24,8 @@ SPEC = "documentation/protocol/spec.md"
 CHARTER = "CHARTER.md"
 EXTENSIONS = "documentation/protocol/extensions"
 RULE = re.compile(r"\b(MUST|REQUIRED|SHALL|SHOULD|RECOMMENDED|MAY|OPTIONAL)\b")
-COMMENT_OR_STRING = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
+COMMENT_OR_TOKEN = re.compile(
+    r'''//[^\n]*|/\*.*?\*/|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[\w.]+|\S)''', re.DOTALL)
 TRAILER = re.compile(r"^Protocol-Change:\s*(SW4-\d{3})\s*$", re.MULTILINE)
 ACCEPTED = re.compile(r"^\*\*Status:\*\*\s*(Candidate|Stable)\b", re.MULTILINE)
 
@@ -43,7 +44,7 @@ def _text(root: Path, ref: str, path: str) -> str:
 
 def wire_text(proto: str) -> str:
     """The proto source without comments and layout."""
-    return " ".join(COMMENT_OR_STRING.sub(lambda match: match[1] or " ", proto).split())
+    return " ".join(token for token in COMMENT_OR_TOKEN.findall(proto) if token)
 
 
 def rules(specification: str) -> Counter[str]:

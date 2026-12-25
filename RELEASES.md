@@ -111,6 +111,6 @@ For a security problem, also publish the GitHub security advisory. See
 ## Secret scanning
 
 `secrets-scan.yml` runs TruffleHog on pull requests, from an image pinned by
-digest. The commit hook uses it too, if it is installed. Both skip Markdown and
-report only secrets that TruffleHog could verify with their provider, so they do
+digest. No commit hook runs it. To scan staged files yourself, install TruffleHog
+and run `python scripts/check_secrets.py`. Both skip Markdown and report only secrets that TruffleHog could verify with their provider, so they do
 not replace a review.

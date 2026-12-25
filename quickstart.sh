@@ -31,7 +31,14 @@ compose_down() {
 stop() {
   local pidfiles=("$SERVICES"/.*.pid)
   if [[ -e "${pidfiles[0]}" ]]; then
-    bash "$SERVICES/stop_services.sh" --local || fail "could not stop the local services."
+    # The file names have the ports, which can differ from those set now.
+    local pidfile name
+    for pidfile in "${pidfiles[@]}"; do
+      name="$(basename "$pidfile" .pid)"
+      [[ -e "$pidfile" && "$name" =~ ^\.(registry|router|scheduler)-([0-9]+)$ ]] || continue
+      env "$(tr '[:lower:]' '[:upper:]' <<<"${BASH_REMATCH[1]}")_PORT=${BASH_REMATCH[2]}" \
+        bash "$SERVICES/stop_services.sh" --local || fail "could not stop the local services."
+    done
   elif ! command -v docker &>/dev/null; then
     fail "docker not found, and no local services were started from here."
   fi
@@ -176,6 +183,8 @@ use_venv() {
       echo "  Creating a Python environment in $VIRTUAL_ENV"
       python3 -m venv "$VIRTUAL_ENV" || fail "could not create it. It needs Python 3 with venv."
     fi
+  elif [[ ! -x "$VIRTUAL_ENV/bin/python" ]]; then
+    fail "VIRTUAL_ENV is $VIRTUAL_ENV, which has no bin/python. Unset it or activate another environment."
   fi
   export PATH="$VIRTUAL_ENV/bin:$PATH"
   # Use the SDK of this checkout, even if another version is installed.

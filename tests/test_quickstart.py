@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 
 import grpc
 import pytest
@@ -216,10 +217,35 @@ def test_stop_keeps_the_volumes_and_works_without_a_key(quickstart):
 
 
 def test_stop_also_stops_local_services(quickstart, tmp_path):
-    (tmp_path / "repo" / SERVICES / ".router.pid").write_text("1")
+    (tmp_path / "repo" / SERVICES / ".router-50051.pid").write_text("1")
     result, calls = quickstart("--stop")
     assert result.returncode == 0, result.stderr
     assert calls[0].startswith("stop_services.sh --local")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs the process start times in /proc")
+def test_stop_finds_local_services_on_other_ports(quickstart, tmp_path):
+    services = tmp_path / "repo" / SERVICES
+    shutil.copyfile(ROOT / SERVICES / "stop_services.sh", services / "stop_services.sh")
+    (services.parent / "scripts").mkdir()
+    shutil.copyfile(ROOT / "sdks/py_sdk/scripts/lib.sh", services.parent / "scripts/lib.sh")
+    with subprocess.Popen(["sleep", "60"]) as service:
+        try:
+            pidfile = services / ".router-50999.pid"
+            subprocess.run(["bash", "-c", '. "$0"; write_pidfile "$1" "$2"',
+                            services.parent / "scripts/lib.sh", str(service.pid), pidfile], check=True)
+            threading.Thread(target=service.wait).start()  # A zombie would look alive.
+            result, _ = quickstart("--stop")
+            assert result.returncode == 0, result.stderr
+            assert service.wait(5) != 0 and not pidfile.exists()
+        finally:
+            service.kill()
+
+
+def test_a_broken_environment_does_not_fall_back_to_the_system_python(quickstart, tmp_path):
+    result, calls = quickstart("--local", VIRTUAL_ENV=str(tmp_path / "gone"))
+    assert (result.returncode, calls) == (1, [])
+    assert "has no bin/python" in result.stderr
 
 
 def test_reset_says_what_it_deletes_and_deletes_it(quickstart):

@@ -43,7 +43,10 @@ def protos() -> dict[str, tuple[set[str], dict[str, set[str]]]]:
         types = set(re.findall(r"^\s*(?:message|enum) (\w+)", text, re.MULTILINE))
         services = {match[1]: set(re.findall(r"\brpc (\w+)", body_after(text, match.start())))
                     for match in re.finditer(r"^service (\w+)", text, re.MULTILINE)}
-        found[re.search(r"^package ([\w.]+);", text, re.MULTILINE)[1]] = (types, services)
+        package = re.search(r"^package ([\w.]+);", text, re.MULTILINE)[1]
+        known_types, known_services = found.setdefault(package, (set(), {}))  # Files can share one.
+        known_types |= types
+        known_services |= services
     return found
 
 

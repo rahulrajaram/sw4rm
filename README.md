@@ -41,7 +41,7 @@ passing test counts are reported by CI rather than copied into this README.
 
 ## Installation
 
-Until 0.7.0 is published, these commands install 0.6.0.
+Until 0.7.0 is published, these commands install 0.6.0. The Elixir line needs 0.7.0.
 
 ```bash
 pip install sw4rm-sdk          # Python
@@ -51,7 +51,7 @@ cargo add sw4rm-sdk            # Rust
 
 ```elixir title="Illustrative: a line for mix.exs"
 # mix.exs: deps/0
-[{:sw4rm_sdk, "~> 0.7"}]
+[{:sw4rm_sdk, "~> 0.7.0"}]
 ```
 
 The packages contain the client libraries. The reference servers run from a

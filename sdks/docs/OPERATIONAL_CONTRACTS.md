@@ -567,9 +567,13 @@ Multiple client instances share state via a pluggable backend.
 
 ### 9.1. Transport Security
 
-The SDK clients and the reference services use plaintext gRPC. TLS is not
-supported: no test of any SDK makes a TLS connection. Use `host:port` addresses, not
-`https://`.
+The reference services use plaintext gRPC, and so do the SDK clients by default.
+
+| SDK | TLS |
+|---|---|
+| Python | Give the client a secure channel: your own `grpc.secure_channel`, or `channel_with_interceptors(..., secure=True)`. No test makes a TLS connection |
+| Common Lisp | Give the client a channel made with `make-grpc-channel` and `:tls`. Client certificates are not supported |
+| JavaScript, Rust, Elixir | Not supported. An `https://` address is an error |
 
 If traffic leaves a machine or network that you trust, run a proxy on each side that
 speaks TLS between them, and let the client connect to its local proxy.

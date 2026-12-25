@@ -20,7 +20,8 @@ the project is before 1.0, the fix may be released as a new minor version.
 The reference services are for development and trusted networks:
 
 - They do not verify who an agent is, unless you turn on the optional JWT check.
-- Every known agent receives every message, except the one that sent it.
+- Every known agent receives every message, except the one that sent it. Only an ACK
+  goes to one agent: the producer of the message that it names.
 - They use no TLS. Put a TLS proxy in front of them if traffic leaves the machine.
 
 This behaviour is documented and is not a vulnerability by itself. A way around a

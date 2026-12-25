@@ -6,7 +6,7 @@ Python reference services on their documented ports, and end with status 0.
 Every other sample needs one of these titles, which the website shows:
 
     ```python title="Runs until stopped"
-        A program that keeps running. It must still run after the time limit.
+        A program that keeps running. It must still run after a third of the time limit.
     ```python title="Fragment: needs channel, my_agent"
         Uses names that the reader supplies. The title lists each of them.
     ```rust title="Illustrative: needs a tool server"
