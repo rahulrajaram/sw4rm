@@ -6,8 +6,12 @@ on:
 
 jobs:
   python:
-    name: Python 3.12
+    name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.12', '3.14']
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -15,7 +19,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
           cache: 'pip'
           cache-dependency-path: pyproject.toml
 
@@ -36,22 +40,25 @@ jobs:
         run: |
           python scripts/smoke_protos.py
 
+      # The A2A gateway, which this one file imports, needs Python 3.10.
       - name: Run Python unit tests
         run: |
-          pytest -q sdks/py_sdk/tests
+          pytest -q sdks/py_sdk/tests ${{ matrix.python == '3.9' && '--ignore=sdks/py_sdk/tests/test_reference_store_durability.py' || '' }}
 
+      # One version is enough for these: they start the reference services.
       - name: Run crash-conformance harness checks
+        if: matrix.python == '3.12'
         run: |
           timeout 180 python -m pytest -q tests/crash_conformance
 
       - name: Record all six crash-conformance outcomes
-        if: always()
+        if: always() && matrix.python == '3.12'
         run: |
           timeout 120 python tests/crash_conformance/run_scenarios.py \
             --scorecard artifacts/crash-conformance/crash_scorecard.json
 
       - name: Upload crash-conformance evidence
-        if: always()
+        if: always() && matrix.python == '3.12'
         uses: actions/upload-artifact@v4
         with:
           name: crash-conformance-evidence

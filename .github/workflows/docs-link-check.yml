@@ -38,7 +38,9 @@ jobs:
           python-version: '3.12'
 
       - name: Install declared documentation and development dependencies
-        run: python -m pip install -e ".[dev,test,docs]"
+        run: >-
+          python -m pip install -e ".[dev,test,docs]" pyflakes
+          -r sdks/py_sdk/reference-services/requirements.txt
 
       - name: Check documentation against source
         run: |
@@ -48,9 +50,13 @@ jobs:
           python scripts/check_documentation.py
           python -m pytest -q tests/release tests/documentation
 
+      - name: Run the documentation's code samples
+        run: python scripts/check_samples.py
+
       - name: Build docs (strict)
         run: |
           mkdocs build --strict
+          python scripts/check_documentation.py --site site
 
       - name: Run Lychee link checker
         uses: lycheeverse/lychee-action@v1

@@ -34,11 +34,8 @@ pytest tests/crash_conformance -q                         # pytest wrapper (same
 Results are written to `artifacts/crash-conformance/crash_scorecard.{json,md}` (gitignored; CI uploads a fresh copy).
 The schema-v2 scorecard must contain S1, S2a, S2b, S3, S4, and S5 exactly
 once, with a matching summary. A `pass` means the stated invariant held;
-a `fail` means it was measured and did not hold. Both are valid evidence.
-An `error` means the harness could not measure the invariant and makes the
-command fail. Unexpected child exceptions and malformed or contradictory
-verdict markers also fail pytest. A passing pytest suite therefore proves
-that the required experiments produced valid verdicts; consult the fresh
-scorecard to see which invariants passed.
+a `fail` means it was measured and did not hold; an `error` means the harness
+could not measure it. The command and the pytest suite succeed only if all six
+pass. The scorecard is written in any case.
 
 Python CI runs the crash harness and uploads a fresh scorecard.

@@ -15,8 +15,8 @@
 """Run one crash scenario by ID: python3 run_one.py S2b
 
 Prints RESULT:<scenario>:<pass|fail> after successful cleanup so the
-pytest wrapper can distinguish a recorded FAIL row (a scorecard entry —
-allowed) from a hung or crashed scenario (a test failure).
+pytest wrapper can tell an invariant that did not hold from a hung or
+crashed scenario. Both fail the test.
 """
 
 from __future__ import annotations

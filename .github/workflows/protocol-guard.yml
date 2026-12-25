@@ -1,0 +1,27 @@
+name: Protocol Guard
+
+on:
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    name: No protocol change without an accepted proposal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The base branch's copy, so that a branch cannot relax its own check.
+      - name: Check message formats and rules
+        run: |
+          base="origin/${{ github.base_ref }}"
+          script=scripts/check_protocol_changes.py
+          if git cat-file -e "$base:$script" 2>/dev/null; then
+            git show "$base:$script" > "$script"
+          fi
+          python3 "$script" --base-ref "$base"

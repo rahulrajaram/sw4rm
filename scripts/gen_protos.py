@@ -14,19 +14,7 @@ import sys
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     py_out = repo_root / "sdks" / "py_sdk" / "sw4rm" / "protos"
-    protos = [
-        "common.proto",
-        "registry.proto",
-        "router.proto",
-        "scheduler.proto",
-        "hitl.proto",
-        "worktree.proto",
-        "tool.proto",
-        "connector.proto",
-        "negotiation.proto",
-        "reasoning.proto",
-        "logging.proto",
-    ]
+    proto_dir = repo_root / "protos"
 
     try:
         import grpc_tools
@@ -41,12 +29,12 @@ def main() -> int:
 
     args = [
         "protoc",
-        f"-I{(repo_root / "protos").as_posix()}",
+        f"-I{proto_dir}",
         f"-I{inc}",
         f"--python_out={py_out}",
         f"--grpc_python_out={py_out}",
         f"--pyi_out={py_out}",
-        *[(repo_root / "protos" / p).as_posix() for p in protos],
+        *sorted(map(str, proto_dir.glob("*.proto"))),
     ]
 
     rc = protoc.main(args)

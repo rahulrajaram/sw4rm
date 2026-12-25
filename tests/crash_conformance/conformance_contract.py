@@ -1,7 +1,8 @@
 """Pure acceptance checks for the campaign's six required crash scenarios.
 
-A measured failure is valid evidence. An absent scenario, malformed result,
-or harness error is not a completed conformance run.
+They check that a run is complete, not that it passed: a measured failure is a
+valid row, and run_scenarios.py exits with an error for it. An absent scenario,
+malformed result or harness error is not a completed conformance run.
 """
 
 from __future__ import annotations

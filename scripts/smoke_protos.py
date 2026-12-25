@@ -96,14 +96,14 @@ def import_generated_and_clients() -> None:
         print(f"[smoke] Failed to import SDK clients: {e}", file=sys.stderr)
         sys.exit(4)
 
-    # Light touch: instantiate a couple of stubs with a dummy channel
+    # Light touch: instantiate a couple of clients. The channel does not connect.
     try:
-        dummy_channel = object()
-        from sw4rm.clients.registry import RegistryClient
-        from sw4rm.clients.router import RouterClient
+        import grpc
 
-        RegistryClient(dummy_channel)
-        RouterClient(dummy_channel)
+        channel = grpc.insecure_channel("localhost:1")
+        for client in (RegistryClient(channel), RouterClient(channel)):
+            if client._stub is None:  # Clients only log this until they are used.
+                raise RuntimeError(f"{type(client).__name__} has no generated code")
     except Exception as e:
         print(f"[smoke] Failed to instantiate clients: {e}", file=sys.stderr)
         sys.exit(5)

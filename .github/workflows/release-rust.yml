@@ -9,23 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify-sdk.yml
+    with:
+      sdk: rs
+      tests: true
+
   publish:
+    needs: verify
     runs-on: ubuntu-latest
     environment: production
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
-      - name: Extract version from tag
-        id: vars
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          VERSION="${TAG#rs-v}"
-          echo "tag_version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check the tag against every version carrier
+        run: python3 scripts/release_contract.py --tag "$GITHUB_REF_NAME"
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+        with:
+          toolchain: stable
 
       - name: Install protoc
         run: |
@@ -33,23 +37,10 @@ jobs:
           sudo apt-get install -y protobuf-compiler
           protoc --version
 
-      - name: Verify version matches Cargo.toml
-        shell: bash
-        run: |
-          FILE_VERSION=$(grep -m1 '^version\s*=\s*"' sdks/rust_sdk/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "Tag version: ${{ steps.vars.outputs.tag_version }}"
-          echo "File version: $FILE_VERSION"
-          if [ "$FILE_VERSION" != "${{ steps.vars.outputs.tag_version }}" ]; then
-            echo "Version mismatch: tag ${{ steps.vars.outputs.tag_version }} vs Cargo.toml $FILE_VERSION" >&2
-            exit 1
-          fi
-
       - name: Dry-run package
-        run: |
-          cargo package --manifest-path sdks/rust_sdk/Cargo.toml --allow-dirty
+        run: cargo package --manifest-path sdks/rust_sdk/Cargo.toml
 
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
-        run: |
-          cargo publish --manifest-path sdks/rust_sdk/Cargo.toml --allow-dirty
+        run: cargo publish --manifest-path sdks/rust_sdk/Cargo.toml

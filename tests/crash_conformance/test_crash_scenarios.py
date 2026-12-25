@@ -16,7 +16,7 @@
 
 Runs each scenario as a subprocess so a hung or crashed scenario cannot
 take down the suite (per the campaign's finite-breaker discipline: each
-scenario gets a hard timeout and its failure is recorded, not masked).
+scenario gets a hard timeout). A scenario passes only if its invariant held.
 """
 
 from __future__ import annotations
@@ -43,18 +43,17 @@ def _run_scenario(name: str) -> subprocess.CompletedProcess:
     )
 
 
-def _assert_recorded(name: str, completed: subprocess.CompletedProcess) -> None:
+def _assert_passed(name: str, completed: subprocess.CompletedProcess) -> None:
     out = completed.stdout + completed.stderr
     markers = tuple(line for line in completed.stdout.splitlines() if line.startswith("RESULT:"))
     assert completed.returncode == 0, f"{name}: harness exited {completed.returncode}\n{out[-4000:]}"
-    assert markers in ((f"RESULT:{name}:pass",), (f"RESULT:{name}:fail",)), (
+    assert markers != (f"RESULT:{name}:fail",), f"{name}: the invariant did not hold.\n{out[-4000:]}"
+    assert markers == (f"RESULT:{name}:pass",), (
         f"{name}: scenario produced no verdict (hung or crashed).\n"
         f"stdout:\n{completed.stdout[-2000:]}\nstderr:\n{completed.stderr[-2000:]}"
     )
-    # A FAIL verdict is allowed (it is a scorecard row); a missing verdict
-    # or an unexpected crash is a test failure.
 
 
 @pytest.mark.parametrize("name", REQUIRED_SCENARIOS)
-def test_scenario_records_measured_outcome(name: str) -> None:
-    _assert_recorded(name, _run_scenario(name))
+def test_invariant_holds(name: str) -> None:
+    _assert_passed(name, _run_scenario(name))

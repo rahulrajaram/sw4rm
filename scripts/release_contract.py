@@ -44,6 +44,8 @@ CARRIERS = (
     VersionCarrier("documentation/protocol/spec.md", rf"^Version: {V}"),
     VersionCarrier("pyproject.toml", rf'\[project\].*?^version = "{V}"'),
     VersionCarrier("sdks/py_sdk/setup.py", rf'\bversion="{V}"'),
+    VersionCarrier("sdks/py_sdk/reference-services/helm/sw4rm-reference-services/Chart.yaml",
+                   rf'^appVersion: "{V}"'),
     VersionCarrier("sdks/py_sdk/sw4rm/__init__.py", rf'^__version__ = "{V}"'),
     VersionCarrier("sdks/js_sdk/package.json", rf'\A.*?"version": "{V}"'),
     VersionCarrier("sdks/js_sdk/package-lock.json", rf'\A.*?"version": "{V}"'),
@@ -63,6 +65,8 @@ SPEC_DATE = VersionCarrier(
 # Changes here need a version bump, except for proposal drafts and the extension
 # catalog. The policy is in documentation/protocol/extensions/index.md.
 VERSIONED_PATHS = ("protos/*", "sdks/*", "documentation/protocol/*")
+# A release tag is one of these, "-v" and the version: py-v0.6.0.
+RELEASE_TAGS = ("py", "npm", "rs", "ex", "cl")
 UNVERSIONED_PATHS = (
     "documentation/protocol/extensions/SW4-*.md",
     "documentation/protocol/extensions/index.md",
@@ -184,10 +188,30 @@ def _base_version_errors(root: Path, base_ref: str, read: Callable[[str], str],
     previous = CARRIERS[0].read(_git_text(root, base_ref, CARRIERS[0].path))
     current = CARRIERS[0].read(read(CARRIERS[0].path))
     changed = subprocess.check_output(changed_command, cwd=root, text=True).splitlines()
-    needs_bump = any(map(requires_bump, changed))
-    if needs_bump and tuple(map(int, current.split("."))) <= tuple(map(int, previous.split("."))):
+    now, before = (tuple(map(int, version.split("."))) for version in (current, previous))
+    if now < before:
+        return (f"Version {current} must not go below base {previous}",)
+    if now == before and any(map(requires_bump, changed)) and _is_released(root, current):
         return (f"Protocol/SDK changed: version {current} must exceed base {previous}",)
     return ()
+
+
+def tag_errors(root: Path, tag: str) -> tuple[str, ...]:
+    """Check a release tag, or the TestPyPI tag py-test-vX.Y.Z, against the checkout."""
+    version = CARRIERS[0].read((root / CARRIERS[0].path).read_text())
+    allowed = {f"{sdk}-v{version}" for sdk in (*RELEASE_TAGS, "py-test")}
+    return () if tag in allowed else (f"Tag {tag} does not name a release of version {version}",)
+
+
+def _is_released(root: Path, version: str) -> bool:
+    """Whether any SDK was released as this version, going by the release tags.
+
+    An unreleased version can keep collecting changes. A checkout without any
+    release tags cannot tell, so there every version counts as released.
+    """
+    tags = subprocess.check_output(["git", "tag", "--list", *(f"{sdk}-v*" for sdk in RELEASE_TAGS)],
+                                   cwd=root, text=True).split()
+    return not tags or any(f"{sdk}-v{version}" in tags for sdk in RELEASE_TAGS)
 
 
 def resolve_base_ref(root: Path, explicit: str | None = None) -> str:
@@ -241,6 +265,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write-docs", action="store_true", help="Regenerate source-derived reference")
     parser.add_argument("--base-ref", help="Require a version bump relative to this local git ref")
+    parser.add_argument("--tag", help="Require that this release tag names the checkout's version")
     parser.add_argument("--staged", action="store_true", help="Check staged content against the PR base")
     args = parser.parse_args()
     if args.staged and args.write_docs:
@@ -266,6 +291,8 @@ def main() -> int:
             errors += ("Generated reference stale: python scripts/release_contract.py --write-docs",)
         if not schema.exists() or schema.read_text() != expected_schema:
             errors += ("Generated schema stale: python scripts/release_contract.py --write-docs",)
+    if args.tag:
+        errors += tag_errors(ROOT, args.tag)
     if args.base_ref and not args.staged:
         errors += base_version_errors(ROOT, args.base_ref)
     for error in errors:

@@ -49,15 +49,13 @@ jobs:
                --eval '(ql:quickload :fiveam :silent t)' \
                --eval '(asdf:test-system :sw4rm-sdk)'
 
-      - name: Verify examples load
+      # Each one loads the SDK itself. None needs a running service.
+      - name: Run every example
         working-directory: sdks/cl_sdk
         run: |
-          ros run --non-interactive \
-               --eval '(sb-ext:disable-debugger)' \
-               --eval '(push (truename ".") asdf:*central-registry*)' \
-               --eval '(ql:quickload :sw4rm-sdk :silent t)' \
-               --eval '(load "examples/echo-agent.lisp")' \
-               --eval '(load "examples/negotiation-voting.lisp")' \
-               --eval '(load "examples/secret-management.lisp")' \
-               --eval '(format t "~%All examples loaded successfully~%")' \
-               --eval '(uiop:quit 0)'
+          for example in examples/*.lisp; do
+            echo "== $example"
+            timeout 300 ros run --non-interactive \
+                 --eval '(sb-ext:disable-debugger)' \
+                 --eval "(load \"$example\")"
+          done

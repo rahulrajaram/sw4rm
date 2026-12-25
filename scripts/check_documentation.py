@@ -13,8 +13,10 @@ import ast
 import re
 import sys
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable, Optional, Union
+from urllib.parse import unquote
 
 
 @dataclass(frozen=True)
@@ -28,8 +30,10 @@ class Issue:
         return f"{self.path}:{self.line}: {self.kind}: {self.message}"
 
 
-_FENCE_RE = re.compile(r"^\s*```([^\s`]*)\s*$")
+_FENCE_RE = re.compile(r"^\s*```([^\s`]*)(?:\s+[^`]*)?$")
 _LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)", re.MULTILINE)
+# Links to a file of this repository on GitHub must exist in this checkout.
+_REPOSITORY_URLS = tuple(f"https://github.com/rahulrajaram/sw4rm/{kind}/master" for kind in ("blob", "tree"))
 _REF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(<[^>]+>|\S+)", re.MULTILINE)
 _EXTERNAL_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
 _PROTO_NOISE_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
@@ -99,6 +103,8 @@ def check_local_links(root: Path) -> list[Issue]:
         seen: set[tuple[int, str]] = set()
         for match in matches:
             target = _target_path(match.group(1))
+            if target.startswith(_REPOSITORY_URLS):
+                target = "/" + target.split("/master", 1)[1].lstrip("/")
             if not target or target.startswith("#") or _EXTERNAL_RE.match(target):
                 continue
             target = target.split("#", 1)[0].split("?", 1)[0]
@@ -410,16 +416,64 @@ def check_first_agent_python(root: Path) -> list[Issue]:
     return issues
 
 
+# Wording that is wrong as soon as a version is published. Dated records may use it.
+_VERSION_STATUS_RE = re.compile(
+    r"unpublished|not been\s+published|development target|published (?:SDK )?packages:? (?:are|remain)"
+    r"|(?:pip|npm|cargo) (?:install|add) \S*sw4rm\S*(?:==|@)\d", re.IGNORECASE)
+
+
+def check_version_wording(root: Path) -> list[Issue]:
+    issues = []
+    for path in _markdown_files(root):
+        if path.name == "release-verification.md" or _is_versioned_or_extension(path, root):
+            continue
+        text = path.read_text(encoding="utf-8")
+        issues.extend(Issue(_relative(path, root), _line_number(text, match.start()), "version",
+                            f"wording goes stale with a release: {match.group(0)!r}")
+                      for match in _VERSION_STATUS_RE.finditer(text))
+    return issues
+
+
+class _Hrefs(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.targets: list[tuple[int, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        self.targets += [(self.getpos()[0], value) for name, value in attrs if name in ("href", "src") and value]
+
+
+def check_site(site: Path) -> list[Issue]:
+    """Check local links in the built site. MkDocs does not check those in templates."""
+    issues = []
+    for path in sorted(site.rglob("*.html")):
+        if path.name == "404.html":  # Its links depend on the server root.
+            continue
+        parser = _Hrefs()
+        parser.feed(path.read_text(encoding="utf-8"))
+        for line, target in parser.targets:
+            local = unquote(target.split("#", 1)[0].split("?", 1)[0])
+            if not local or _EXTERNAL_RE.match(target):
+                continue
+            candidate = site / local.lstrip("/") if local.startswith("/") else path.parent / local
+            if not (candidate / "index.html" if candidate.is_dir() else candidate).is_file():
+                issues.append(Issue(path.relative_to(site), line, "site", f"target does not exist: {target}"))
+    return issues
+
+
 def check_documentation(root: Union[Path, str]) -> list[Issue]:
     root = Path(root).resolve()
-    return check_local_links(root) + check_proto_snippets(root) + check_claims(root) + check_first_agent_python(root)
+    return check_local_links(root) + check_proto_snippets(root) + check_claims(root) + check_first_agent_python(root) + check_version_wording(root)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="repository root")
+    parser.add_argument("--site", type=Path, help="check the links of this built site instead")
     args = parser.parse_args(argv)
-    issues = check_documentation(args.root)
+    if args.site and not (args.site / "index.html").is_file():
+        parser.error(f"{args.site} holds no built site")
+    issues = check_site(args.site) if args.site else check_documentation(args.root)
     for issue in issues:
         print(issue)
     if issues:
