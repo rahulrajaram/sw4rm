@@ -358,8 +358,9 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         Complete or expire a handoff.
 
         COMPLETED follows ACCEPTED, once the receiving agent has processed the
-        handoff. EXPIRED follows PENDING, when nobody accepted in time. Any
-        other change is refused with success=False.
+        handoff. EXPIRED follows PENDING, when nobody accepted in time; it also
+        succeeds if the handoff is EXPIRED already. Any other change is refused
+        with success=False.
 
         Args:
             request: CompleteHandoffRequest with request_id and status
@@ -393,6 +394,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             if (current_status, new_status) not in (
                 (handoff_pb2.HandoffStatus.ACCEPTED, handoff_pb2.HandoffStatus.COMPLETED),
                 (handoff_pb2.HandoffStatus.PENDING, handoff_pb2.HandoffStatus.EXPIRED),
+                (handoff_pb2.HandoffStatus.EXPIRED, handoff_pb2.HandoffStatus.EXPIRED),
             ):
                 return handoff_pb2.CompleteHandoffResponse(
                     success=False,

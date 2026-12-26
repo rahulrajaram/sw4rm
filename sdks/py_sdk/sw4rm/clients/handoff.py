@@ -39,7 +39,9 @@ def _lookup(handoff_id: str) -> tuple[HandoffRequest, HandoffResponse]:
     ):
         response.accepted = False
         response.status = HandoffStatus.EXPIRED
-        _shared_pending_by_agent[request.to_agent].remove(handoff_id)
+        # The caller may have changed the request since it was stored.
+        if handoff_id in _shared_pending_by_agent[request.to_agent]:
+            _shared_pending_by_agent[request.to_agent].remove(handoff_id)
     return request, response
 
 

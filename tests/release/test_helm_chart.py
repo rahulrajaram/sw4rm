@@ -88,6 +88,14 @@ def test_an_empty_environment_is_allowed():
     assert "ROUTER_PORT" in environment(render("env=null", "services.router.env=null"), "router")
 
 
+def test_a_service_without_a_metrics_port_is_valid():
+    resources = render("services.router.metricsPort=null")
+    assert [port["name"] for port in pod(resources, "router")["containers"][0]["ports"]] == ["grpc"]
+    assert [port["name"] for port in resources["Service", "router"]["spec"]["ports"]] == ["grpc"]
+    assert "REFERENCE_METRICS_PORT" not in environment(resources, "router")
+    assert len(resources["Service", "registry"]["spec"]["ports"]) == 2
+
+
 def test_every_other_value_changes_the_result():
     resources = render("imagePullSecrets[0].name=pull", "image.pullPolicy=Always", "service.type=NodePort",
                        "persistence.size=5Gi", "persistence.storageClass=fast",

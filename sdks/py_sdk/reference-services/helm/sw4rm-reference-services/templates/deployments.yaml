@@ -44,8 +44,10 @@ spec:
           ports:
             - name: grpc
               containerPort: {{ $svc.port }}
+            {{- if $svc.metricsPort }}
             - name: metrics
               containerPort: {{ $svc.metricsPort }}
+            {{- end }}
           env:
             - name: REFERENCE_BIND_HOST
               value: "0.0.0.0"
@@ -53,8 +55,10 @@ spec:
               value: {{ $svc.port | quote }}
             - name: REFERENCE_METRICS_HOST
               value: "0.0.0.0"
+            {{- if $svc.metricsPort }}
             - name: REFERENCE_METRICS_PORT
               value: {{ $svc.metricsPort | quote }}
+            {{- end }}
             - name: REFERENCE_SERVICE_DB_DIR
               value: /var/lib/sw4rm
             {{- if eq $name "scheduler" }}

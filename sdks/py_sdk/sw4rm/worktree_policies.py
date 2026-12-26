@@ -301,9 +301,9 @@ class PersistentWorktreeState:
             if not self._policy.before_unbind(self._binding):
                 return False
 
+            former_binding = self._binding  # a switch can expire during the save
             self._persistence.save_binding(None)
             self._clear_switch_timer()
-            former_binding = self._binding
             self._binding = None
             self._home_binding = None
             self._set_state("UNBOUND")

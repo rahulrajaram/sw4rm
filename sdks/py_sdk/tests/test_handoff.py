@@ -622,6 +622,15 @@ class TestHandoffExpiry:
         with pytest.raises(ValueError, match="EXPIRED"):
             client.accept_handoff(handoff_id)
 
+    def test_a_request_that_was_changed_after_it_was_sent_expires_too(self):
+        client = HandoffClient()
+        request = HandoffRequest("a", "b", "r", timeout=30)
+        handoff_id = client.request_handoff(request).handoff_id
+        request.to_agent = "c"
+        self.now += 30
+        assert client.get_handoff_status(handoff_id).status is HandoffStatus.EXPIRED
+        assert client.get_pending_handoffs("b") == client.get_pending_handoffs("c") == []
+
     def test_an_answer_in_time_stays(self):
         client = HandoffClient()
         in_time = client.request_handoff(HandoffRequest("a", "b", "r", timeout=30)).handoff_id

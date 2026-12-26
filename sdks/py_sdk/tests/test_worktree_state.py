@@ -58,6 +58,28 @@ def test_a_binding_that_cannot_be_saved_does_not_count(path, monkeypatch):
     assert _state(path).current().worktree_id == "home"
 
 
+def test_unbind_reports_the_worktree_that_it_left_if_a_switch_expires_meanwhile(path, monkeypatch):
+    left = []
+
+    class Policy(DefaultWorktreePolicy):
+        def after_unbind(self, binding):
+            left.append(binding.worktree_id)
+
+    state = _state(path, policy=Policy())
+    state.bind("repo", "home")
+    state.request_switch("repo", "away")
+    state.approve_switch(60_000)
+    save = state._persistence.save_binding
+
+    def slow_save(binding):
+        state.revert_to_home()  # what the timer of the switch calls
+        save(binding)
+
+    monkeypatch.setattr(state._persistence, "save_binding", slow_save)
+    assert state.unbind() is True
+    assert (left, state.state, state.current()) == (["away"], "UNBOUND", None)
+
+
 def test_unbind_clears_a_failed_bind(path, monkeypatch):
     state = _state(path)
     monkeypatch.setattr(state._policy, "before_bind", lambda *args: 1 / 0)
