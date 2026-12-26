@@ -335,6 +335,9 @@ console.log(response.model);         // e.g. "openai/gpt-oss-120b"
 console.log(response.usage);         // { input_tokens, output_tokens }
 ```
 
+An answer that uses all of `maxTokens` without any text is an `LlmError`, also while
+streaming. An answer that was cut after some text is returned as it is.
+
 ### Streaming
 
 `streamQuery` returns an `AsyncGenerator<string>` that yields text chunks as

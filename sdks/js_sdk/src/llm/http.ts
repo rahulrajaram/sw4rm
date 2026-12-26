@@ -195,3 +195,9 @@ export function parseObject(text: string): JsonObject | null {
     return null;
   }
 }
+
+/** Throw if the model reached the token limit before it wrote any text. */
+export function requireText(provider: string, stopReason: unknown, hasText: boolean): void {
+  if (hasText || (stopReason !== 'max_tokens' && stopReason !== 'length')) return;
+  throw new LlmError(`${provider} used all of max_tokens before it wrote any text; raise maxTokens`);
+}

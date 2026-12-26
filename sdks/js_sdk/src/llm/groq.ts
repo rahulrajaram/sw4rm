@@ -21,7 +21,7 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
-import { parseObject, postForSse, postJson, readKeyFile, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
+import { parseObject, postForSse, postJson, readKeyFile, requireText, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
@@ -148,10 +148,13 @@ export class GroqClient implements LlmClient {
     this.rateLimiter.recordSuccess();
 
     // Parse OpenAI-compatible response
-    const message = firstChoice(data)?.['message'] as JsonObject | undefined;
+    const choice = firstChoice(data);
+    const message = choice?.['message'] as JsonObject | undefined;
+    const content = (message?.['content'] as string) ?? '';
+    requireText('Groq', choice?.['finish_reason'], content.trim() !== '');
     const usage = data['usage'] as JsonObject | undefined;
     return {
-      content: (message?.['content'] as string) ?? '',
+      content,
       model: (data['model'] as string) ?? opts?.model ?? this.defaultModel,
       usage: usage
         ? {
@@ -173,9 +176,12 @@ export class GroqClient implements LlmClient {
    */
   async *streamQuery(prompt: string, opts?: QueryOptions): AsyncGenerator<string> {
     const request = await this.request(prompt, opts, { stream: true });
+    let stopReason: unknown;
+    let hasText = false;
     for await (const payload of postForSse(request)) {
       if (payload === '[DONE]') {
         this.rateLimiter.recordSuccess();
+        requireText('Groq', stopReason, hasText);
         return;
       }
       const chunk = parseObject(payload);
@@ -183,9 +189,14 @@ export class GroqClient implements LlmClient {
       if (error) {
         throw this.mapError(200, chunk, String(error['message'] ?? 'the stream reported an error'));
       }
-      const delta = chunk && (firstChoice(chunk)?.['delta'] as JsonObject | undefined);
+      const choice = chunk ? firstChoice(chunk) : undefined;
+      stopReason = choice?.['finish_reason'] ?? stopReason;
+      const delta = choice?.['delta'] as JsonObject | undefined;
       const content = delta?.['content'] as string | undefined;
-      if (content) yield content;
+      if (content) {
+        hasText ||= content.trim() !== '';
+        yield content;
+      }
     }
   }
 

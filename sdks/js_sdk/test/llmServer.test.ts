@@ -52,16 +52,28 @@ const providers = [
     create: (url: string, timeoutMs = 5000) => pointedAt(url, new AnthropicClient({ apiKey: KEY, timeoutMs })),
     chunk: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'part' } },
     tooLong: { error: { type: 'invalid_request_error', message: 'prompt is too long: 9 > 8' } },
+    cut: (text: string) => ({ content: [{ type: 'text', text }], stop_reason: 'max_tokens' }),
+    cutEvents: (text: string) => [
+      { type: 'content_block_delta', delta: { type: 'text_delta', text } },
+      { type: 'message_delta', delta: { stop_reason: 'max_tokens' } },
+      { type: 'message_stop' },
+    ],
   },
   {
     name: 'Groq',
     create: (url: string, timeoutMs = 5000) => pointedAt(url, new GroqClient({ apiKey: KEY, timeoutMs })),
     chunk: { choices: [{ delta: { content: 'part' } }] },
     tooLong: { error: { message: 'Please reduce the length: context length exceeded' } },
+    cut: (text: string) => ({ choices: [{ message: { content: text }, finish_reason: 'length' }] }),
+    cutEvents: (text: string) => [
+      { choices: [{ delta: { content: text } }] },
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+      '[DONE]',
+    ],
   },
 ];
 
-describe.each(providers)('$name against a local server', ({ create, chunk, tooLong }) => {
+describe.each(providers)('$name against a local server', ({ create, chunk, tooLong, cut, cutEvents }) => {
   const read = async (client: AnthropicClient | GroqClient, stream: boolean) => {
     if (!stream) return [(await client.query('the prompt')).content];
     const parts: string[] = [];
@@ -79,6 +91,20 @@ describe.each(providers)('$name against a local server', ({ create, chunk, tooLo
       expect(String(error)).toContain('redirect');
     }
     expect(contacted).toBe(0);
+  });
+
+  it('reports an answer that reached the token limit before any text', async () => {
+    let text = '';
+    const url = await serve((_request, response, body) => {
+      const events = cutEvents(text).map((event) => (typeof event === 'string' ? event : JSON.stringify(event)));
+      response.end(JSON.parse(body).stream
+        ? events.map((event) => `data: ${event}\n\n`).join('') : JSON.stringify(cut(text)));
+    });
+    for (const stream of [false, true]) {
+      for (text of ['', ' \n']) await expect(read(create(url), stream)).rejects.toThrow('max_tokens');
+      text = 'cut'; // Text that was cut is still text.
+      await expect(read(create(url), stream)).resolves.toEqual(['cut']);
+    }
   });
 
   it('times out when the reply stalls after it started', async () => {
