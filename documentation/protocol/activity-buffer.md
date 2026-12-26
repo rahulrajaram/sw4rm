@@ -462,6 +462,7 @@ from sw4rm import constants as C
 import uuid
 
 from sw4rm.activity_buffer import PersistentActivityBuffer
+from sw4rm.exceptions import BufferFullError
 from sw4rm.persistence import JSONFilePersistence
 
 def startup_reconciliation():
@@ -482,7 +483,12 @@ def startup_reconciliation():
         retry = {**record.envelope, "message_id": str(uuid.uuid4()),
                  "retry_count": record.envelope.get("retry_count", 0) + 1}
         # Its ACK will name the new ID. Track that one, and close the old record.
-        buffer.record_outgoing(retry)
+        try:
+            buffer.record_outgoing(retry)
+        except BufferFullError:
+            # Nothing was sent or changed. Start again with a larger max_items.
+            print("The buffer is full. The other messages are not retried.")
+            break
         buffer.ack({"ack_for_message_id": record.message_id, "ack_stage": "FAILED",
                     "note": f"retried as {retry['message_id']}"})
         buffer.flush()

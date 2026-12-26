@@ -209,13 +209,18 @@ for record in manager.reconcile_acks():
     print(record.message_id, record.ack_stage, record.ack_note)
 
 
+def handle(envelope: dict) -> None:
+    """Your code for other messages. If it raises, they are not acknowledged and come again."""
+    print(envelope["payload"])
+
+
 def read_acks() -> None:
     """The one loop of this agent that reads its stream."""
     for item in router.stream_incoming("my-agent"):
         fields = item.msg.DESCRIPTOR.fields
         envelope = {field.name: getattr(item.msg, field.name) for field in fields}
         if manager.process_incoming_ack(envelope) is None:
-            pass  # Not an ACK for a message of ours. Handle other messages here.
+            handle(envelope)  # Not an ACK for a message of ours.
         router.ack_delivery("my-agent", item.seq, item.msg.message_id)
 ```
 
@@ -224,8 +229,8 @@ own stream, so also run `read_acks`, for example in a thread. Without `RECEIVED`
 within 10 seconds, `reconcile_acks()` marks a message `TIMED_OUT`. Nothing calls it
 for you.
 
-To retry, send a new envelope with the same `idempotency_token` and a higher
-`retry_count`. The receiver's `MessageProcessor` runs the handler once for a token
+To retry, send a new envelope with the same `idempotency_token` and `correlation_id`
+and a higher `retry_count`. The receiver's `MessageProcessor` runs the handler once for a token
 that was fulfilled or rejected. To reply, build an envelope with the request's
 `correlation_id`.
 

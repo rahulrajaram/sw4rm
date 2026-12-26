@@ -162,7 +162,8 @@ what happened to the request.
 ### Health
 
 `GET /healthz` answers 200 while the router is connected and the gateway's streams
-from it are open, and 503 otherwise. Compose uses it.
+from it are open, and 503 otherwise. Compose uses it. For a moment at startup it can answer
+200 before the streams are open; a request that comes then waits for its stream.
 
 ## Agent Card Generation
 
