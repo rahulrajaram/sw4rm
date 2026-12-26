@@ -122,6 +122,13 @@ does that.
   own protection.
 - Ctrl+C, SIGTERM and a preemption request stop the agent: the handler gets 8 seconds to
   finish, then `on_shutdown` runs, the agent deregisters and `run` returns `Ok`.
+- To request preemption, send a CONTROL message with content type `application/json` and
+  this payload. `reason` is optional. Without `to`, every agent that gets the message stops.
+
+  ```json
+  {"type": "PREEMPT_REQUEST", "to": "echo-1", "reason": "maintenance"}
+  ```
+
 - `run` returns an error when the message stream ends, or when a handler panics. Restart
   the agent then, for example with a supervisor.
 - Messages are handled one at a time. A connection that has silently died is noticed after

@@ -169,11 +169,13 @@ defmodule Sw4rm.LLM.Http do
 
   @doc "Turn text and metadata into a response. An answer that was cut before any text is an error."
   @spec response(String.t(), boolean(), map()) :: {:ok, Client.response()} | {:error, term()}
-  def response("", true, _response) do
-    {:error,
-     {:api_error, 200,
-      "the answer reached max_tokens before any text; allow more with :max_tokens"}}
+  def response(text, cut?, response) do
+    if cut? and String.trim(text) == "" do
+      {:error,
+       {:api_error, 200,
+        "the answer reached max_tokens before any text; allow more with :max_tokens"}}
+    else
+      {:ok, Map.put(response, :content, text)}
+    end
   end
-
-  def response(text, _cut?, response), do: {:ok, Map.put(response, :content, text)}
 end

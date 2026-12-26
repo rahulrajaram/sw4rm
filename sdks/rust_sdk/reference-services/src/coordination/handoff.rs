@@ -255,12 +255,13 @@ impl HandoffService for HandoffServiceImpl {
                 let before = handoff.status;
                 let allowed = match status {
                     HandoffStatus::Completed => before == HandoffStatus::Accepted,
-                    _ => before == HandoffStatus::Pending,
+                    // It can have expired by itself already, or in an earlier call.
+                    _ => matches!(before, HandoffStatus::Pending | HandoffStatus::Expired),
                 };
                 if allowed {
                     handoff.status = status;
                     let name = status.as_str_name();
-                    (true, format!("Handoff {request_id:?} marked as {name}"))
+                    (true, format!("Handoff '{request_id}' marked as {name}"))
                 } else {
                     let (before, status) = (before.as_str_name(), status.as_str_name());
                     let message =
@@ -273,7 +274,7 @@ impl HandoffService for HandoffServiceImpl {
                 "status must be COMPLETED or EXPIRED".to_string(),
             ),
         };
-        info!("{}", message);
+        info!("{:?}", message);
         Ok(Response::new(CompleteHandoffResponse { success, message }))
     }
 
@@ -344,12 +345,20 @@ mod tests {
     }
 
     async fn finish(service: &HandoffServiceImpl, id: &str, status: HandoffStatus) -> bool {
+        complete(service, id, status).await.success
+    }
+
+    async fn complete(
+        service: &HandoffServiceImpl,
+        id: &str,
+        status: HandoffStatus,
+    ) -> CompleteHandoffResponse {
         let request = CompleteHandoffRequest {
             request_id: id.into(),
             status: status as i32,
         };
         let answer = service.complete_handoff(Request::new(request)).await;
-        answer.unwrap().into_inner().success
+        answer.unwrap().into_inner()
     }
 
     #[tokio::test]
@@ -386,6 +395,21 @@ mod tests {
         };
         let pending = service.get_pending_handoffs(Request::new(query)).await;
         assert!(pending.unwrap().into_inner().pending_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_expired_handoff_can_be_marked_as_expired() {
+        let service = HandoffServiceImpl::new();
+        request(&service, "late", 1).await;
+        request(&service, "pending", 0).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for id in ["late", "late", "pending", "pending"] {
+            let answer = complete(&service, id, HandoffStatus::Expired).await;
+            assert!(answer.success, "{answer:?}");
+            assert_eq!(answer.message, format!("Handoff '{id}' marked as EXPIRED"));
+            assert_eq!(service.get_status(id), Some(HandoffStatus::Expired as i32));
+        }
+        assert!(!finish(&service, "late", HandoffStatus::Completed).await);
     }
 
     #[tokio::test]

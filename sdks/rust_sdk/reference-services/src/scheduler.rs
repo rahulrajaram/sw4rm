@@ -53,7 +53,7 @@ impl SchedulerService for SchedulerServiceImpl {
             return Ok(Response::new(SubmitTaskResponse {
                 accepted: false,
                 reason: format!(
-                    "priority {} is outside -19 (highest) to 20 (lowest)",
+                    "VALIDATION_ERROR: priority {} is outside -19 (highest) to 20 (lowest)",
                     req.priority
                 ),
             }));
@@ -183,7 +183,9 @@ mod tests {
                 ..Default::default()
             };
             let answer = service.submit_task(Request::new(request)).await.unwrap();
-            assert_eq!(answer.into_inner().accepted, valid, "{priority}");
+            let answer = answer.into_inner();
+            assert_eq!(answer.accepted, valid, "{priority}");
+            assert_eq!(answer.reason.starts_with("VALIDATION_ERROR: "), !valid);
         }
     }
 }

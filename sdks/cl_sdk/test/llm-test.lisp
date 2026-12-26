@@ -575,7 +575,7 @@ status, a body and optionally a list of header lines."
                                       (let ((octets (babel:string-to-octets body :encoding :utf-8)))
                                         (write-sequence
                                          (babel:string-to-octets
-                                          (format nil "HTTP/1.1 ~D X~C~C~{~A~C~:*~C~}Content-Type: application/json~C~CContent-Length: ~D~C~CConnection: close~C~C~C~C"
+                                          (format nil "HTTP/1.1 ~D X~C~C~{~A~C~}Content-Type: application/json~C~CContent-Length: ~D~C~CConnection: close~C~C~C~C"
                                                   status #\Return #\Newline
                                                   (loop for header in headers
                                                         collect (format nil "~A~C" header #\Return)
@@ -655,6 +655,7 @@ status, a body and optionally a list of header lines."
                       "{\"model\":\"m\",\"stop_reason\":\"end_turn\"}"
                       "{\"content\":{\"type\":\"text\",\"text\":\"x\"}}"
                       "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"\"}}]}"
+                      "{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\" \\n\"}}]}"
                       (subseq *claude-reply* 0 60)
                       "{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}]}"))
     (with-http-server (url requests 200 body)

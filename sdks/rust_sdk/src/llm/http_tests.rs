@@ -179,10 +179,12 @@ async fn an_answer_that_ends_before_any_text_is_an_error() {
     let reply = r#"{"content":[],"stop_reason":"max_tokens","choices":[{"message":{"content":""},"finish_reason":"length"}]}"#;
     let ends = [
         events(&[
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"\n"}}"#,
             r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
             r#"{"type":"message_stop"}"#,
         ]),
         events(&[
+            r#"{"choices":[{"delta":{"content":"\n"}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
             "[DONE]",
         ]),
@@ -224,6 +226,21 @@ async fn a_stream_is_complete_or_an_error() {
             assert!(error.contains(expected), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_last_text_can_come_with_the_stop_reason() {
+    let last = |text, reason| {
+        let choice = serde_json::json!({"delta": {"content": text}, "finish_reason": reason});
+        events(&[&serde_json::json!({"choices": [choice]}).to_string()])
+    };
+    let stub = Stub::start(last("yes", "stop")).await;
+    let (text, error) = stream(&*groq(&stub)).await;
+    assert_eq!((text.as_str(), error.is_none()), ("yes", true));
+
+    let stub = Stub::start(last(" ", "length")).await;
+    let (_, error) = stream(&*groq(&stub)).await;
+    assert!(error.unwrap().to_string().contains("max_tokens"));
 }
 
 #[tokio::test]

@@ -373,7 +373,8 @@ describe('one writer per activity file', () => {
   const open = (file: string) => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
 
   it('does not overwrite a newer buffer when both opened the file before its directory existed', () => {
-    const file = path.join(path.dirname(tempFile()), 'later', 'activity.json');
+    const temp = tempFile();
+    const file = path.join(path.dirname(temp), 'later', path.basename(temp));
     const open = () => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
     const older = open();
     const newer = open();
@@ -417,5 +418,26 @@ describe('one writer per activity file', () => {
       await once(child, 'exit');
     }
     expect(open(file).size).toBe(1);
+  }, 60_000);
+
+  it.runIf(process.platform === 'linux')('lets another process in after a failed load, but not after a good one', () => {
+    const source = path.resolve(import.meta.dirname, '../src/persistentActivityBuffer.ts');
+    const tsx = createRequire(import.meta.url).resolve('tsx');
+    const elsewhere = (file: string) => spawnSync(process.execPath, ['--import', tsx, '--input-type=module', '-e', `
+      const { PersistentActivityBuffer, JSONFilePersistence } = await import(${JSON.stringify(source)});
+      new PersistentActivityBuffer({ persistence: new JSONFilePersistence(${JSON.stringify(file)}) });
+    `], { encoding: 'utf-8' }).stderr;
+    const file = tempFile();
+    fs.writeFileSync(file, '{');
+    expect(() => open(file)).toThrow('corrupted');
+    expect(elsewhere(file)).toContain('corrupted');
+
+    fs.unlinkSync(file);
+    const first = open(file);
+    first.recordIncoming({ message_id: 'a' });
+    first.flush();
+    fs.writeFileSync(file, '{');
+    expect(() => open(file)).toThrow('corrupted'); // The first buffer took the lock before.
+    expect(elsewhere(file)).toContain('is in use');
   }, 60_000);
 });

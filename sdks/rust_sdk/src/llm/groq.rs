@@ -422,18 +422,12 @@ fn read_event(data: &str) -> Event {
     if let Some(error) = json.get("error") {
         return Event::Failed(LlmError::Api(format!("Groq stream error: {error}")));
     }
-    if let Some(text) = json
-        .pointer("/choices/0/delta/content")
-        .and_then(|v| v.as_str())
-        .filter(|text| !text.is_empty())
-    {
-        return Event::Text(text.to_string());
-    }
-    match json
-        .pointer("/choices/0/finish_reason")
-        .and_then(|v| v.as_str())
-    {
-        Some(reason) => Event::Stopped(reason.to_string()),
-        None => Event::Other,
+    let field = |path| json.pointer(path).and_then(|v| v.as_str()).map(String::from);
+    let text = field("/choices/0/delta/content").filter(|text| !text.is_empty());
+    match (text, field("/choices/0/finish_reason")) {
+        (Some(text), Some(reason)) => Event::LastText(text, reason),
+        (Some(text), None) => Event::Text(text),
+        (None, Some(reason)) => Event::Stopped(reason),
+        (None, None) => Event::Other,
     }
 }

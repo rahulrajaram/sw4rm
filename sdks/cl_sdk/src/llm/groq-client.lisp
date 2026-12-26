@@ -136,7 +136,8 @@ Signals:
            (usage (when usage-data
                     (list :input-tokens (or (getf usage-data :|prompt_tokens|) 0)
                           :output-tokens (or (getf usage-data :|completion_tokens|) 0)))))
-      (when (and (equal (getf choice :|finish_reason|) "length") (string= content ""))
+      (when (and (equal (getf choice :|finish_reason|) "length")
+                 (string= "" (string-trim '(#\Space #\Tab #\Newline #\Return) content)))
         (error 'llm-error
                :message "Groq reached max_tokens before it wrote any text. Raise :max-tokens"))
       (make-llm-response :content content

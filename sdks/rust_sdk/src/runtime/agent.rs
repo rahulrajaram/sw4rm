@@ -15,6 +15,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 
 /// Base trait for SW4RM agents
@@ -139,6 +140,8 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 pub struct AgentRuntime {
     config: AgentConfig,
     preemption: PreemptionManager,
+    /// What was asked of these managers has already ended a run.
+    ended_by: Vec<(PreemptionManager, usize)>,
     registry_client: Option<RegistryClient>,
     router_client: Option<RouterClient>,
     scheduler_client: Option<SchedulerClient>,
@@ -152,7 +155,8 @@ fn is_for_another(envelope: &EnvelopeData, agent_id: &str) -> bool {
     let to = payload
         .ok()
         .and_then(|p| p.get("to")?.as_str().map(String::from));
-    to.is_some_and(|to| to != agent_id)
+    // A blank name names nobody.
+    to.is_some_and(|to| !to.trim().is_empty() && to != agent_id)
 }
 
 /// Whether handling the message again would fail the same way.
@@ -223,6 +227,7 @@ impl AgentRuntime {
         Self {
             config,
             preemption: PreemptionManager::new(),
+            ended_by: Vec::new(),
             registry_client: None,
             router_client: None,
             scheduler_client: None,
@@ -311,23 +316,39 @@ impl AgentRuntime {
     /// supervisor can start the agent again. The router ends the stream when it stops
     /// or when another process connects with the same agent ID. The agent then stays
     /// registered, because the registration may belong to that other process.
+    ///
+    /// The runtime can run again after it stopped. What stopped one run does not stop
+    /// the next, but a preemption requested in between does.
     pub async fn run<A>(&mut self, mut agent: A) -> Result<()>
     where
         A: Agent + 'static,
     {
+        for (manager, changes) in self.ended_by.drain(..) {
+            manager.clear_up_to(changes);
+        }
         self.init().await?;
         self.register().await?;
         catch_panic("on_startup", agent.on_startup()).await??;
 
-        let heartbeats = self.start_heartbeat_task();
+        let (stop_heartbeats, stopped) = oneshot::channel();
+        let heartbeats = self.start_heartbeat_task(stopped);
         let result = self.process_messages(&mut agent).await;
-        heartbeats.abort();
+        drop(stop_heartbeats);
+        if result.is_err() {
+            heartbeats.abort();
+        } else {
+            let managers = [&self.preemption, agent.preemption_manager()];
+            self.ended_by = managers.map(|m| (m.clone(), m.changes())).into();
+        }
 
         let shutdown = catch_panic("on_shutdown", agent.on_shutdown()).await;
         if let Err(error) = shutdown.and_then(|result| result) {
             tracing::error!("on_shutdown failed: {}", error);
         }
         result?;
+
+        // A registration that is still on its way must not come after the end of it.
+        let _ = heartbeats.await;
 
         // Deregister agent
         if let Some(client) = &mut self.registry_client {
@@ -340,8 +361,12 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Start heartbeat task
-    fn start_heartbeat_task(&self) -> tokio::task::JoinHandle<()> {
+    /// Start heartbeat task. It ends between two heartbeats, once `stopped` is dropped
+    /// at the other end.
+    fn start_heartbeat_task(
+        &self,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
         let agent_id = self.config.agent_id.clone();
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(1));
         let registry_endpoint = self.config.endpoints.registry.clone();
@@ -355,7 +380,11 @@ impl AgentRuntime {
             let mut connected = None;
 
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return,
+                    _ = interval.tick() => {}
+                }
 
                 let client = match &mut connected {
                     Some(client) => client,

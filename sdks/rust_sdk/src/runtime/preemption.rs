@@ -55,6 +55,8 @@ pub struct PreemptionManager {
     open_guards: Arc<AtomicUsize>,
     /// Told when a request, a deadline or the end of a section changes the answer.
     changed: Arc<Notify>,
+    /// How many requests and deadlines there have been.
+    changes: Arc<AtomicUsize>,
 }
 
 impl PreemptionManager {
@@ -63,6 +65,7 @@ impl PreemptionManager {
             state: Arc::new(Mutex::new(PreemptionState::new())),
             open_guards: Arc::new(AtomicUsize::new(0)),
             changed: Arc::new(Notify::new()),
+            changes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -101,6 +104,7 @@ impl PreemptionManager {
     pub fn request_preemption(&self, reason: Option<String>) {
         if let Ok(mut state) = self.state.lock() {
             state.request_preemption(reason);
+            self.changes.fetch_add(1, Ordering::SeqCst);
         }
         self.changed.notify_waiters();
     }
@@ -109,6 +113,7 @@ impl PreemptionManager {
     pub fn set_deadline(&self, deadline_ms: u64) {
         if let Ok(mut state) = self.state.lock() {
             state.with_deadline(deadline_ms);
+            self.changes.fetch_add(1, Ordering::SeqCst);
         }
         self.changed.notify_waiters();
     }
@@ -117,6 +122,21 @@ impl PreemptionManager {
     pub fn clear_preemption(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.clear();
+        }
+    }
+
+    /// A number that every new request or deadline changes.
+    pub(crate) fn changes(&self) -> usize {
+        self.changes.load(Ordering::SeqCst)
+    }
+
+    /// Clear what was requested before [`Self::changes`] returned `changes`, unless
+    /// something was requested since.
+    pub(crate) fn clear_up_to(&self, changes: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            if self.changes() == changes {
+                state.clear();
+            }
         }
     }
 
