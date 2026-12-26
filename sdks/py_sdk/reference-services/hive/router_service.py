@@ -198,12 +198,14 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                 self._message_ready[agent_id].set()
         for copy in expired:
             logging.warning(
-                f"Redelivering message {copy.message_id!r} (seq={copy.seq}) to {copy.agent_id!r}: "
+                f"Redelivering message {copy.message_id[:256]!r} (seq={copy.seq}) "
+                f"to {copy.agent_id[:256]!r}: "
                 f"not acknowledged within the lease of {self.delivery_lease_seconds}s"
             )
         for copy in dropped:
             logging.warning(
-                f"Dropped message {copy.message_id!r} (seq={copy.seq}) for {copy.agent_id!r}: ttl_expired"
+                f"Dropped message {copy.message_id[:256]!r} (seq={copy.seq}) "
+                f"for {copy.agent_id[:256]!r}: ttl_expired"
             )
         return len(expired)
 
@@ -287,7 +289,9 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
 
         full = [agent_id for agent_id in recipients if agent_id not in queued]
         for agent_id in full:
-            logging.warning(f"Queue full for {agent_id!r}: message {message_id!r} not queued for it")
+            logging.warning(
+                f"Queue full for {agent_id[:256]!r}: message {message_id[:256]!r} not queued for it"
+            )
         if not queued:
             return self._refuse(
                 envelope, f"BUFFER_FULL: the queues of all {len(full)} recipients are full"
@@ -295,13 +299,14 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         reason = f"Message queued for {len(queued)} recipients"
         if full:
             reason += f"; skipped {len(full)} recipients with full queues"
-        logging.info(f"Message {message_id!r} from {producer_id!r}: {reason}")
+        logging.info(f"Message {message_id[:256]!r} from {producer_id[:256]!r}: {reason}")
         return router_pb2.SendMessageResponse(accepted=True, reason=reason)
 
     @staticmethod
     def _refuse(envelope, reason: str) -> router_pb2.SendMessageResponse:
         logging.warning(
-            f"Refused message {envelope.message_id[:256]!r} from {envelope.producer_id[:256]!r}: {reason}"
+            f"Refused message {envelope.message_id[:256]!r} from {envelope.producer_id[:256]!r}: "
+            f"{reason[:1024]}"  # quotes IDs already
         )
         return router_pb2.SendMessageResponse(accepted=False, reason=reason)
 
@@ -317,18 +322,18 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             recorded = self._state_store.ack_delivery(int(request.seq), request.agent_id)
         if not recorded:
             logging.debug(
-                f"Delivery ack for unknown seq={request.seq} agent={request.agent_id} "
+                f"Delivery ack for unknown seq={request.seq} agent={request.agent_id[:256]!r} "
                 "(already acked or expired for redelivery)"
             )
         elif outcome == router_pb2.DELIVERY_ACK_OUTCOME_PERMANENT_FAILURE:
             logging.warning(
-                f"Consumer {request.agent_id} reported permanent failure for seq={request.seq}; "
+                f"Consumer {request.agent_id[:256]!r} reported permanent failure for seq={request.seq}; "
                 "row released (no retry)"
             )
         else:
             logging.info(
-                f"Delivery acked: seq={request.seq} agent={request.agent_id} "
-                f"message={request.message_id or '-'}"
+                f"Delivery acked: seq={request.seq} agent={request.agent_id[:256]!r} "
+                f"message={request.message_id[:256]!r}"
             )
         return router_pb2.DeliveryAckResponse(recorded=recorded)
 
@@ -350,7 +355,7 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                     problem = "oversized"  # stored by a version that did not check
                 except DecodeError:
                     problem = "unreadable"
-                logging.error(f"Discarding {problem} message seq={seq} for {agent_id}")
+                logging.error(f"Discarding {problem} message seq={seq} for {agent_id[:256]!r}")
                 self._state_store.discard_message(seq)
 
     def _stream_queue(self, agent_id: str, context):
@@ -368,7 +373,7 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
             if item is not None:
                 yield item
                 logging.debug(
-                    f"Streamed message seq={item.seq} to {agent_id} (in-flight, awaiting ack)"
+                    f"Streamed message seq={item.seq} to {agent_id[:256]!r} (in-flight, awaiting ack)"
                 )
 
     def StreamIncoming(self, request, context):
@@ -381,12 +386,14 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
         if not agent_id:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "agent_id is empty")
 
-        logging.info(f"Starting message stream for agent: {agent_id}")
+        logging.info(f"Starting message stream for agent: {agent_id[:256]!r}")
 
         with self._shutdown_manager.track_request("StreamIncoming"):
             with self.lock:
                 if sum(map(len, self.active_streams.values())) >= self.max_streams:
-                    logging.warning(f"Refused a stream for {agent_id}: {self.max_streams} are open")
+                    logging.warning(
+                        f"Refused a stream for {agent_id[:256]!r}: {self.max_streams} are open"
+                    )
                     context.abort(
                         grpc.StatusCode.RESOURCE_EXHAUSTED,
                         f"The router already serves its limit of {self.max_streams} streams",
@@ -404,12 +411,12 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                 context.send_initial_metadata(())
                 yield from self._stream_queue(agent_id, context)
             except Exception as e:
-                logging.error(f"Error streaming to {agent_id}: {e}")
+                logging.error(f"Error streaming to {agent_id[:256]!r}: {e}")
             finally:
                 with self.lock:
                     if context in self.active_streams.get(agent_id, []):
                         self.active_streams[agent_id].remove(context)
-                logging.info(f"Stream ended for agent: {agent_id}")
+                logging.info(f"Stream ended for agent: {agent_id[:256]!r}")
 
     def get_status(self):
         """Get router status (for debugging)."""
@@ -486,7 +493,9 @@ def serve():
         try:
             logging.info(f"Final state: {router_service.get_status()}")
             for msg in router_service.get_recent_messages(5):
-                logging.info(f"  Recent message: {msg['message_id']} from {msg['producer_id']}")
+                logging.info(
+                    f"  Recent message: {msg['message_id'][:256]!r} from {msg['producer_id'][:256]!r}"
+                )
         except Exception:  # a busy database must not stop the shutdown
             logging.exception("Could not read the final router state")
         router_service._shutdown_manager.stop_server(

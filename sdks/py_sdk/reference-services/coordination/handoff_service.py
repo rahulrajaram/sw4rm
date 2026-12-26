@@ -93,7 +93,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
         ):
             self._status[request_id] = handoff_pb2.HandoffStatus.EXPIRED
             self._remove_pending(request_id)
-            logger.info(f"Handoff expired: {request_id}")
+            logger.info(f"Handoff expired: {request_id[:256]!r}")
 
     def _remove_pending(self, request_id: str) -> None:
         self._pending_by_agent[self._requests[request_id].to_agent].pop(request_id, None)
@@ -169,7 +169,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             self._pending_by_agent.setdefault(to_agent, {})[request_id] = None
 
             logger.info(
-                f"Handoff requested: {request_id} from {from_agent} to {to_agent}"
+                f"Handoff requested: {request_id[:256]!r} from {from_agent[:256]!r} "
+                f"to {to_agent[:256]!r}"
             )
 
         return common_pb2.Empty()
@@ -234,7 +235,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             self._remove_pending(request_id)
 
             logger.info(
-                f"Handoff accepted: {request_id} by {request.accepting_agent}"
+                f"Handoff accepted: {request_id[:256]!r} by {request.accepting_agent[:256]!r}"
             )
 
         return common_pb2.Empty()
@@ -301,7 +302,8 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             self._remove_pending(request_id)
 
             logger.info(
-                f"Handoff rejected: {request_id}, reason: {request.rejection_reason}"
+                f"Handoff rejected: {request_id[:256]!r}, "
+                f"reason: {request.rejection_reason[:256]!r}"
             )
 
         return common_pb2.Empty()
@@ -340,7 +342,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
                 pending_requests.append(self._requests[request_id])
 
             logger.debug(
-                f"GetPendingHandoffs for {agent_id}: {len(pending_requests)} pending"
+                f"GetPendingHandoffs for {agent_id[:256]!r}: {len(pending_requests)} pending"
             )
 
         return handoff_pb2.GetPendingHandoffsResponse(
@@ -404,7 +406,7 @@ class HandoffServiceImpl(handoff_pb2_grpc.HandoffServiceServicer):
             self._remove_pending(request_id)
             status_name = handoff_pb2.HandoffStatus.Name(new_status)
             logger.info(
-                f"Handoff completed: {request_id} with status {status_name}"
+                f"Handoff completed: {request_id[:256]!r} with status {status_name}"
             )
 
         return handoff_pb2.CompleteHandoffResponse(

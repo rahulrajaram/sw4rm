@@ -120,7 +120,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             try:
                 proposal.ParseFromString(blob)
             except Exception:
-                logger.warning("Skipping unparseable persisted proposal %s", artifact_id)
+                logger.warning("Skipping unparseable persisted proposal %r", artifact_id[:256])
                 continue
             self._proposals[artifact_id] = proposal
             self._votes.setdefault(artifact_id, [])
@@ -133,7 +133,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
                     vote.ParseFromString(blob)
                 except Exception:
                     logger.warning(
-                        "Skipping unparseable persisted vote for %s", artifact_id
+                        "Skipping unparseable persisted vote for %r", artifact_id[:256]
                     )
                     continue
                 if vote.critic_id in seen:
@@ -146,7 +146,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
                 decision.ParseFromString(blob)
             except Exception:
                 logger.warning(
-                    "Skipping unparseable persisted decision %s", artifact_id
+                    "Skipping unparseable persisted decision %r", artifact_id[:256]
                 )
                 continue
             self._decisions[artifact_id] = decision
@@ -208,8 +208,8 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             self._votes[artifact_id] = []
 
             logger.info(
-                f"Proposal submitted: {artifact_id} by {proposal.producer_id} "
-                f"in room {negotiation_room_id}"
+                f"Proposal submitted: {artifact_id[:256]!r} by {proposal.producer_id[:256]!r} "
+                f"in room {negotiation_room_id[:256]!r}"
             )
 
         return negotiation_room_pb2.SubmitProposalResponse(
@@ -299,7 +299,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
             )
             self._votes[artifact_id].append(vote)
             logger.info(
-                f"Vote submitted: {critic_id} for {artifact_id} "
+                f"Vote submitted: {critic_id[:256]!r} for {artifact_id[:256]!r} "
                 f"(score={vote.score}, confidence={vote.confidence})"
             )
 
@@ -340,7 +340,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
                 return negotiation_room_pb2.GetVotesResponse()
 
             votes = self._votes.get(artifact_id, [])
-            logger.debug(f"GetVotes: {artifact_id} has {len(votes)} votes")
+            logger.debug(f"GetVotes: {artifact_id[:256]!r} has {len(votes)} votes")
 
         return negotiation_room_pb2.GetVotesResponse(
             votes=votes,
@@ -380,9 +380,9 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
 
             decision = self._decisions.get(artifact_id)
             if decision:
-                logger.debug(f"GetDecision: {artifact_id} -> {decision.outcome}")
+                logger.debug(f"GetDecision: {artifact_id[:256]!r} -> {decision.outcome}")
             else:
-                logger.debug(f"GetDecision: {artifact_id} -> no decision yet")
+                logger.debug(f"GetDecision: {artifact_id[:256]!r} -> no decision yet")
 
         return negotiation_room_pb2.GetDecisionResponse(
             decision=decision
@@ -505,7 +505,7 @@ class NegotiationRoomServiceImpl(negotiation_room_pb2_grpc.NegotiationRoomServic
 
             outcome_name = negotiation_room_pb2.DecisionOutcome.Name(decision.outcome)
             logger.info(
-                f"Decision stored: {artifact_id} -> {outcome_name}"
+                f"Decision stored: {artifact_id[:256]!r} -> {outcome_name}"
             )
 
         return True

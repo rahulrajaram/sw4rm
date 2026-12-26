@@ -121,7 +121,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
             now = time.time()
             with self.lock:
                 if agent_id in self.agents:
-                    logging.warning(f"Agent {agent_id} already registered, updating")
+                    logging.warning(f"Agent {agent_id[:256]!r} already registered, updating")
 
                 record = {
                     "agent_id": agent_id,
@@ -147,7 +147,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                 self.agents[agent_id] = record
                 self._heard_from(agent_id)
 
-                logging.info(f"Registered agent: {agent_id} ({agent.name})")
+                logging.info(f"Registered agent: {agent_id[:256]!r} ({agent.name[:256]!r})")
 
                 return registry_pb2.RegisterAgentResponse(
                     accepted=True,
@@ -167,7 +167,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
 
             with self.lock:
                 if agent_id not in self.agents:
-                    logging.warning(f"Heartbeat from unregistered agent: {agent_id}. It must register again.")
+                    logging.warning(f"Heartbeat from unregistered agent: {agent_id[:256]!r}. It must register again.")
                     return registry_pb2.HeartbeatResponse(ok=False)
 
                 now = time.time()
@@ -190,7 +190,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                 self.agents[agent_id] = info
                 self._heard_from(agent_id)
 
-                logging.debug(f"Heartbeat from {agent_id}, state: {state}")
+                logging.debug(f"Heartbeat from {agent_id[:256]!r}, state: {state}")
                 return registry_pb2.HeartbeatResponse(ok=True)
 
     def DeregisterAgent(self, request, context):
@@ -210,17 +210,17 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                     self._last_heard.pop(agent_id, None)
                     self._unavailable.discard(agent_id)
 
-                    logging.info(f"Deregistered agent: {agent_id}, reason: {reason}")
+                    logging.info(f"Deregistered agent: {agent_id[:256]!r}, reason: {reason[:256]!r}")
                     return registry_pb2.DeregisterAgentResponse(ok=True)
                 else:
-                    logging.warning(f"Attempted to deregister unknown agent: {agent_id}")
+                    logging.warning(f"Attempted to deregister unknown agent: {agent_id[:256]!r}")
                     return registry_pb2.DeregisterAgentResponse(ok=False)
 
     def _heard_from(self, agent_id: str) -> None:
         self._last_heard[agent_id] = time.monotonic()
         if agent_id in self._unavailable:
             self._unavailable.discard(agent_id)
-            logging.info(f"Agent {agent_id} is available again")
+            logging.info(f"Agent {agent_id[:256]!r} is available again")
 
     def _watch_heartbeats(self):
         """Report agents that stop sending heartbeats. Only DeregisterAgent removes one (spec 14)."""
@@ -232,7 +232,7 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
                 silent = {a for a, heard in self._last_heard.items() if heard < oldest}
                 for agent_id in sorted(silent - self._unavailable):
                     logging.warning(
-                        f"Agent {agent_id} is unavailable: no heartbeat for more than "
+                        f"Agent {agent_id[:256]!r} is unavailable: no heartbeat for more than "
                         f"{self._heartbeat_timeout_seconds:g} s. It stays registered."
                     )
                 self._unavailable |= silent
@@ -288,7 +288,7 @@ def serve():
         agents = registry_service.get_registered_agents()
         logging.info(f"Final state: {len(agents)} registered agents")
         for agent_id, info in agents.items():
-            logging.info(f"  - {agent_id}: {info.get('name', 'Unknown')}")
+            logging.info(f"  - {agent_id[:256]!r}: {str(info.get('name', 'Unknown'))[:256]!r}")
         registry_service._shutdown_manager.stop_server(
             server,
             logger=logging.getLogger("registry.service"),

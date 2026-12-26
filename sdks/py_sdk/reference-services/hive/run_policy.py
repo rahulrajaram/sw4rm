@@ -45,7 +45,7 @@ def parse_run_command(command: object) -> list[str]:
 
 def _check_argument(arg: str) -> None:
     if len(arg.encode("utf-8", errors="replace")) > _MAX_ARG_BYTES:
-        raise ValueError(f"argument is too long: {arg[:32]}...")
+        raise ValueError(f"argument is too long: {arg[:32]!r}...")
     parts = arg.split("=")  # --flag=value
     if re.match(r"-[^-]", arg):
         parts.append(arg[2:])  # -dvalue
