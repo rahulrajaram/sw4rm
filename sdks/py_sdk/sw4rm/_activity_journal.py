@@ -119,7 +119,7 @@ class ActivityJournal:
         if not lines:
             return []
         header = _parse(lines[0])
-        if follows is not None and header.get("generation") == follows:
+        if follows is not None and header.get("generation") == follows != generation:
             return []  # left over from a crash, whatever version wrote it
         if header.get("version") != _VERSION:
             raise ValueError(

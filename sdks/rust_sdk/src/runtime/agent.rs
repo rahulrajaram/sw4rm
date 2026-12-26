@@ -351,7 +351,10 @@ impl AgentRuntime {
 
         // A registration that is still on its way must not come after the end of it.
         // A registry that does not answer must not keep the agent from stopping.
-        if tokio::time::timeout_at(grace_end, &mut heartbeats).await.is_err() {
+        if tokio::time::timeout_at(grace_end, &mut heartbeats)
+            .await
+            .is_err()
+        {
             tracing::warn!("The last heartbeat was not answered in time");
             heartbeats.abort();
         }
@@ -511,6 +514,11 @@ impl AgentRuntime {
                             manager.request_preemption(Some(cause.to_string()));
                         }
                     }
+                    // Also if the handler panics now, this must not stop the next run.
+                    // A newer request still does.
+                    self.ended_by = [&self.preemption, &from_agent]
+                        .map(|m| (m.clone(), m.changes()))
+                        .into();
                     match tokio::time::timeout_at(grace_end, handling).await {
                         Ok(release) => (release?, Some(grace_end)),
                         Err(_) => {

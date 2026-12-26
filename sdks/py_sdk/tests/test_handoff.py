@@ -14,7 +14,7 @@ from sw4rm.handoff import (
     serialize_context,
     deserialize_context,
 )
-from sw4rm.clients import HandoffClient
+from sw4rm.clients import HandoffClient, handoff
 from sw4rm.runtime.agent import Agent
 
 
@@ -630,6 +630,18 @@ class TestHandoffExpiry:
         self.now += 30
         assert client.get_handoff_status(handoff_id).status is HandoffStatus.EXPIRED
         assert client.get_pending_handoffs("b") == client.get_pending_handoffs("c") == []
+        assert not any(handoff._shared_pending_by_agent.values())
+
+    @pytest.mark.parametrize("answer", [
+        HandoffClient.accept_handoff, lambda *args: HandoffClient.reject_handoff(*args, "busy"),
+    ])
+    def test_an_answer_takes_a_changed_request_off_the_pending_list(self, answer):
+        client = HandoffClient()
+        request = HandoffRequest("a", "b", "r")
+        handoff_id = client.request_handoff(request).handoff_id
+        request.to_agent = "c"
+        answer(client, handoff_id)
+        assert not any(handoff._shared_pending_by_agent.values())
 
     def test_an_answer_in_time_stays(self):
         client = HandoffClient()

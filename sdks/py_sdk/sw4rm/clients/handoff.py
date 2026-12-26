@@ -26,6 +26,14 @@ _shared_deadlines: dict[str, float] = {}
 _shared_lock = Lock()
 
 
+def _remove_pending(handoff_id: str) -> None:
+    """Take a handoff off the pending list that it is on. Needs the lock."""
+    # Not by request.to_agent: the caller may have changed it since it was stored.
+    for pending in _shared_pending_by_agent.values():
+        if handoff_id in pending:
+            pending.remove(handoff_id)
+
+
 def _lookup(handoff_id: str) -> tuple[HandoffRequest, HandoffResponse]:
     """Return a stored handoff, expired if its time is over. Needs the lock."""
     if handoff_id not in _shared_handoffs:
@@ -39,9 +47,7 @@ def _lookup(handoff_id: str) -> tuple[HandoffRequest, HandoffResponse]:
     ):
         response.accepted = False
         response.status = HandoffStatus.EXPIRED
-        # The caller may have changed the request since it was stored.
-        if handoff_id in _shared_pending_by_agent[request.to_agent]:
-            _shared_pending_by_agent[request.to_agent].remove(handoff_id)
+        _remove_pending(handoff_id)
     return request, response
 
 
@@ -140,8 +146,7 @@ class HandoffClient:
             response.metadata["accepted_at"] = self._get_timestamp()
 
             # Remove from pending list
-            if handoff_id in _shared_pending_by_agent[request.to_agent]:
-                _shared_pending_by_agent[request.to_agent].remove(handoff_id)
+            _remove_pending(handoff_id)
 
             return response
 
@@ -178,8 +183,7 @@ class HandoffClient:
             response.metadata["rejected_at"] = self._get_timestamp()
 
             # Remove from pending list
-            if handoff_id in _shared_pending_by_agent[request.to_agent]:
-                _shared_pending_by_agent[request.to_agent].remove(handoff_id)
+            _remove_pending(handoff_id)
 
             return response
 

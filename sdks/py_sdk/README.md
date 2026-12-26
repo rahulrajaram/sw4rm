@@ -219,8 +219,10 @@ def read_acks() -> None:
     for item in router.stream_incoming("my-agent"):
         fields = item.msg.DESCRIPTOR.fields
         envelope = {field.name: getattr(item.msg, field.name) for field in fields}
-        if manager.process_incoming_ack(envelope) is None:
-            handle(envelope)  # Not an ACK for a message of ours.
+        if envelope["message_type"] == C.ACKNOWLEDGEMENT:
+            manager.process_incoming_ack(envelope)  # None if it is not for a message of ours
+        else:
+            handle(envelope)
         router.ack_delivery("my-agent", item.seq, item.msg.message_id)
 ```
 

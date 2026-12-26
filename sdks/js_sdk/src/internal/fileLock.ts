@@ -6,8 +6,8 @@ import { basename, dirname, resolve } from 'node:path';
 interface Lock {
   owner: object;
   server?: net.Server;
-  /** Whether it was asked for again, so that another buffer may depend on it. */
-  shared?: boolean;
+  /** While the owner loads the file: who had it before, if anyone did. */
+  loading?: { previous?: object };
 }
 
 // One table per process, even if both the ESM and the CommonJS build are loaded.
@@ -48,28 +48,35 @@ function listen(name: string): net.Server | undefined {
  *
  * Returns false if another process is the writer. Within this process a new
  * owner replaces the old one, which finds out when it asks again with `renew`.
- * The lock lasts until the process ends, or until `releaseLock`.
+ * The lock lasts until the process ends. Without `renew`, `finishLoading` has to follow.
  */
 export function lockFile(file: string, owner: object, renew: boolean): boolean {
   const name = lockName(file);
   const held = locks.get(name);
   if (held) {
     if (held.owner !== owner && renew) return false;
+    if (!renew) held.loading = { previous: held.owner };
     held.owner = owner;
-    held.shared ||= !renew;
     return true;
   }
   const server = listen(name);
   if (server && !server.listening) return false;
-  locks.set(name, { owner, server });
+  locks.set(name, { owner, server, loading: renew ? undefined : {} });
   return true;
 }
 
-/** Give up what `owner` has locked, unless another owner here had it before. */
-export function releaseLock(owner: object): void {
+/** Keep what `owner` locked to load it, or, if that failed, give it back or free it. */
+export function finishLoading(owner: object, loaded: boolean): void {
   for (const [name, held] of locks) {
-    if (held.owner !== owner || held.shared) continue;
-    held.server?.close();
-    locks.delete(name);
+    if (held.owner !== owner || !held.loading) continue;
+    const { previous } = held.loading;
+    held.loading = undefined;
+    if (loaded) continue;
+    if (previous) {
+      held.owner = previous;
+    } else {
+      held.server?.close();
+      locks.delete(name);
+    }
   }
 }

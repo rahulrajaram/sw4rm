@@ -179,6 +179,11 @@ impl Agent for TestAgent {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(())
             }
+            "stop and panic" => {
+                self.preemption.request_preemption(None);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                panic!("broken handler")
+            }
             "stop and hang" => {
                 self.preemption.request_preemption(None);
                 std::future::pending().await
@@ -369,6 +374,27 @@ async fn a_stop_ends_one_run_only() {
     result.unwrap();
 
     // A request made between two runs still counts.
+    run.preemption.request_preemption(None);
+    run.result = Run::spawn(runtime, run.agent.clone());
+    run.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_that_ends_in_a_panic_does_not_stop_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    run.deliver(1, message("first", "stop and panic"));
+    let (runtime, result) = (&mut run.result).await.unwrap();
+    assert!(result.is_err());
+
+    run.result = Run::spawn(runtime, run.agent.clone());
+    run.until(Seen::Subscribed).await;
+    run.deliver(2, message("second", "hello"));
+    run.until(Seen::Handled("second".to_string())).await;
+    let stream = run.services.stream.lock().unwrap().take();
+    drop(stream); // The run fails, and a stop is requested before the next one.
+    let (runtime, result) = (&mut run.result).await.unwrap();
+    assert!(result.is_err());
     run.preemption.request_preemption(None);
     run.result = Run::spawn(runtime, run.agent.clone());
     run.end().await.unwrap();

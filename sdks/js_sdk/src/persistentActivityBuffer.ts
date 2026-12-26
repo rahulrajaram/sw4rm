@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ActivityJournal } from './internal/activityJournal.js';
-import { lockFile, releaseLock } from './internal/fileLock.js';
+import { finishLoading, lockFile } from './internal/fileLock.js';
 import { readFileIfPresentSync, replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
@@ -241,6 +241,7 @@ export class JSONFilePersistence implements PersistenceBackend {
         `Activity file ${this.filePath} is in use by another buffer or process. Use another file.`,
       );
     }
+    if (renew) finishLoading(this, true); // Whoever writes the file has it for good.
     this.loaded = true;
   }
 
@@ -394,8 +395,9 @@ export class PersistentActivityBuffer {
     }
     try {
       this.loadFromPersistence();
+      finishLoading(this.persistence, true);
     } catch (error) {
-      releaseLock(this.persistence); // Another process may use the file.
+      finishLoading(this.persistence, false); // Another process or an older buffer may use the file.
       throw error;
     }
   }

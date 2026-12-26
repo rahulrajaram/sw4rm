@@ -439,5 +439,30 @@ describe('one writer per activity file', () => {
     fs.writeFileSync(file, '{');
     expect(() => open(file)).toThrow('corrupted'); // The first buffer took the lock before.
     expect(elsewhere(file)).toContain('is in use');
+    expect(() => open(file)).toThrow('corrupted');
+    first.recordIncoming({ message_id: 'b' });
+    first.flush(); // It gets the file back.
+    expect(elsewhere(file)).toContain('is in use');
   }, 60_000);
+
+  it.each([
+    ['loaded', (persistence: JSONFilePersistence) => void new PersistentActivityBuffer({ persistence })],
+    ['saved', (persistence: JSONFilePersistence) => persistence.save({}, [])],
+  ])('keeps the file that it %s when its persistence later fails to load', (_, take) => {
+    const dir = path.join(path.dirname(tempFile()), 'keeps');
+    fs.mkdirSync(dir);
+    const file = path.join(dir, 'activity.json');
+    const persistence = new JSONFilePersistence(file);
+    const older = open(file);
+    take(persistence);
+    fs.renameSync(dir, `${dir}-away`);
+    fs.writeFileSync(dir, ''); // Now the directory is a file.
+    expect(() => new PersistentActivityBuffer({ persistence })).toThrow();
+    fs.unlinkSync(dir);
+    fs.renameSync(`${dir}-away`, dir);
+    persistence.save({}, []);
+    older.recordIncoming({ message_id: 'b' });
+    expect(() => older.flush()).toThrow('is in use');
+    fs.rmSync(dir, { recursive: true });
+  });
 });

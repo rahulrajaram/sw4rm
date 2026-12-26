@@ -130,6 +130,7 @@ def test_interceptors_work_on_a_real_channel(server_port, kind, prefix):
 
 @pytest.mark.parametrize("target, secure", [
     ("https://localhost:9", False), (" https://localhost:9", False), ("http://localhost:9", True),
+    (" http://localhost:9", True),
 ])
 def test_a_prefix_that_contradicts_secure_is_an_error(target, secure):
     with pytest.raises(ValueError, match="asks for (TLS|plaintext), but secure="):
@@ -157,7 +158,11 @@ class _RecordingHttpProxy:
     def _tunnel(self, client):
         request = b""
         while b"\r\n\r\n" not in request:
-            request += client.recv(4096)
+            data = client.recv(4096)
+            if not data:
+                client.close()
+                return
+            request += data
         client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
         with client, socket.create_connection(("127.0.0.1", self._port)) as server:
             threading.Thread(target=self._answer, args=(server, client), daemon=True).start()

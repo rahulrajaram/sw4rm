@@ -250,3 +250,11 @@ def test_a_rejected_record_leaves_the_store_usable(backend, tmp_path: Path) -> N
     buffer.record_incoming({"message_id": "bad", "value": 1})
     buffer.flush()
     assert _stages(_open(backend, path)) == {"m0": C.FULFILLED, "bad": 0}
+
+
+def test_a_log_that_extends_the_snapshot_is_read_even_if_that_names_itself_as_previous(tmp_path):
+    path = tmp_path / "activity.json"
+    _ack(_filled(path, 2), "m1")
+    snapshot = json.loads(path.read_text())
+    path.write_text(json.dumps({**snapshot, "follows": snapshot["generation"]}))
+    assert _stages(_open(JSONFilePersistence, path))["m1"] == C.FULFILLED
