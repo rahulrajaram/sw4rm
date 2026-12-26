@@ -10,7 +10,7 @@ pub enum Error {
     Transport(#[from] tonic::transport::Error),
 
     #[error("gRPC status error: {0}")]
-    Status(tonic::Status),
+    Status(#[source] tonic::Status),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -87,5 +87,17 @@ impl From<tonic::Status> for Error {
             return Self::Timeout(format!("no answer in time: {}", status.message()));
         }
         Self::Status(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_error_names_the_status_as_its_source() {
+        let error = Error::from(tonic::Status::not_found("no such agent"));
+        let source = std::error::Error::source(&error).expect("a source");
+        assert!(source.downcast_ref::<tonic::Status>().is_some());
     }
 }

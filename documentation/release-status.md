@@ -99,6 +99,7 @@ service. If you ran 0.6.0 from a checkout and generated that code, these changes
 | A damaged activity file loaded as empty | `ActivityBufferLoadError` | Repair it, or choose `load_failure_mode="empty"` |
 | `HandoffClient(channel)` | `ValueError`: the client never used it | `HandoffClient()`. See [Deprecations](migration/deprecations.md) |
 | `request_handoff` without a target | `ValueError` | Set `to_agent` |
+| `serialize_context` wrote `NaN` and infinity, which are not JSON | `ValueError` | Replace them, for example with `None`. Old contexts can still be read |
 | `constants.CREATED` | Removed | Use `SENT` |
 | Default addresses with `http://` | Plain `host:port` | Do not cut off a scheme |
 | `channel_with_interceptors("https://…")` used clear text | `ValueError` unless `secure=True` | Pass `secure=True` for TLS |

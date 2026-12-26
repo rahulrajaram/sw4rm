@@ -131,7 +131,7 @@ class StructuredFormatter(logging.Formatter):
                 parts.append(f"[{self.agent_id}]")
 
             if correlation_id:
-                parts.append(f"[{correlation_id[:8]}...]")
+                parts.append(f"[{repr(correlation_id[:8])[1:-1]}...]")  # one line, always
 
             parts.append(f"{log_data['logger']}: {log_data['message']}")
 

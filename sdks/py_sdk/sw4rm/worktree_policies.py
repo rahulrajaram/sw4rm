@@ -169,7 +169,12 @@ class WorktreePersistence:
             if data.get("version", "1.0") != "1.0":
                 raise ValueError(f"unknown version {data['version']!r}")
             binding = data["binding"]
-            return None if binding is None else WorktreeBinding.from_dict(binding)
+            if binding is None:
+                return None
+            loaded = WorktreeBinding.from_dict(binding)
+            if not isinstance(loaded.metadata, dict):
+                raise ValueError("metadata is not an object")
+            return loaded
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"Worktree file is damaged: {self.file_path}: {exc!r}") from exc
 
@@ -296,9 +301,9 @@ class PersistentWorktreeState:
             if not self._policy.before_unbind(self._binding):
                 return False
 
+            former_binding = self._binding  # a switch can expire during the save
             self._persistence.save_binding(None)
             self._clear_switch_timer()
-            former_binding = self._binding
             self._binding = None
             self._home_binding = None
             self._set_state("UNBOUND")

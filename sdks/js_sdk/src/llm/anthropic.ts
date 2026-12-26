@@ -21,7 +21,7 @@ import {
   LlmRateLimitError,
   LlmTimeoutError,
 } from './client.js';
-import { parseObject, postForSse, postJson, readKeyFile, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
+import { parseObject, postForSse, postJson, readKeyFile, requireText, resolveApiKey, type JsonObject, type LlmHttpRequest } from './http.js';
 import { getGlobalRateLimiter } from './rateLimiter.js';
 import type { TokenBucket } from './rateLimiter.js';
 
@@ -158,9 +158,11 @@ export class AnthropicClient implements LlmClient {
     const data = await postJson(await this.request(prompt, opts));
     this.rateLimiter.recordSuccess();
 
+    const content = textFromBlocks(data['content'] as JsonObject[] | undefined);
+    requireText('Anthropic', data['stop_reason'], content !== '');
     const usage = data['usage'] as JsonObject | undefined;
     return {
-      content: textFromBlocks(data['content'] as JsonObject[] | undefined),
+      content,
       model: (data['model'] as string) ?? opts?.model ?? this.defaultModel,
       usage: {
         input_tokens: (usage?.['input_tokens'] as number) ?? 0,
@@ -184,10 +186,13 @@ export class AnthropicClient implements LlmClient {
     opts?: QueryOptions,
   ): AsyncGenerator<string> {
     const request = await this.request(prompt, opts, { stream: true });
+    let stopReason: unknown;
+    let hasText = false;
     for await (const payload of postForSse(request)) {
       const event = parseObject(payload);
       if (event?.['type'] === 'message_stop') {
         this.rateLimiter.recordSuccess();
+        requireText('Anthropic', stopReason, hasText);
         return;
       }
       if (event?.['type'] === 'error') {
@@ -195,8 +200,14 @@ export class AnthropicClient implements LlmClient {
         throw this.mapError(
           type === 'rate_limit_error' ? 429 : 200, event, String(message ?? 'the stream reported an error'));
       }
+      if (event?.['type'] === 'message_delta') {
+        stopReason = (event['delta'] as JsonObject | undefined)?.['stop_reason'] ?? stopReason;
+      }
       const text = event && textFromDelta(event);
-      if (text) yield text;
+      if (text) {
+        hasText ||= text.trim() !== '';
+        yield text;
+      }
     }
   }
 

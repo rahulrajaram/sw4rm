@@ -1,6 +1,7 @@
 """How the reference services start, listen and protect themselves."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -214,6 +215,22 @@ def test_bad_settings_stop_the_start_and_are_named(start, env, message):
     assert SECRET not in service.log
 
 
+def test_true_is_not_a_number_in_the_config_file(start, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"global": {"shutdown_grace_seconds": False}}))
+    service = start("registry", started=False, REFERENCE_CONFIG_FILE=str(config))
+    assert service.exit_status() == 1
+    assert "'shutdown_grace_seconds' in REFERENCE_CONFIG_FILE must be a number" in service.log
+
+
+def test_a_file_that_is_no_database_stops_the_start_and_is_named(start, tmp_path):
+    for file in ("router.sqlite3", "registry.sqlite3", "scheduler.sqlite3"):
+        (tmp_path / file).write_bytes(b"not a database " * 100)
+    service = start("router", started=False)
+    assert service.exit_status() == 1
+    assert "cannot use" in service.log and "Traceback" not in service.log, service.log
+
+
 def bearer(agent_id: str, secret: str = SECRET):
     return (("authorization", f"Bearer {issue_reference_token(agent_id, secret)}"),)
 
@@ -293,9 +310,9 @@ def test_a_silent_agent_stays_registered_and_is_reported(start):
     with service.channel() as channel:
         stub = registry_pb2_grpc.RegistryServiceStub(channel)
         stub.RegisterAgent(registry_pb2.RegisterAgentRequest(agent=common_agent("quiet")), timeout=TIMEOUT)
-        service.wait_for("Agent quiet is unavailable")
+        service.wait_for("Agent 'quiet' is unavailable")
         assert stub.Heartbeat(registry_pb2.HeartbeatRequest(agent_id="quiet"), timeout=TIMEOUT).ok
-        service.wait_for("Agent quiet is available again")
+        service.wait_for("Agent 'quiet' is available again")
         assert not stub.Heartbeat(registry_pb2.HeartbeatRequest(agent_id="other"), timeout=TIMEOUT).ok
         assert stub.DeregisterAgent(
             registry_pb2.DeregisterAgentRequest(agent_id="quiet"), timeout=TIMEOUT

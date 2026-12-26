@@ -142,12 +142,12 @@ The reference Router delivers a message to every other agent that has opened a
 stream. If there is none, it answers `accepted=False`.
 
 ```python title="Runs until stopped"
-import grpc
 from sw4rm import constants as C
 from sw4rm.clients.registry import RegistryClient
 from sw4rm.clients.router import RouterClient
 from sw4rm.config import from_env
 from sw4rm.envelope import build_envelope
+from sw4rm.interceptors import channel_with_interceptors
 
 # Optionally set these in your shell first:
 # export SW4RM_ROUTER_ADDR=localhost:50051
@@ -157,9 +157,10 @@ from sw4rm.envelope import build_envelope
 
 cfg = from_env()
 
-# Plaintext. The reference services have no TLS of their own.
-registry = RegistryClient(grpc.insecure_channel(cfg.endpoints.registry_addr))
-router = RouterClient(grpc.insecure_channel(cfg.endpoints.router_addr))
+# Plaintext: the reference services have no TLS of their own. An https:// address
+# is refused here, before anything is sent.
+registry = RegistryClient(channel_with_interceptors(cfg.endpoints.registry_addr))
+router = RouterClient(channel_with_interceptors(cfg.endpoints.router_addr))
 
 registered = registry.register({
     "agent_id": cfg.agent_id,

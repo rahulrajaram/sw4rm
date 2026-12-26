@@ -66,8 +66,9 @@ RETRYABLE = {
 def send_with_retry(router, max_retries: int = 3, base_delay: float = 1.0, **message):
     """Send a message; return the router's answer, which may be a refusal."""
     # The first try may have arrived. The token lets the consumer see that a retry
-    # is the same request.
-    message["idempotency_token"] = message.get("idempotency_token") or str(uuid.uuid4())
+    # is the same request, and the correlation ID keeps all tries in one flow.
+    for name in ("idempotency_token", "correlation_id"):
+        message[name] = message.get(name) or str(uuid.uuid4())
     for attempt in range(max_retries + 1):
         try:
             return router.send_message(build_envelope(retry_count=attempt, **message))
@@ -86,7 +87,7 @@ if not answer.accepted:
 ```
 
 A refusal is not an exception, so always check `accepted`. Each try is a new message
-with its own `message_id`, and carries the same `idempotency_token`.
+with its own `message_id`, and carries the same `idempotency_token` and `correlation_id`.
 
 ### Status Code Decision Matrix
 

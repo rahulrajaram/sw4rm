@@ -77,6 +77,8 @@ describe('handoffs', () => {
     expect(await finish('h5', 'COMPLETED')).toBe(false);
     await request('h6');
     expect(await finish('h6', 'EXPIRED')).toBe(true);
+    expect(await finish('h6', 'EXPIRED')).toBe(true);
+    expect(await finish('h6', 'COMPLETED')).toBe(false);
   });
 
   it('expires when nobody accepts in time', async () => {
@@ -84,6 +86,8 @@ describe('handoffs', () => {
     await new Promise((resolve) => { setTimeout(resolve, 20); });
     await expect(accept('h4', 'late')).rejects.toThrow('not in PENDING');
     await expect(call(HANDOFF, 'GetPendingHandoffs', { agent_id: 'late' })).resolves.toEqual({ pending_requests: [] });
+    await expect(call(HANDOFF, 'CompleteHandoff', { request_id: 'h4', status: 'EXPIRED' })).resolves.toEqual({
+      success: true, message: "Handoff 'h4' marked as EXPIRED" });
   });
 });
 
@@ -129,7 +133,8 @@ it('refuses scores that are not numbers, and answers waiting calls when it stops
   const waiting = call(ROOM, 'WaitForDecision', { artifact_id: 'p1', timeout_seconds: 25 });
   const outcome = expect(waiting).rejects.toThrow('shutting down');
   await call(ROOM, 'GetVotes', { artifact_id: 'p1' }); // The wait has arrived by now.
+  const exited = once(child, 'exit'); // It can end before the answer is read.
   child.kill('SIGTERM');
   await outcome;
-  expect(await once(child, 'exit')).toEqual([0, null]);
+  expect(await exited).toEqual([0, null]);
 }, 30_000);

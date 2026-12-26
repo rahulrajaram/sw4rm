@@ -169,3 +169,17 @@ def test_packages_go_into_the_active_environment_and_the_user_is_told(scripts, t
     assert f"Installing the service requirements into {env}" in done.stdout
     installs = [line for line in calls.read_text().splitlines() if "pip" in line]
     assert installs == ["env -m pip install -q -r requirements.txt"]
+
+
+def test_a_new_environment_comes_from_python3_if_there_is_one(scripts, tmp_path) -> None:
+    """``python`` can be Python 2, which has no venv module."""
+    calls = tmp_path / "calls"
+    for name in ("python", "python3"):
+        stand_in = tmp_path / "bin" / name
+        stand_in.parent.mkdir(exist_ok=True)
+        stand_in.write_text(f'#!/bin/sh\necho "{name} $*" >> "{calls}"\nexit 1\n')
+        stand_in.chmod(0o755)
+    path = f"{tmp_path}/bin:{os.environ['PATH']}"
+    assert scripts("start_services.sh", VIRTUAL_ENV="", PATH=path).returncode == 1
+    [made] = [line for line in calls.read_text().splitlines() if "venv" in line]
+    assert made.startswith("python3 -m venv ")

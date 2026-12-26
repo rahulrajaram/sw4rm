@@ -48,7 +48,7 @@ away for a moment. Clients must retry.
 | `persistence.size`, `persistence.storageClass` | `1Gi`, cluster default | |
 | `podSecurityContext` | user, group and `fsGroup` 10001 | Must match the user of the images |
 | `services.<name>.enabled` | `true` | |
-| `services.<name>.port`, `.metricsPort` | 50051-50053, 9100-9102 | Used for the container, the service and the peers |
+| `services.<name>.port`, `.metricsPort` | 50051-50053, 9100-9102 | Used for the container, the service and the peers. `metricsPort: null` leaves the metrics port out of both |
 | `services.<name>.env`, `env` | `[]` | More [service options](../../README.md#service-options), as `{name, value}` |
 | `services.<name>.resources` | `{}` | |
 | `service.type` | `ClusterIP` | |

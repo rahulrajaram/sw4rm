@@ -175,6 +175,13 @@ def secure_router(address: str, ca_file: str) -> RouterClient:
 The certificate must match the host in the address. For mutual TLS, also pass
 `private_key` and `certificate_chain`. The reference servers do not offer TLS.
 
+For an address that can be `https://`, for example from the environment or
+`sw4rm.config`, use `channel_with_interceptors(address)`. It raises `ValueError` for
+`https://` unless you pass `secure=True`. `grpc.insecure_channel` does not refuse
+`https://`: the call usually fails because the name is unknown, but behind an HTTP proxy
+(`http_proxy`, `grpc_proxy`) it can go out in clear text. We saw this with a test proxy
+that accepts any name.
+
 ### Tracking a message until it is handled
 
 `ACKLifecycleManager` records what you send and what became of it:
@@ -202,13 +209,20 @@ for record in manager.reconcile_acks():
     print(record.message_id, record.ack_stage, record.ack_note)
 
 
+def handle(envelope: dict) -> None:
+    """Your code for other messages. If it raises, they are not acknowledged and come again."""
+    print(envelope["payload"])
+
+
 def read_acks() -> None:
     """The one loop of this agent that reads its stream."""
     for item in router.stream_incoming("my-agent"):
         fields = item.msg.DESCRIPTOR.fields
         envelope = {field.name: getattr(item.msg, field.name) for field in fields}
-        if manager.process_incoming_ack(envelope) is None:
-            pass  # Not an ACK for a message of ours. Handle other messages here.
+        if envelope["message_type"] == C.ACKNOWLEDGEMENT:
+            manager.process_incoming_ack(envelope)  # None if it is not for a message of ours
+        else:
+            handle(envelope)
         router.ack_delivery("my-agent", item.seq, item.msg.message_id)
 ```
 
@@ -217,8 +231,8 @@ own stream, so also run `read_acks`, for example in a thread. Without `RECEIVED`
 within 10 seconds, `reconcile_acks()` marks a message `TIMED_OUT`. Nothing calls it
 for you.
 
-To retry, send a new envelope with the same `idempotency_token` and a higher
-`retry_count`. The receiver's `MessageProcessor` runs the handler once for a token
+To retry, send a new envelope with the same `idempotency_token` and `correlation_id`
+and a higher `retry_count`. The receiver's `MessageProcessor` runs the handler once for a token
 that was fulfilled or rejected. To reply, build an envelope with the request's
 `correlation_id`.
 
@@ -1177,6 +1191,14 @@ The SDK also logs why the bindings could not be loaded.
 - If you installed the package, reinstall it:
   `pip install --force-reinstall sw4rm-sdk`
 - If you work in a checkout, run `make protos` in its root.
+
+### Child Processes Abort on Python 3.9
+
+On Python 3.9, a program that starts other programs with `subprocess` while it uses gRPC
+can lose connections (`Socket closed`), and the new process can end with status -6 before
+it starts. Set `GRPC_ENABLE_FORK_SUPPORT=0` before you import `grpc` or `sw4rm`, unless a
+forked child of yours uses gRPC. We saw no such failure on Python 3.12, where
+`subprocess` does not run gRPC's fork handlers.
 
 ### Invalid State Transition
 

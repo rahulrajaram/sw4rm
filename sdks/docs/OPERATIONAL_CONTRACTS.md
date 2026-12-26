@@ -571,12 +571,17 @@ The reference services use plaintext gRPC, and so do the SDK clients by default.
 
 | SDK | TLS |
 |---|---|
-| Python | Give the client a secure channel: your own `grpc.secure_channel`, or `channel_with_interceptors(..., secure=True)`. No test makes a TLS connection |
+| Python | Give the client a secure channel: your own `grpc.secure_channel`, or `channel_with_interceptors(..., secure=True)`. No test makes a TLS connection. |
 | Common Lisp | Give the client a channel made with `make-grpc-channel` and `:tls`. Client certificates are not supported |
 | JavaScript, Rust, Elixir | Not supported. An `https://` address is an error |
 
 If traffic leaves a machine or network that you trust, run a proxy on each side that
 speaks TLS between them, and let the client connect to its local proxy.
+
+In Python, use `channel_with_interceptors` for an address that can be `https://`: it
+raises `ValueError` unless `secure=True`. Raw `grpc.insecure_channel` does not refuse such
+an address. Behind an HTTP proxy the call can then go out in clear text, as a test with a
+proxy that accepts any name showed.
 
 ### 9.2. Authentication
 

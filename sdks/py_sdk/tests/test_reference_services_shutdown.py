@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -145,6 +146,31 @@ def test_reference_services_track_shutdown_for_key_rpcs(tmp_path: Path) -> None:
     assert registry_calls == ["RegisterAgent"]
     assert router_calls == ["SendMessage"]
     assert scheduler_calls == ["SubmitTask"]
+
+
+def test_the_heartbeat_watch_goes_on_after_a_round_that_failed(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("REFERENCE_REGISTRY_HEARTBEAT_TIMEOUT_SECONDS", "0.1")
+    monkeypatch.setenv("REFERENCE_REGISTRY_CLEANUP_INTERVAL_SECONDS", "0.1")
+    rounds = []
+
+    def refresh(service):
+        rounds.append(time.monotonic())
+        if len(rounds) <= 2:
+            raise OSError("disk gone")
+
+    monkeypatch.setattr(RegistryServiceImpl, "_refresh_runtime_config", refresh)
+    registry = RegistryServiceImpl(db_path=_db_path(tmp_path, "registry.sqlite3"))
+    try:
+        registry._last_heard["quiet"] = time.monotonic()
+        deadline = time.monotonic() + 10
+        while "'quiet' is unavailable" not in caplog.text and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        registry._shutdown_manager.request_shutdown()
+        registry._heartbeat_thread.join(10)
+    assert "'quiet' is unavailable" in caplog.text
+    assert caplog.text.count("Error in the heartbeat watch: 'disk gone'") == 2
+    assert all(later - earlier >= 0.09 for earlier, later in zip(rounds, rounds[1:]))  # no spinning
 
 
 def test_reference_services_reject_new_requests_after_draining(tmp_path: Path) -> None:

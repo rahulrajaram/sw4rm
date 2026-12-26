@@ -21,10 +21,9 @@ import time
 import uuid
 from typing import Dict, Any
 
-import grpc
-
 from sw4rm.clients.router import RouterClient
 from sw4rm.envelope import build_envelope
+from sw4rm.interceptors import channel_with_interceptors
 from sw4rm import constants as C
 
 
@@ -36,7 +35,7 @@ class TestClient:
         self.router_addr = router_addr
         
         # Connect to router
-        self.channel = grpc.insecure_channel(router_addr)
+        self.channel = channel_with_interceptors(router_addr)
         self.router = RouterClient(self.channel)
         
         print(f"[TestClient] Connected as {self.client_id} to {router_addr}")

@@ -56,5 +56,6 @@ stop_from_pidfile() {
     is_recorded || return 0
     sleep 0.2
   done
-  kill -9 "$pid" 2>/dev/null || true
+  # It may have ended during the last wait, and its PID may be in use again.
+  is_recorded && kill -9 "$pid" 2>/dev/null || true
 }

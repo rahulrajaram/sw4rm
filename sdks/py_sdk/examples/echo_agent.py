@@ -20,11 +20,10 @@ import sys
 import time
 from typing import Optional
 
-import grpc
-
 from sw4rm.clients.registry import RegistryClient
 from sw4rm.clients.router import RouterClient
 from sw4rm.envelope import build_envelope
+from sw4rm.interceptors import channel_with_interceptors
 from sw4rm import constants as C
 
 
@@ -41,8 +40,8 @@ def main() -> int:
     args = parse_args()
 
     # In simple setups, router and registry may share the same host:port.
-    router_ch = grpc.insecure_channel(args.router)
-    registry_ch = grpc.insecure_channel(args.registry)
+    router_ch = channel_with_interceptors(args.router)
+    registry_ch = channel_with_interceptors(args.registry)
 
     registry = RegistryClient(registry_ch)
     router = RouterClient(router_ch)

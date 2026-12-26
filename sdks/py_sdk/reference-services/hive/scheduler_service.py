@@ -30,6 +30,9 @@ import traceback
 import time
 import threading
 
+# On Python 3.9, starting `claude` runs gRPC's fork handlers. They can abort the
+# new process before it starts, and break this process's connections.
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 import grpc
 import shutil
 import logging
@@ -135,7 +138,7 @@ def _registry_channel() -> grpc.Channel:
     cfg = _active_config()
     host = cfg.registry_host or os.getenv("REGISTRY_HOST", "localhost")
     port = int(cfg.registry_port or int(os.getenv("REGISTRY_PORT", "50052")))
-    return grpc.insecure_channel(f"{host}:{port}")
+    return channel_with_interceptors(f"{host}:{port}")
 
 
 def _transcript_path() -> Path:
@@ -478,7 +481,7 @@ def run_claude_stream_json(prompt: str) -> tuple[Optional[dict], str]:
     We expect the CLI to emit JSONL events. A `result` event is the answer.
     Without one, we join the streamed text and parse that as JSON.
     """
-    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude prompt (first 400):\n{prompt[:400]}")
+    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude prompt (first 400): {prompt[:400]!r}")
     try:
         proc = subprocess.Popen(
             _claude_command(prompt),
@@ -523,7 +526,10 @@ def _record_call(
         _SESSION_READY = True
     session_id = stream.session_id or _read_session_id() or ""
     excerpt = (stream.last_result_text or text)[:400]
-    _log(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={session_id or '-'}, result_excerpt (first 400):\n{excerpt}")
+    _log(
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude session={session_id or '-'}, "
+        f"result_excerpt (first 400): {excerpt!r}"
+    )
     _transcript_append({
         "event": "llm_call",
         "agent": "scheduler",
@@ -548,7 +554,7 @@ def _answer_from_streamed_text(stream: _ClaudeStream) -> tuple[Optional[dict], s
         if stream.raw_sample:
             _log("No reconstructed text; raw stream sample:")
             for line in stream.raw_sample:
-                _log(line)
+                _log(repr(line))
         _transcript_append(summary)
         return None, ""
     _transcript_append({**summary, "full_text_excerpt": full_text[:400]})
@@ -565,7 +571,7 @@ def _answer_from_streamed_text(stream: _ClaudeStream) -> tuple[Optional[dict], s
     obj = _extract_first_json_object(full_text)
     if obj is None:
         _log("Fallback JSON object extraction failed. Text excerpt (first 400 chars):")
-        _log(full_text[:400])
+        _log(repr(full_text[:400]))
     return obj, full_text
 
 
@@ -687,7 +693,10 @@ class SchedulerServiceImpl:
                 task_id = request.task_id or self._unused_task_id()
                 refusal = self._refusal(task_id, request.priority)
                 if refusal:
-                    logging.warning(f"Task {task_id} for agent {request.agent_id} refused: {refusal}")
+                    logging.warning(
+                        f"Task {task_id[:256]!r} for agent {request.agent_id[:256]!r} refused: "
+                        f"{refusal[:512]!r}"
+                    )
                     return scheduler_pb2.SubmitTaskResponse(accepted=False, reason=refusal)
                 task_record = {
                     "agent_id": request.agent_id,
@@ -712,7 +721,7 @@ class SchedulerServiceImpl:
                 self.tasks[task_id] = task_record
                 self.activity.setdefault(request.agent_id, []).append(activity_entry)
 
-                logging.info(f"Task {task_id} submitted for agent {request.agent_id}")
+                logging.info(f"Task {task_id[:256]!r} submitted for agent {request.agent_id[:256]!r}")
                 return scheduler_pb2.SubmitTaskResponse(
                     accepted=True,
                     reason=f"Task {task_id} accepted",
@@ -730,10 +739,12 @@ class SchedulerServiceImpl:
                     self.state.update_task_status(task_id, "preempted", request.reason)
                     self.tasks[task_id]["status"] = "preempted"
                     self.tasks[task_id]["preempt_reason"] = request.reason
-                    logging.info(f"Task {task_id} marked for preemption: {request.reason}")
+                    logging.info(
+                        f"Task {task_id[:256]!r} marked for preemption: {request.reason[:256]!r}"
+                    )
                     return scheduler_pb2.PreemptResponse(enqueued=True)
                 else:
-                    logging.warning(f"Preemption requested for unknown task: {task_id}")
+                    logging.warning(f"Preemption requested for unknown task: {task_id[:256]!r}")
                     return scheduler_pb2.PreemptResponse(enqueued=False)
 
     def ShutdownAgent(self, request, context):
@@ -744,7 +755,7 @@ class SchedulerServiceImpl:
         with self._shutdown_manager.track_request("ShutdownAgent"):
             agent_id = request.agent_id
             grace_seconds = request.grace_period.seconds if request.grace_period else 30
-            logging.info(f"Shutdown requested for agent {agent_id} (grace: {grace_seconds}s)")
+            logging.info(f"Shutdown requested for agent {agent_id[:256]!r} (grace: {grace_seconds}s)")
 
             # In a real implementation, this would signal the agent
             # For now, just acknowledge the request
@@ -758,7 +769,7 @@ class SchedulerServiceImpl:
         with self._shutdown_manager.track_request("PollActivityBuffer"):
             with self.lock:
                 entries = self.activity.get(request.agent_id, [])
-                logging.debug(f"Polled {len(entries)} entries for agent {request.agent_id}")
+                logging.debug(f"Polled {len(entries)} entries for agent {request.agent_id[:256]!r}")
                 return scheduler_pb2.PollActivityBufferResponse(entries=entries)
 
     def PurgeActivity(self, request, context):
@@ -782,7 +793,7 @@ class SchedulerServiceImpl:
                     ]
                 else:
                     self.activity[agent_id] = []
-                logging.info(f"Purged {purged} entries for agent {agent_id}")
+                logging.info(f"Purged {purged} entries for agent {agent_id[:256]!r}")
                 return scheduler_pb2.PurgeActivityResponse(purged=purged)
 
 
@@ -813,7 +824,10 @@ def _check_run_commands(commands: dict, corr: Optional[str]) -> Optional[dict[st
             argvs[role] = parse_run_command(run_cmd)
         except ValueError as e:
             errors[role] = str(e)
-            _log_error(f"[scheduler] run command for {role} rejected, not sent: {e} (command: {run_cmd!r})")
+            _log_error(
+                f"[scheduler] run command for {role} rejected, not sent: {e} "
+                f"(command: {repr(run_cmd)[:512]})"
+            )
     if errors:
         _transcript_append({"event": "run_rejected", "corr": corr, "errors": errors})
         return None
@@ -882,7 +896,7 @@ class SchedulerStreamHandler:
             try:
                 self.run()
             except Exception as e:
-                _log_error(f"[scheduler] router stream ended: {e}")
+                _log_error(f"[scheduler] router stream ended: {str(e)[:512]!r}")
             stop.wait(_RECONNECT_SECONDS)
 
     def run(self) -> None:
@@ -904,7 +918,10 @@ class SchedulerStreamHandler:
             except Exception as e:
                 self._failures[delivery] += 1
                 attempt = self._failures[delivery]
-                _log_error(f"[scheduler] attempt {attempt} at message {msg.message_id} failed: {e}")
+                _log_error(
+                    f"[scheduler] attempt {attempt} at message {msg.message_id[:256]!r} failed: "
+                    f"{str(e)[:512]!r}"
+                )
                 if attempt < _MAX_ATTEMPTS:
                     return
                 failed = True
@@ -917,7 +934,7 @@ class SchedulerStreamHandler:
                 self._agent_id, seq, msg.message_id, permanent_failure=self._finished[delivery]
             )
         except Exception as e:
-            _log_error(f"[scheduler] ack failed, the router will deliver again: {e}")
+            _log_error(f"[scheduler] ack failed, the router will deliver again: {str(e)[:512]!r}")
 
     def handle(self, msg: "common_pb2.Envelope") -> None:
         payload = getattr(msg, "payload", b"") or b""
@@ -948,9 +965,12 @@ class SchedulerStreamHandler:
         port = report.get("port")
         extra = ""
         if from_id == "backend" and stage == "run_probe" and isinstance(port, (int, float, str)):
-            extra = f" port={port}"
+            extra = f" port={str(port)[:256]!r}"
         log = _log if status == "ok" else _log_error
-        log(f"report from {from_id} corr={corr} stage={stage} status={status} files={files_n}{extra}")
+        log(
+            f"report from {from_id[:256]!r} corr={str(corr)[:256]!r} stage={str(stage)[:256]!r} "
+            f"status={str(status)[:256]!r} files={files_n}{extra}"
+        )
         _transcript_append({
             "event": "report",
             "from": from_id,
@@ -970,13 +990,13 @@ class SchedulerStreamHandler:
             argvs = session.get("run_argvs")
             if all(session["generate_ok"].values()) and argvs:
                 self._dispatch_run(argvs, corr)
-                _log(f"dispatched run to frontend/backend corr={corr} (from LLM plan)")
+                _log(f"dispatched run to frontend/backend corr={str(corr)[:256]!r} (from LLM plan)")
         elif stage == "run":
             session["run_ok"][role] = ok
             if all(session["run_ok"].values()):
                 session["done"] = True
                 _transcript_append({"event": "success_run", "corr": corr})
-                _log_success(f"completed session: both agents running (corr={corr})")
+                _log_success(f"completed session: both agents running (corr={str(corr)[:256]!r})")
 
     def _on_command(self, payload: bytes, corr: Optional[str]) -> None:
         command = _decode_object(payload, {})
@@ -1014,7 +1034,7 @@ class SchedulerStreamHandler:
         if not isinstance(result, dict):
             _log_error("[scheduler] invalid result from claude: not a dict. Excerpt of text:")
             if full_text:
-                _log(full_text[:400])
+                _log(repr(full_text[:400]))
             return
         _plan_and_dispatch_generate(self._router, self._agent_id, corr, result, self.sessions)
 

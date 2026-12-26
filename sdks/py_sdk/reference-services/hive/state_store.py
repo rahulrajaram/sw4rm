@@ -38,7 +38,7 @@ def _open(path: Path) -> sqlite3.Connection:
         con.execute("BEGIN IMMEDIATE")  # Fails if the file is read-only.
         con.rollback()
         return con
-    except (OSError, sqlite3.OperationalError) as error:
+    except (OSError, sqlite3.DatabaseError) as error:
         if con is not None:
             con.close()
         files = [p for p in (path.parent, path, Path(f"{path}-wal"), Path(f"{path}-shm")) if p.exists()]

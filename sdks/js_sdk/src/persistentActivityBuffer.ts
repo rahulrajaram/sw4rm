@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ActivityJournal } from './internal/activityJournal.js';
-import { lockFile } from './internal/fileLock.js';
+import { finishLoading, lockFile } from './internal/fileLock.js';
 import { readFileIfPresentSync, replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
@@ -221,7 +221,8 @@ function defaultActivityFile(): string {
  * snapshot. Move or copy the two files together.
  *
  * One buffer writes a file at a time. On Linux and Windows a second process gets
- * an error until the first one ends. Within a process a newer buffer takes the file over, and saving through the
+ * an error until the first one ends. A buffer that could not load the file does not
+ * keep it. Within a process a newer buffer takes the file over, and saving through the
  * older one throws. Processes in different containers do not see each other.
  */
 export class JSONFilePersistence implements PersistenceBackend {
@@ -240,6 +241,7 @@ export class JSONFilePersistence implements PersistenceBackend {
         `Activity file ${this.filePath} is in use by another buffer or process. Use another file.`,
       );
     }
+    if (renew) finishLoading(this, true); // Whoever writes the file has it for good.
     this.loaded = true;
   }
 
@@ -391,7 +393,13 @@ export class PersistentActivityBuffer {
     if (this.loadFailureMode !== 'raise' && this.loadFailureMode !== 'empty') {
       throw new TypeError("loadFailureMode must be 'raise' or 'empty'");
     }
-    this.loadFromPersistence();
+    try {
+      this.loadFromPersistence();
+      finishLoading(this.persistence, true);
+    } catch (error) {
+      finishLoading(this.persistence, false); // Another process or an older buffer may use the file.
+      throw error;
+    }
   }
 
   private loadFromPersistence(): void {

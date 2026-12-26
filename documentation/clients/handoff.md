@@ -133,9 +133,9 @@ that service.
 `request_handoff(&self, request: HandoffRequest) -> Result<HandoffResponse>`
 
 Note: The underlying gRPC proto returns `Empty`; SDK clients wrap this into a
-`HandoffResponse`. In Python, `accepted=True` with `status=PENDING` means only that the
-request was stored. Read the answer of the target with `get_handoff_status`. In
-JavaScript, `requestHandoff` waits for the answer.
+`HandoffResponse`. In Python, Rust and Common Lisp (`initiate-handoff`), `accepted` is true
+with the status `PENDING`: this means only that the request was stored. Read the answer of
+the target with `get_handoff_status`. In JavaScript, `requestHandoff` waits for the answer.
 
 ### `accept_handoff` / `acceptHandoff`
 

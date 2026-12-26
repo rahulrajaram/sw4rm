@@ -353,8 +353,7 @@ impl AckLifecycleManager {
     /// Finish sent messages that got no RECEIVED ACK within the ACK timeout.
     ///
     /// Every method that lists sent messages does this first.
-    fn time_out(&self) -> Result<()> {
-        let latest = chrono::Utc::now().timestamp_millis() - self.ack_timeout.as_millis() as i64;
+    fn time_out(&self, latest: i64) -> Result<()> {
         let note = format!("No RECEIVED ACK within {} s", self.ack_timeout.as_secs());
         for record in self.buffer.unacked()? {
             if record.direction == "out"
@@ -372,12 +371,17 @@ impl AckLifecycleManager {
         Ok(())
     }
 
+    /// Messages from before this time have waited too long for an ACK.
+    fn ack_limit(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis() - self.ack_timeout.as_millis() as i64
+    }
+
     /// Get sent messages that still wait for a final ACK.
     ///
     /// A message without a RECEIVED ACK within the ACK timeout is finished as
     /// `TIMED_OUT` with `ACK_TIMEOUT` and is no longer listed.
     pub fn get_unacked_outgoing(&self) -> Result<Vec<PersistentActivityRecord>> {
-        self.time_out()?;
+        self.time_out(self.ack_limit())?;
         let unacked = self.buffer.unacked()?;
         let outgoing: Vec<PersistentActivityRecord> = unacked
             .into_iter()
@@ -407,10 +411,11 @@ impl AckLifecycleManager {
     /// These are the unfinished ones older than the ACK timeout, and the sent ones
     /// that this call finishes as `TIMED_OUT`.
     pub fn reconcile_acks(&self) -> Result<Vec<PersistentActivityRecord>> {
-        let latest = chrono::Utc::now().timestamp_millis() - self.ack_timeout.as_millis() as i64;
+        // One limit for both steps, or a message could time out without being reported.
+        let latest = self.ack_limit();
         let mut stale = self.buffer.unacked()?;
         stale.retain(|record| record.ts_ms < latest);
-        self.time_out()?;
+        self.time_out(latest)?;
         for record in &mut stale {
             if let Some(now) = self.buffer.get(&record.message_id)? {
                 *record = now;
@@ -676,6 +681,29 @@ mod tests {
         let late = peer_ack(&id, ack_stage::FULFILLED);
         let record = manager.process_incoming_ack(&late).unwrap().unwrap();
         assert_eq!(record.ack_stage, ack_stage::TIMED_OUT);
+    }
+
+    #[tokio::test]
+    async fn every_message_that_times_out_is_reported_once() {
+        const MESSAGES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_at(&dir.path().join("activity.json"), MESSAGES, true);
+        manager.ack_timeout = Duration::from_millis(20);
+        let (mut sent, mut reported) = (0, Vec::new());
+        // Messages reach the limit all the time while the others are looked at.
+        while sent < MESSAGES || !manager.buffer.unacked().unwrap().is_empty() {
+            for _ in 0..20.min(MESSAGES - sent) {
+                let envelope = serde_json::to_value(data_message()).unwrap();
+                manager.buffer.record_outgoing(envelope).unwrap();
+                sent += 1;
+            }
+            let stale = manager.reconcile_acks().unwrap();
+            reported.extend(stale.into_iter().map(|record| record.message_id));
+        }
+        assert_eq!(reported.len(), MESSAGES);
+        reported.sort();
+        reported.dedup();
+        assert_eq!(reported.len(), MESSAGES);
     }
 
     /// Looks into the activity file while the message is on its way.

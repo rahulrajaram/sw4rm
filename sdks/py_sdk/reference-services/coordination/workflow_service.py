@@ -216,7 +216,7 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
                 definition.created_at.CopyFrom(_current_timestamp())
 
             self._definitions[workflow_id] = definition
-            logger.info(f"Workflow created: {workflow_id} with {len(definition.nodes)} nodes")
+            logger.info(f"Workflow created: {workflow_id[:256]!r} with {len(definition.nodes)} nodes")
 
         return workflow_pb2.CreateWorkflowResponse(
             workflow_id=workflow_id,
@@ -281,7 +281,7 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
             state.metadata.update(request.metadata)
 
             self._instances[workflow_id] = state
-            logger.info(f"Workflow started: {workflow_id}")
+            logger.info(f"Workflow started: {workflow_id[:256]!r}")
             return workflow_pb2.StartWorkflowResponse(
                 workflow_id=workflow_id,
                 state=state,
@@ -322,7 +322,7 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
                 )
 
             state = self._instances[workflow_id]
-            logger.debug(f"GetWorkflowState: {workflow_id}")
+            logger.debug(f"GetWorkflowState: {workflow_id[:256]!r}")
             return workflow_pb2.GetWorkflowStateResponse(
                 state=state,
                 success=True,
@@ -398,7 +398,7 @@ class WorkflowServiceImpl(workflow_pb2_grpc.WorkflowServiceServicer):
             # Check if workflow is complete
             self._check_workflow_completion(state)
 
-            logger.info(f"Workflow resumed: {workflow_id}, node {node_id} completed")
+            logger.info(f"Workflow resumed: {workflow_id[:256]!r}, node {node_id[:256]!r} completed")
             return workflow_pb2.ResumeWorkflowResponse(
                 workflow_id=workflow_id,
                 state=state,

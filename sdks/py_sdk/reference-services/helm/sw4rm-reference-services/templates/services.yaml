@@ -18,9 +18,11 @@ spec:
       protocol: TCP
       port: {{ $svc.port }}
       targetPort: grpc
+    {{- if $svc.metricsPort }}
     - name: metrics
       protocol: TCP
       port: {{ $svc.metricsPort }}
       targetPort: metrics
+    {{- end }}
 {{- end }}
 {{- end }}

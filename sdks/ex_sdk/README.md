@@ -222,7 +222,9 @@ changes it within the limits. Streams have no deadline unless you pass `timeout:
 
 The SDK repeats a call that was not sent, or that is safe to repeat, such as a
 heartbeat. A sent message or tool call could take effect twice, so it is repeated
-only if you pass `retry: [max_attempts: 3]`.
+only if you pass `retry: [max_attempts: 3]`. A repeated message is the same envelope
+with the same `message_id`. The specification asks for a new one for each attempt; this
+is a [known deviation](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md#known-deviations).
 
 `Sw4rm.Clients.Tool.call_stream/2` ends with an `{:error, exception}` item if the
 result is cut or incomplete.

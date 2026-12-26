@@ -108,6 +108,15 @@ def test_a_handoff_expires_after_its_timeout_and_not_without_one(handoffs):
     assert not _complete(handoffs)
 
 
+@pytest.mark.parametrize("fields", [{}, {"timeout": duration_pb2.Duration(nanos=1000)}])
+def test_marking_a_handoff_as_expired_succeeds_when_it_is_expired_already(handoffs, fields):
+    _request(handoffs, **fields)
+    assert _complete(handoffs, handoff_pb2.EXPIRED)
+    assert _complete(handoffs, handoff_pb2.EXPIRED)
+    assert not _complete(handoffs)
+    assert _pending(handoffs) == []
+
+
 def test_an_accepted_handoff_does_not_expire(monkeypatch):
     service = handoff_service.HandoffServiceImpl()
     clock = [0.0]
