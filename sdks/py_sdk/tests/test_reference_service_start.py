@@ -1,6 +1,7 @@
 """How the reference services start, listen and protect themselves."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -212,6 +213,22 @@ def test_bad_settings_stop_the_start_and_are_named(start, env, message):
     assert service.exit_status() == 1
     assert message in service.log and "Traceback" not in service.log
     assert SECRET not in service.log
+
+
+def test_true_is_not_a_number_in_the_config_file(start, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"global": {"shutdown_grace_seconds": False}}))
+    service = start("registry", started=False, REFERENCE_CONFIG_FILE=str(config))
+    assert service.exit_status() == 1
+    assert "'shutdown_grace_seconds' in REFERENCE_CONFIG_FILE must be a number" in service.log
+
+
+def test_a_file_that_is_no_database_stops_the_start_and_is_named(start, tmp_path):
+    for file in ("router.sqlite3", "registry.sqlite3", "scheduler.sqlite3"):
+        (tmp_path / file).write_bytes(b"not a database " * 100)
+    service = start("router", started=False)
+    assert service.exit_status() == 1
+    assert "cannot use" in service.log and "Traceback" not in service.log, service.log
 
 
 def bearer(agent_id: str, secret: str = SECRET):

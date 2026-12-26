@@ -130,8 +130,9 @@ def channel_with_interceptors(
     if grpc is None:
         _grpc_required()
     scheme, separator, rest = target.partition("://")
-    if separator and scheme.lower() in ("http", "https"):
-        if secure != (scheme.lower() == "https"):
+    asks_for_tls = scheme.strip().lower() == "https"  # a space must not hide it
+    if separator and (asks_for_tls or scheme.lower() == "http"):
+        if secure != asks_for_tls:
             raise ValueError(
                 f"{target!r} asks for {'TLS' if not secure else 'plaintext'}, but "
                 f"secure={secure}. Use secure=True with https:// only."

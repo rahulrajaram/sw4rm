@@ -119,6 +119,8 @@ class ActivityJournal:
         if not lines:
             return []
         header = _parse(lines[0])
+        if follows is not None and header.get("generation") == follows:
+            return []  # left over from a crash, whatever version wrote it
         if header.get("version") != _VERSION:
             raise ValueError(
                 f"activity log has version {header.get('version')!r}, but this SDK reads only "
@@ -127,7 +129,7 @@ class ActivityJournal:
         if not isinstance(header.get("generation"), str):
             raise ValueError("activity log has no generation")
         if header["generation"] != generation:
-            if header["generation"] == follows or len(lines) == 1 or not names_previous:
+            if len(lines) == 1 or not names_previous:
                 return []
             raise ValueError(f"{self.path} holds changes to another snapshot")
         entries = [_parse(line) for line in lines[1:]]

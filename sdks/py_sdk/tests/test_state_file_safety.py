@@ -221,6 +221,20 @@ def test_files_of_the_other_sdks_load(tmp_path, log_of, expected):
     assert set(records) == expected
 
 
+def test_a_leftover_log_is_ignored_whatever_its_version(tmp_path):
+    path = tmp_path / "activity.json"
+    buffer = _buffer(JSONFilePersistence, path)
+    _record(buffer, "m1")
+    _record(buffer, "m2")  # starts a log, which the next snapshot follows
+    buffer._save_all = True
+    buffer.flush()
+    follows = json.loads(path.read_bytes())["follows"]
+    assert follows
+    Path(f"{path}.journal").write_text(json.dumps({"generation": follows, "version": "2.0"}) + "\n")
+    records, _ = JSONFilePersistence(str(path)).load_records()
+    assert set(records) == {"m1", "m2"}
+
+
 @pytest.mark.parametrize("restored", ["older snapshot", "no snapshot", "older release"])
 def test_a_log_that_belongs_to_another_snapshot_is_reported(tmp_path, restored):
     path = tmp_path / "activity.json"

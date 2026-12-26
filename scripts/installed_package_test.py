@@ -258,7 +258,7 @@ def check_example(command: list[str], project: Path, work: Path, timeout: float)
                 # The scheduler is an agent too, and not what this looks for.
                 log = "\n".join(line for line in services.read_text().splitlines() if "scheduler" not in line)
                 streams = re.findall(r"Starting message stream for agent: ['\"]?([^\s'\"]+)", log)
-                reached = streams or "Registered agent" in log or re.search(r"Message \S+ delivered", log)
+                reached = streams or "Registered agent" in log or re.search(r"Message \S+ from ", log)
                 if ended:
                     raise TestFailure(f"the example ended with status {ended}:\n{printed.read_text()}")
                 if ended == 0:

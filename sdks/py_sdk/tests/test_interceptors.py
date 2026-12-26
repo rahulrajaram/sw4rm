@@ -128,7 +128,9 @@ def test_interceptors_work_on_a_real_channel(server_port, kind, prefix):
     assert set(tracing.trace_context_to_metadata(trace).items()) <= set(metadata)
 
 
-@pytest.mark.parametrize("target, secure", [("https://localhost:9", False), ("http://localhost:9", True)])
+@pytest.mark.parametrize("target, secure", [
+    ("https://localhost:9", False), (" https://localhost:9", False), ("http://localhost:9", True),
+])
 def test_a_prefix_that_contradicts_secure_is_an_error(target, secure):
     with pytest.raises(ValueError, match="asks for (TLS|plaintext), but secure="):
         channel_with_interceptors(target, secure=secure)
@@ -203,7 +205,7 @@ def test_the_examples_refuse_an_address_that_asks_for_tls(monkeypatch):
     echo_agent = runpy.run_path(str(examples / "echo_agent.py"))
     test_client = runpy.run_path(str(examples / "test_client.py"))
     demo = runpy.run_path(str(examples.parent / "reference-services" / "sw4rm_multi_agent.py"))
-    address = "https://127.0.0.1:9"
+    address = " https://127.0.0.1:9"
     monkeypatch.setattr(sys, "argv", ["echo_agent.py", "--router", address])
     for connect in (
         echo_agent["main"],
@@ -274,15 +276,17 @@ def test_a_stream_on_a_dead_connection_fails(monkeypatch):
     channel = channel_with_interceptors(
         proxy.address, stream_keepalive_s=config.stream_keepalive_s
     )
+    stream = RouterClient(channel).stream_incoming("a")
+    timer = threading.Timer(30, stream.cancel)  # ends the test without the fix
     try:
-        stream = RouterClient(channel).stream_incoming("a")
         stream.initial_metadata()
         proxy.silent.set()
-        threading.Timer(30, stream.cancel).start()  # ends the test without the fix
+        timer.start()
         with pytest.raises(RPCError) as caught:
             next(stream)
         assert caught.value.status_code == "UNAVAILABLE"
     finally:
+        timer.cancel()
         stop.set()
         channel.close()
         proxy.close()

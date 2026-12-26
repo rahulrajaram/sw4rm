@@ -73,7 +73,7 @@ if ! has_packages "$PYTHON"; then
     VIRTUAL_ENV="$(cd ../../.. && pwd)/venv"  # The one that quickstart.sh uses
     if [[ ! -x "$VIRTUAL_ENV/bin/python" ]]; then
       echo "Creating a Python environment in $VIRTUAL_ENV"
-      python3 -m venv "$VIRTUAL_ENV" || exit 1
+      "$PYTHON" -m venv "$VIRTUAL_ENV" || exit 1
     fi
   fi
   PYTHON="$VIRTUAL_ENV/bin/python"

@@ -896,7 +896,7 @@ class SchedulerStreamHandler:
             try:
                 self.run()
             except Exception as e:
-                _log_error(f"[scheduler] router stream ended: {e}")
+                _log_error(f"[scheduler] router stream ended: {str(e)[:512]!r}")
             stop.wait(_RECONNECT_SECONDS)
 
     def run(self) -> None:
@@ -934,7 +934,7 @@ class SchedulerStreamHandler:
                 self._agent_id, seq, msg.message_id, permanent_failure=self._finished[delivery]
             )
         except Exception as e:
-            _log_error(f"[scheduler] ack failed, the router will deliver again: {e}")
+            _log_error(f"[scheduler] ack failed, the router will deliver again: {str(e)[:512]!r}")
 
     def handle(self, msg: "common_pb2.Envelope") -> None:
         payload = getattr(msg, "payload", b"") or b""

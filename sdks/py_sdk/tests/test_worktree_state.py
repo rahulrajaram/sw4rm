@@ -25,6 +25,7 @@ def _state(path, **options) -> PersistentWorktreeState:
 @pytest.mark.parametrize("content", [
     b"", b"{", b"\xff", b"[]", b"{}", b'{"binding": []}', b'{"binding": {"repo_id": "r"}}',
     b'{"binding": null, "version": "99"}',
+    b'{"binding": {"repo_id": "r", "worktree_id": "w", "bound_at": 1, "metadata": 5}}',
 ])
 def test_a_damaged_file_is_reported_and_kept(path, content):
     path.write_bytes(content)

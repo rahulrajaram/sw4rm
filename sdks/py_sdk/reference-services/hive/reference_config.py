@@ -89,6 +89,8 @@ def _resolve_number(
         return default
     kind = type(default)
     try:
+        if isinstance(value, bool):
+            raise TypeError  # Python counts true as 1
         number = kind(value)
         if number == float(value) and minimum <= number <= maximum and math.isfinite(number):
             return number

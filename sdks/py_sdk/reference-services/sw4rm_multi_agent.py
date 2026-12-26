@@ -770,7 +770,7 @@ class SW4RMOrchestrator:
     async def _create_grpc_clients(self):
         """Create async gRPC channels and clients."""
         for address in (self.router_addr, self.registry_addr, self.scheduler_addr):
-            if address.lower().startswith("https://"):
+            if address.strip().lower().startswith("https://"):
                 raise ValueError(f"{address!r} asks for TLS, which this example does not support")
         router_channel = grpc.aio.insecure_channel(self.router_addr)
         registry_channel = grpc.aio.insecure_channel(self.registry_addr)

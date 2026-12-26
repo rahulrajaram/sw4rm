@@ -411,7 +411,7 @@ class RouterServiceImpl(router_pb2_grpc.RouterServiceServicer):
                 context.send_initial_metadata(())
                 yield from self._stream_queue(agent_id, context)
             except Exception as e:
-                logging.error(f"Error streaming to {agent_id[:256]!r}: {e}")
+                logging.error(f"Error streaming to {agent_id[:256]!r}: {str(e)[:512]!r}")
             finally:
                 with self.lock:
                     if context in self.active_streams.get(agent_id, []):

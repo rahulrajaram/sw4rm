@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 import traceback
@@ -104,8 +105,8 @@ def clean_environment(monkeypatch):
     for name in ("ANTHROPIC", "GROQ"):
         for suffix in ("API_KEY", "DEFAULT_MODEL", "BASE_URL"):
             monkeypatch.delenv(f"{name}_{suffix}", raising=False)
-    monkeypatch.delenv("LLM_CLIENT_TYPE", raising=False)
-    monkeypatch.delenv("LLM_DEFAULT_MODEL", raising=False)
+    for name in [name for name in os.environ if name.startswith("LLM_")]:
+        monkeypatch.delenv(name)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     reset_global_rate_limiter()
     yield
