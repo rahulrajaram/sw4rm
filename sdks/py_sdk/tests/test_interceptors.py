@@ -1,6 +1,12 @@
+import asyncio
+import os
+import runpy
 import socket
+import subprocess
+import sys
 import threading
 from concurrent import futures
+from pathlib import Path
 
 import grpc  # type: ignore
 import pytest
@@ -126,6 +132,86 @@ def test_interceptors_work_on_a_real_channel(server_port, kind, prefix):
 def test_a_prefix_that_contradicts_secure_is_an_error(target, secure):
     with pytest.raises(ValueError, match="asks for (TLS|plaintext), but secure="):
         channel_with_interceptors(target, secure=secure)
+
+
+class _RecordingHttpProxy:
+    """Opens every tunnel to one port, whatever host is asked for, and records what passes."""
+
+    def __init__(self, port):
+        self.received = b""
+        self._port = port
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.address = "http://127.0.0.1:%d" % self._listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._tunnel, args=(client,), daemon=True).start()
+
+    def _tunnel(self, client):
+        request = b""
+        while b"\r\n\r\n" not in request:
+            request += client.recv(4096)
+        client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        with client, socket.create_connection(("127.0.0.1", self._port)) as server:
+            threading.Thread(target=self._answer, args=(server, client), daemon=True).start()
+            try:
+                while data := client.recv(65536):
+                    self.received += data
+                    server.sendall(data)
+            except OSError:
+                pass
+
+    def _answer(self, server, client):
+        try:
+            while data := server.recv(65536):
+                client.sendall(data)
+        except OSError:
+            pass
+
+    def close(self):
+        self._listener.close()
+
+
+@pytest.mark.parametrize("prefix", ["", "https://"])
+def test_the_echo_agent_sends_no_plaintext_to_an_https_address(server_port, prefix):
+    proxy = _RecordingHttpProxy(server_port)
+    sdk = Path(__file__).resolve().parents[1]
+    environment = {
+        key: value for key, value in os.environ.items() if key.lower() not in ("no_proxy", "no_grpc_proxy")
+    }
+    environment |= {"grpc_proxy": proxy.address, "http_proxy": proxy.address, "PYTHONPATH": str(sdk)}
+    address = f"{prefix}agents.invalid:50051"
+    result = subprocess.run(
+        [sys.executable, str(sdk / "examples" / "echo_agent.py"), "--agent-id", "agent-in-clear-text",
+         "--router", address, "--registry", address],
+        env=environment, capture_output=True, text=True, timeout=60,
+    )
+    proxy.close()
+    # Without the prefix, the test shows that the proxy sees what an agent sends.
+    assert (b"agent-in-clear-text" in proxy.received) == (prefix == ""), result.stderr
+    assert ("asks for TLS" in result.stderr) == (prefix == "https://")
+
+
+def test_the_examples_refuse_an_address_that_asks_for_tls(monkeypatch):
+    # grpc.insecure_channel would send plaintext if an HTTP proxy opens the tunnel.
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    echo_agent = runpy.run_path(str(examples / "echo_agent.py"))
+    test_client = runpy.run_path(str(examples / "test_client.py"))
+    demo = runpy.run_path(str(examples.parent / "reference-services" / "sw4rm_multi_agent.py"))
+    address = "https://127.0.0.1:9"
+    monkeypatch.setattr(sys, "argv", ["echo_agent.py", "--router", address])
+    for connect in (
+        echo_agent["main"],
+        lambda: test_client["TestClient"](address),
+        lambda: asyncio.run(demo["SW4RMOrchestrator"]("", router_addr=address)._create_grpc_clients()),
+    ):
+        with pytest.raises(ValueError, match="asks for TLS"):
+            connect()
 
 
 def test_default_user_agent_names_the_package_version():

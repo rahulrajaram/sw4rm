@@ -140,7 +140,9 @@ def plaintext_target(address: str) -> str:
     """Turn an ``http://host:port`` address into the ``host:port`` gRPC needs.
 
     The environment variables are shared with SDKs that use the URL form.
-    ``https://`` is kept, so that asking for TLS never ends in plaintext.
+    ``https://`` is kept, so that ``channel_with_interceptors`` can refuse it or
+    use TLS. Do not pass it to ``grpc.insecure_channel``: with an HTTP proxy, that
+    can send plaintext.
     """
     if address.lower().startswith("http://"):
         return address[len("http://"):].rstrip("/")

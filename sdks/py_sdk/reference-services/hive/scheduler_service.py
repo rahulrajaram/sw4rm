@@ -135,7 +135,7 @@ def _registry_channel() -> grpc.Channel:
     cfg = _active_config()
     host = cfg.registry_host or os.getenv("REGISTRY_HOST", "localhost")
     port = int(cfg.registry_port or int(os.getenv("REGISTRY_PORT", "50052")))
-    return grpc.insecure_channel(f"{host}:{port}")
+    return channel_with_interceptors(f"{host}:{port}")
 
 
 def _transcript_path() -> Path:

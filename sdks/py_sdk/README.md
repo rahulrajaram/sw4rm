@@ -175,6 +175,13 @@ def secure_router(address: str, ca_file: str) -> RouterClient:
 The certificate must match the host in the address. For mutual TLS, also pass
 `private_key` and `certificate_chain`. The reference servers do not offer TLS.
 
+For an address that can be `https://`, for example from the environment or
+`sw4rm.config`, use `channel_with_interceptors(address)`. It raises `ValueError` for
+`https://` unless you pass `secure=True`. `grpc.insecure_channel` does not refuse
+`https://`: the call usually fails because the name is unknown, but behind an HTTP proxy
+(`http_proxy`, `grpc_proxy`) it can go out in clear text. We saw this with a test proxy
+that accepts any name.
+
 ### Tracking a message until it is handled
 
 `ACKLifecycleManager` records what you send and what became of it:
