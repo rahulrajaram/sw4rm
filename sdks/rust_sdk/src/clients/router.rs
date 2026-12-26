@@ -1,4 +1,5 @@
-use crate::envelope::EnvelopeData;
+use crate::constants::message_type;
+use crate::envelope::{EnvelopeBuilder, EnvelopeData};
 use crate::proto::sw4rm::common::Envelope as ProtoEnvelope;
 use crate::proto::sw4rm::router::router_service_client::RouterServiceClient;
 use crate::proto::sw4rm::router::{
@@ -245,21 +246,34 @@ impl RouterClient {
         &self.endpoint
     }
 
-    /// Check whether the router answers, without sending a message.
+    /// Check whether the router answers.
+    ///
+    /// Only a router from before 0.7.0 is sent a message for this, a HEARTBEAT.
     pub async fn health_check(&mut self) -> Result<bool> {
         debug!("Performing health check for router client");
         // No delivery has this number, so nothing is released.
         match self.ack_delivery("health-check", -1, "", false).await {
-            Ok(_) => Ok(true),
-            Err(Error::Status(status)) => match status.code() {
-                // Any of these is an answer. Routers before 0.7.0 do not know the call.
-                tonic::Code::NotFound
-                | tonic::Code::InvalidArgument
-                | tonic::Code::Unimplemented => Ok(true),
-                _ => Ok(false),
-            },
-            Err(error) => Err(error),
+            // An older router does not know the call. Neither does another service.
+            Err(Error::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                let ping = EnvelopeBuilder::new("health-check".into(), message_type::HEARTBEAT)
+                    .with_json_payload(&serde_json::json!({"ping": "health-check"}))?
+                    .build();
+                is_answer(self.send_message(&ping).await.map(|_| ()))
+            }
+            result => is_answer(result.map(|_| ())),
         }
+    }
+}
+
+/// Whether a router gave this result. It can answer with a refusal.
+fn is_answer(result: Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(Error::Status(status)) => Ok(matches!(
+            status.code(),
+            tonic::Code::NotFound | tonic::Code::InvalidArgument
+        )),
+        Err(error) => Err(error),
     }
 }
 

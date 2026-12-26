@@ -12,6 +12,8 @@ use super::rate_limiter;
 /// What one event means to the caller.
 pub(crate) enum Event {
     Text(String),
+    /// The last text, and why the model stopped.
+    LastText(String, String),
     /// Why the model stopped, for example `max_tokens`.
     Stopped(String),
     /// The provider finished the answer.
@@ -76,7 +78,14 @@ where
             let Some(data) = line.trim_end().strip_prefix("data:") else {
                 continue;
             };
-            match read(data.trim_start()) {
+            let event = match read(data.trim_start()) {
+                Event::LastText(text, reason) => {
+                    state.stopped = Some(reason);
+                    Event::Text(text)
+                }
+                event => event,
+            };
+            match event {
                 Event::Text(text) if !text.is_empty() => {
                     state.has_text |= !text.trim().is_empty();
                     return Some((Ok(text), state));
@@ -91,7 +100,7 @@ where
                     state.finished = true;
                     return Some((Err(error), state));
                 }
-                Event::Text(_) | Event::Other => {}
+                Event::Text(_) | Event::LastText(..) | Event::Other => {}
             }
         }
     })

@@ -520,28 +520,33 @@ impl JsonFilePolicyStore {
         })
     }
 
-    /// Everything in the file of `policy_id`, or `None` if it has no file yet.
+    /// Everything in the file of `policy_id`, and its versions from an older release.
     ///
     /// A damaged file is an error: treating it as empty would erase it on the
     /// next save.
-    fn read_file(&self, policy_id: &str) -> Result<Option<Vec<EffectivePolicy>>> {
+    fn read_file(&self, policy_id: &str) -> Result<Vec<EffectivePolicy>> {
         let name = file_name(policy_id);
-        if let Some(stored) = read_policy_file::<StoredPolicy>(&self.storage_dir.join(&name))? {
-            return Ok(Some(stored.versions));
+        let read = |name: &str| -> Result<Vec<EffectivePolicy>> {
+            let stored: Option<StoredPolicy> = read_policy_file(&self.storage_dir.join(name))?;
+            Ok(stored.map(|stored| stored.versions).unwrap_or_default())
+        };
+        let mut versions = read(&name)?;
+        // The file can be the old one of another policy, such as "a%2Fb" for "a/b".
+        if versions.iter().any(|policy| policy.policy_id == policy_id) {
+            return Ok(versions);
         }
         // Up to 0.7.0 slashes became underscores, so that several policies could
         // share a file.
         let old_name = format!("{}.json", policy_id.replace(['/', '\\'], "_"));
         if old_name == name || old_name.contains('\0') {
-            return Ok(None);
+            return Ok(versions);
         }
-        let stored: Option<StoredPolicy> = read_policy_file(&self.storage_dir.join(old_name))?;
-        let versions = own_versions(stored.map(|s| s.versions).unwrap_or_default(), policy_id);
-        Ok((!versions.is_empty()).then_some(versions))
+        versions.extend(own_versions(read(&old_name)?, policy_id));
+        Ok(versions)
     }
 
     fn load_from_file(&self, policy_id: &str) -> Result<Vec<EffectivePolicy>> {
-        let versions = self.read_file(policy_id)?.unwrap_or_default();
+        let versions = self.read_file(policy_id)?;
         let versions = own_versions(versions, policy_id);
         if versions.is_empty() {
             return Err(Error::Config(format!("Policy not found: {}", policy_id)));
@@ -601,7 +606,7 @@ impl PolicyStore for JsonFilePolicyStore {
             .map_err(|_| Error::Internal("Lock poisoned".to_string()))?;
 
         // An old file can hold other policies too. They stay in it.
-        let mut versions = self.read_file(&policy_id)?.unwrap_or_default();
+        let mut versions = self.read_file(&policy_id)?;
         add_version(&mut versions, policy)?;
 
         let stored = StoredPolicy {
@@ -808,6 +813,24 @@ mod tests {
             .unwrap();
         assert_eq!(store.get_policy_history("a/b").unwrap().len(), 2);
         assert_eq!(store.list_policies("").unwrap(), ["a/b", "a_b"]);
+    }
+
+    #[test]
+    fn an_old_policy_is_found_when_another_has_its_new_file_name() {
+        let dir = TempDir::new().unwrap();
+        for (file, id, version) in [("a%2Fb.json", "a%2Fb", "1"), ("a_b.json", "a/b", "7")] {
+            let mut policy = EffectivePolicy::new(id.to_string());
+            policy.version = version.to_string();
+            let stored = serde_json::json!({"policy_id": id, "versions": [policy]});
+            fs::write(dir.path().join(file), stored.to_string()).unwrap();
+        }
+        let store = JsonFilePolicyStore::new(dir.path()).unwrap();
+        assert_eq!(store.get_policy("a/b").unwrap().version, "7");
+        store
+            .save_policy(EffectivePolicy::new("a/b".into()))
+            .unwrap();
+        assert_eq!(store.get_policy_history("a/b").unwrap().len(), 2);
+        assert_eq!(store.get_policy_history("a%2Fb").unwrap().len(), 1);
     }
 
     #[test]

@@ -229,6 +229,21 @@ async fn a_stream_is_complete_or_an_error() {
 }
 
 #[tokio::test]
+async fn the_last_text_can_come_with_the_stop_reason() {
+    let last = |text, reason| {
+        let choice = serde_json::json!({"delta": {"content": text}, "finish_reason": reason});
+        events(&[&serde_json::json!({"choices": [choice]}).to_string()])
+    };
+    let stub = Stub::start(last("yes", "stop")).await;
+    let (text, error) = stream(&*groq(&stub)).await;
+    assert_eq!((text.as_str(), error.is_none()), ("yes", true));
+
+    let stub = Stub::start(last(" ", "length")).await;
+    let (_, error) = stream(&*groq(&stub)).await;
+    assert!(error.unwrap().to_string().contains("max_tokens"));
+}
+
+#[tokio::test]
 async fn a_prompt_that_is_too_long_has_its_own_error() {
     let body = r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#;
     let stub = Stub::start(answer("400 Bad Request", body)).await;

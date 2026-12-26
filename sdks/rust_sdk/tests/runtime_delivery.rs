@@ -2,8 +2,10 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use sw4rm_sdk::clients::RouterClient;
 use sw4rm_sdk::constants::{ack_stage, error_code, message_type};
 use sw4rm_sdk::prelude::*;
 use sw4rm_sdk::proto::sw4rm::{common, registry, router};
@@ -34,6 +36,8 @@ struct Services {
     seen: UnboundedSender<Seen>,
     stream: Arc<Mutex<Option<UnboundedSender<Item>>>>,
     known: Arc<Mutex<HashSet<String>>>,
+    /// How long the registry takes to register an agent.
+    register_ms: Arc<AtomicU64>,
     /// A router from before 0.7.0 has no AckDelivery.
     old_router: bool,
 }
@@ -45,8 +49,15 @@ impl registry::registry_service_server::RegistryService for Services {
         request: Request<registry::RegisterAgentRequest>,
     ) -> Answer<registry::RegisterAgentResponse> {
         let agent = request.into_inner().agent.unwrap();
-        self.known.lock().unwrap().insert(agent.agent_id);
         self.seen.send(Seen::Registered).unwrap();
+        // It finishes even if the agent stops waiting.
+        let (known, delay) = (self.known.clone(), self.register_ms.load(Ordering::SeqCst));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            known.lock().unwrap().insert(agent.agent_id);
+        })
+        .await
+        .unwrap();
         Ok(Response::new(registry::RegisterAgentResponse {
             accepted: true,
             reason: String::new(),
@@ -67,8 +78,9 @@ impl registry::registry_service_server::RegistryService for Services {
 
     async fn deregister_agent(
         &self,
-        _: Request<registry::DeregisterAgentRequest>,
+        request: Request<registry::DeregisterAgentRequest>,
     ) -> Answer<registry::DeregisterAgentResponse> {
+        self.known.lock().unwrap().remove(&request.into_inner().agent_id);
         self.seen.send(Seen::Deregistered).unwrap();
         Ok(Response::new(registry::DeregisterAgentResponse {
             ok: true,
@@ -83,6 +95,12 @@ impl router::router_service_server::RouterService for Services {
         request: Request<router::SendMessageRequest>,
     ) -> Answer<router::SendMessageResponse> {
         let message = request.into_inner().msg.unwrap();
+        if message.message_type == message_type::HEARTBEAT {
+            return Ok(Response::new(router::SendMessageResponse {
+                accepted: true,
+                reason: String::new(),
+            }));
+        }
         let ack: serde_json::Value = serde_json::from_slice(&message.payload).unwrap();
         self.seen
             .send(Seen::Ack(
@@ -191,6 +209,7 @@ impl Run {
             seen: tx.clone(),
             stream: Default::default(),
             known: Default::default(),
+            register_ms: Default::default(),
             old_router,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -335,6 +354,52 @@ async fn a_stop_ends_one_run_only() {
     run.preemption.request_preemption(None);
     run.result = Run::spawn(runtime, run.agent.clone());
     run.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_that_stops_while_it_registers_again_is_not_left_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    run.services.register_ms.store(200, Ordering::SeqCst);
+    // The registry restarts and forgets its agents.
+    run.services.known.lock().unwrap().clear();
+    run.until(Seen::Registered).await;
+    run.preemption.request_preemption(None);
+    let known = run.services.known.clone();
+    run.end().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(known.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_health_check_tells_an_old_router_from_another_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = Run::start_with(dir.path(), true).await;
+    let address = &run.agent.config.endpoints.router;
+    let mut client = RouterClient::new(address).await.unwrap();
+    assert!(client.health_check().await.unwrap());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let registry = registry::registry_service_server::RegistryServiceServer::new;
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(registry(run.services.clone()))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut client = RouterClient::new(&address).await.unwrap();
+    assert!(!client.health_check().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_blank_name_does_not_name_another_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    let mut blank = message("blank", r#"{"to": ""}"#);
+    blank.content_type = "application/json".to_string();
+    run.deliver(1, blank);
+    let seen = run.until(Seen::Released(1, false)).await;
+    assert!(seen.contains(&ack("blank", ack_stage::FULFILLED, 0)), "{seen:?}");
 }
 
 #[tokio::test]

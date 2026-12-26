@@ -15,6 +15,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 
 /// Base trait for SW4RM agents
@@ -154,7 +155,8 @@ fn is_for_another(envelope: &EnvelopeData, agent_id: &str) -> bool {
     let to = payload
         .ok()
         .and_then(|p| p.get("to")?.as_str().map(String::from));
-    to.is_some_and(|to| to != agent_id)
+    // A blank name names nobody.
+    to.is_some_and(|to| !to.trim().is_empty() && to != agent_id)
 }
 
 /// Whether handling the message again would fail the same way.
@@ -328,10 +330,13 @@ impl AgentRuntime {
         self.register().await?;
         catch_panic("on_startup", agent.on_startup()).await??;
 
-        let heartbeats = self.start_heartbeat_task();
+        let (stop_heartbeats, stopped) = oneshot::channel();
+        let heartbeats = self.start_heartbeat_task(stopped);
         let result = self.process_messages(&mut agent).await;
-        heartbeats.abort();
-        if result.is_ok() {
+        drop(stop_heartbeats);
+        if result.is_err() {
+            heartbeats.abort();
+        } else {
             let managers = [&self.preemption, agent.preemption_manager()];
             self.ended_by = managers.map(|m| (m.clone(), m.changes())).into();
         }
@@ -341,6 +346,9 @@ impl AgentRuntime {
             tracing::error!("on_shutdown failed: {}", error);
         }
         result?;
+
+        // A registration that is still on its way must not come after the end of it.
+        let _ = heartbeats.await;
 
         // Deregister agent
         if let Some(client) = &mut self.registry_client {
@@ -353,8 +361,12 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Start heartbeat task
-    fn start_heartbeat_task(&self) -> tokio::task::JoinHandle<()> {
+    /// Start heartbeat task. It ends between two heartbeats, once `stopped` is dropped
+    /// at the other end.
+    fn start_heartbeat_task(
+        &self,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
         let agent_id = self.config.agent_id.clone();
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(1));
         let registry_endpoint = self.config.endpoints.registry.clone();
@@ -368,7 +380,11 @@ impl AgentRuntime {
             let mut connected = None;
 
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return,
+                    _ = interval.tick() => {}
+                }
 
                 let client = match &mut connected {
                     Some(client) => client,
