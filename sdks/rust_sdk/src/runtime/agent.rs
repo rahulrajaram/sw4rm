@@ -139,6 +139,8 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 pub struct AgentRuntime {
     config: AgentConfig,
     preemption: PreemptionManager,
+    /// What was asked of these managers has already ended a run.
+    ended_by: Vec<(PreemptionManager, usize)>,
     registry_client: Option<RegistryClient>,
     router_client: Option<RouterClient>,
     scheduler_client: Option<SchedulerClient>,
@@ -223,6 +225,7 @@ impl AgentRuntime {
         Self {
             config,
             preemption: PreemptionManager::new(),
+            ended_by: Vec::new(),
             registry_client: None,
             router_client: None,
             scheduler_client: None,
@@ -311,10 +314,16 @@ impl AgentRuntime {
     /// supervisor can start the agent again. The router ends the stream when it stops
     /// or when another process connects with the same agent ID. The agent then stays
     /// registered, because the registration may belong to that other process.
+    ///
+    /// The runtime can run again after it stopped. What stopped one run does not stop
+    /// the next, but a preemption requested in between does.
     pub async fn run<A>(&mut self, mut agent: A) -> Result<()>
     where
         A: Agent + 'static,
     {
+        for (manager, changes) in self.ended_by.drain(..) {
+            manager.clear_up_to(changes);
+        }
         self.init().await?;
         self.register().await?;
         catch_panic("on_startup", agent.on_startup()).await??;
@@ -322,6 +331,10 @@ impl AgentRuntime {
         let heartbeats = self.start_heartbeat_task();
         let result = self.process_messages(&mut agent).await;
         heartbeats.abort();
+        if result.is_ok() {
+            let managers = [&self.preemption, agent.preemption_manager()];
+            self.ended_by = managers.map(|m| (m.clone(), m.changes())).into();
+        }
 
         let shutdown = catch_panic("on_shutdown", agent.on_shutdown()).await;
         if let Err(error) = shutdown.and_then(|result| result) {

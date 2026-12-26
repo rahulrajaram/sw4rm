@@ -126,6 +126,7 @@ impl router::router_service_server::RouterService for Services {
     }
 }
 
+#[derive(Clone)]
 struct TestAgent {
     config: AgentConfig,
     preemption: PreemptionManager,
@@ -174,7 +175,8 @@ struct Run {
     services: Services,
     seen: UnboundedReceiver<Seen>,
     preemption: PreemptionManager,
-    result: tokio::task::JoinHandle<Result<()>>,
+    agent: TestAgent,
+    result: tokio::task::JoinHandle<(AgentRuntime, Result<()>)>,
 }
 
 impl Run {
@@ -219,16 +221,27 @@ impl Run {
             preemption: preemption.clone(),
             seen: tx,
         };
-        let mut runtime = AgentRuntime::new(config).with_activity_file(dir.join("agent.json"));
-        let result = tokio::spawn(async move { runtime.run(agent).await });
+        let runtime = AgentRuntime::new(config).with_activity_file(dir.join("agent.json"));
+        let result = Self::spawn(runtime, agent.clone());
         let mut run = Self {
             services,
             seen,
             preemption,
+            agent,
             result,
         };
         run.until(Seen::Subscribed).await;
         run
+    }
+
+    fn spawn(
+        mut runtime: AgentRuntime,
+        agent: TestAgent,
+    ) -> tokio::task::JoinHandle<(AgentRuntime, Result<()>)> {
+        tokio::spawn(async move {
+            let result = runtime.run(agent).await;
+            (runtime, result)
+        })
     }
 
     fn deliver(&self, seq: i64, message: common::Envelope) {
@@ -258,6 +271,7 @@ impl Run {
             .await
             .expect("the runtime must end")
             .unwrap()
+            .1
     }
 }
 
@@ -283,7 +297,7 @@ async fn a_lost_stream_ends_the_runtime_with_an_error() {
     run.services.stream.lock().unwrap().take();
     run.until(Seen::Shutdown).await;
     let result = tokio::time::timeout(Duration::from_secs(120), &mut run.result).await;
-    let error = result.unwrap().unwrap().unwrap_err().to_string();
+    let error = result.unwrap().unwrap().1.unwrap_err().to_string();
     assert!(error.contains("ended the message stream"), "{error}");
     let after: Vec<_> = std::iter::from_fn(|| run.seen.try_recv().ok()).collect();
     assert!(!after.contains(&Seen::Deregistered), "{after:?}");
@@ -297,6 +311,29 @@ async fn a_stop_request_keeps_its_reason_while_a_message_is_handled() {
     run.deliver(1, message("m", "stop slowly"));
     run.until(Seen::Shutdown).await;
     assert_eq!(preemption.preemption_reason().as_deref(), Some("maintenance"));
+    run.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_ends_one_run_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut run = Run::start(dir.path()).await;
+    run.deliver(1, message("first", "stop slowly"));
+    run.until(Seen::Deregistered).await;
+    let (runtime, result) = (&mut run.result).await.unwrap();
+    result.unwrap();
+
+    run.result = Run::spawn(runtime, run.agent.clone());
+    run.until(Seen::Subscribed).await;
+    run.deliver(2, message("second", "stop slowly"));
+    let seen = run.until(Seen::Deregistered).await;
+    assert!(seen.contains(&Seen::Handled("second".to_string())));
+    let (runtime, result) = (&mut run.result).await.unwrap();
+    result.unwrap();
+
+    // A request made between two runs still counts.
+    run.preemption.request_preemption(None);
+    run.result = Run::spawn(runtime, run.agent.clone());
     run.end().await.unwrap();
 }
 
