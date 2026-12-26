@@ -16,6 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 use tokio_stream::StreamExt;
 
 /// Base trait for SW4RM agents
@@ -129,7 +130,8 @@ const DEFAULT_ACTIVITY_CAPACITY: usize = 1000;
 /// How long a sent message waits for its RECEIVED ACK (spec section 11).
 const ACK_TIMEOUT_SECONDS: u64 = 10;
 
-/// How long a message that is being handled may still take after a stop signal.
+/// How long the message that is being handled and the last heartbeat may still take,
+/// together, after a stop signal.
 const STOP_GRACE: Duration = Duration::from_secs(8);
 
 /// Runtime for executing SW4RM agents
@@ -331,7 +333,7 @@ impl AgentRuntime {
         catch_panic("on_startup", agent.on_startup()).await??;
 
         let (stop_heartbeats, stopped) = oneshot::channel();
-        let heartbeats = self.start_heartbeat_task(stopped);
+        let mut heartbeats = self.start_heartbeat_task(stopped);
         let result = self.process_messages(&mut agent).await;
         drop(stop_heartbeats);
         if result.is_err() {
@@ -345,10 +347,14 @@ impl AgentRuntime {
         if let Err(error) = shutdown.and_then(|result| result) {
             tracing::error!("on_shutdown failed: {}", error);
         }
-        result?;
+        let grace_end = result?;
 
         // A registration that is still on its way must not come after the end of it.
-        let _ = heartbeats.await;
+        // A registry that does not answer must not keep the agent from stopping.
+        if tokio::time::timeout_at(grace_end, &mut heartbeats).await.is_err() {
+            tracing::warn!("The last heartbeat was not answered in time");
+            heartbeats.abort();
+        }
 
         // Deregister agent
         if let Some(client) = &mut self.registry_client {
@@ -422,8 +428,9 @@ impl AgentRuntime {
         })
     }
 
-    /// Hand messages to the agent until it should stop.
-    async fn process_messages<A>(&mut self, agent: &mut A) -> Result<()>
+    /// Hand messages to the agent until it should stop. Returns the end of the grace
+    /// time, which starts with the stop request.
+    async fn process_messages<A>(&mut self, agent: &mut A) -> Result<Instant>
     where
         A: Agent,
     {
@@ -464,7 +471,7 @@ impl AgentRuntime {
             stream = router_client.stream_incoming_with_seq(agent_id) => stream?,
             cause = &mut stop => {
                 tracing::info!("Stopping: {}", cause);
-                return Ok(());
+                return Ok(Instant::now() + STOP_GRACE);
             }
         };
 
@@ -474,7 +481,7 @@ impl AgentRuntime {
                 biased;
                 cause = &mut stop => {
                     tracing::info!("Stopping: {}", cause);
-                    return Ok(());
+                    return Ok(Instant::now() + STOP_GRACE);
                 }
                 received = stream.next() => match received {
                     Some(received) => received?,
@@ -494,20 +501,21 @@ impl AgentRuntime {
             ));
             let (release, stopping) = tokio::select! {
                 biased;
-                release = &mut handling => (release?, false),
+                release = &mut handling => (release?, None),
                 cause = &mut stop => {
                     tracing::info!("Stopping after message {}: {}", message_id, cause);
+                    let grace_end = Instant::now() + STOP_GRACE;
                     for manager in [&self.preemption, &from_agent] {
                         // Keep the reason that a request came with.
                         if manager.preemption_reason().is_none() {
                             manager.request_preemption(Some(cause.to_string()));
                         }
                     }
-                    match tokio::time::timeout(STOP_GRACE, handling).await {
-                        Ok(release) => (release?, true),
+                    match tokio::time::timeout_at(grace_end, handling).await {
+                        Ok(release) => (release?, Some(grace_end)),
                         Err(_) => {
                             tracing::warn!("Message {} was not finished in time", message_id);
-                            return Ok(());
+                            return Ok(grace_end);
                         }
                     }
                 }
@@ -539,8 +547,8 @@ impl AgentRuntime {
                     error
                 ),
             }
-            if stopping {
-                return Ok(());
+            if let Some(grace_end) = stopping {
+                return Ok(grace_end);
             }
         }
     }
