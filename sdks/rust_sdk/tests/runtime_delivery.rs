@@ -179,6 +179,10 @@ impl Agent for TestAgent {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(())
             }
+            "stop and hang" => {
+                self.preemption.request_preemption(None);
+                std::future::pending().await
+            }
             _ => Ok(()),
         }
     }
@@ -386,20 +390,30 @@ async fn an_agent_that_stops_while_it_registers_again_is_not_left_registered() {
 }
 
 #[tokio::test]
-async fn a_registry_that_does_not_answer_a_heartbeat_does_not_block_the_stop() {
-    let stop = |timeout_ms| async move {
+async fn a_stop_takes_no_longer_than_the_grace_time() {
+    // The registry does not answer the last heartbeat. Whether the agent deregisters.
+    let stops = |timeout_ms, handling| async move {
         let dir = tempfile::tempdir().unwrap();
         let mut run = Run::start_timed(dir.path(), false, timeout_ms).await;
         run.services.silent.store(true, Ordering::SeqCst);
         run.until(Seen::Heartbeat).await;
-        run.preemption.request_preemption(None);
-        // The grace time is 8 seconds.
-        let stopped = tokio::time::timeout(Duration::from_secs(20), run.until(Seen::Deregistered));
-        assert!(stopped.await.is_ok(), "still waiting with timeout_ms {timeout_ms}");
-        run.end().await.unwrap();
+        match handling {
+            true => run.deliver(1, message("m", "stop and hang")),
+            false => run.preemption.request_preemption(None),
+        }
+        // The grace time is 8 seconds. The handler and the heartbeat share it.
+        let limit = Duration::from_secs(12);
+        let stopped = tokio::time::timeout(limit, run.until(Seen::Deregistered)).await;
+        stopped.is_ok() && run.end().await.is_ok()
     };
-    // The default time limit, and none.
-    tokio::join!(stop(30_000), stop(0));
+    // With the default time limit for calls and with none.
+    let stopped = tokio::join!(
+        stops(30_000, false),
+        stops(0, false),
+        stops(30_000, true),
+        stops(0, true)
+    );
+    assert_eq!(stopped, (true, true, true, true));
 }
 
 #[tokio::test]
