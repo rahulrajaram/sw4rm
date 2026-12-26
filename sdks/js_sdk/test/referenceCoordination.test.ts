@@ -129,7 +129,8 @@ it('refuses scores that are not numbers, and answers waiting calls when it stops
   const waiting = call(ROOM, 'WaitForDecision', { artifact_id: 'p1', timeout_seconds: 25 });
   const outcome = expect(waiting).rejects.toThrow('shutting down');
   await call(ROOM, 'GetVotes', { artifact_id: 'p1' }); // The wait has arrived by now.
+  const exited = once(child, 'exit'); // It can end before the answer is read.
   child.kill('SIGTERM');
   await outcome;
-  expect(await once(child, 'exit')).toEqual([0, null]);
+  expect(await exited).toEqual([0, null]);
 }, 30_000);

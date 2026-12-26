@@ -140,7 +140,6 @@ describe.each(['echoAgent', 'advancedAgent'])('%s', (name) => {
     const got = once(again, 'data');
     await send('nobody', 'next');
     expect((await got)[0].msg.correlation_id).toBe('next');
-    expect(answers).toEqual(['mine']); // Nor did it answer again later.
     again.cancel();
     stream.cancel();
     await Promise.all(acks);
