@@ -30,6 +30,9 @@ import traceback
 import time
 import threading
 
+# On Python 3.9, starting `claude` runs gRPC's fork handlers. They can abort the
+# new process before it starts, and break this process's connections.
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 import grpc
 import shutil
 import logging

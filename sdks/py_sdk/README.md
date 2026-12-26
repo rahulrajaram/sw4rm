@@ -1185,6 +1185,14 @@ The SDK also logs why the bindings could not be loaded.
   `pip install --force-reinstall sw4rm-sdk`
 - If you work in a checkout, run `make protos` in its root.
 
+### Child Processes Abort on Python 3.9
+
+On Python 3.9, a program that starts other programs with `subprocess` while it uses gRPC
+can lose connections (`Socket closed`), and the new process can end with status -6 before
+it starts. Set `GRPC_ENABLE_FORK_SUPPORT=0` before you import `grpc` or `sw4rm`, unless a
+forked child of yours uses gRPC. We saw no such failure on Python 3.12, where
+`subprocess` does not run gRPC's fork handlers.
+
 ### Invalid State Transition
 
 If you encounter `StateTransitionError`, check that your state transitions follow the valid transition matrix. For example:
