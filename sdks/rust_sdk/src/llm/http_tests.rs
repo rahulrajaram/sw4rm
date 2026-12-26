@@ -179,10 +179,12 @@ async fn an_answer_that_ends_before_any_text_is_an_error() {
     let reply = r#"{"content":[],"stop_reason":"max_tokens","choices":[{"message":{"content":""},"finish_reason":"length"}]}"#;
     let ends = [
         events(&[
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"\n"}}"#,
             r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
             r#"{"type":"message_stop"}"#,
         ]),
         events(&[
+            r#"{"choices":[{"delta":{"content":"\n"}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
             "[DONE]",
         ]),

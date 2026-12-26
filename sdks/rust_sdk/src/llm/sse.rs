@@ -78,7 +78,7 @@ where
             };
             match read(data.trim_start()) {
                 Event::Text(text) if !text.is_empty() => {
-                    state.has_text = true;
+                    state.has_text |= !text.trim().is_empty();
                     return Some((Ok(text), state));
                 }
                 Event::Stopped(reason) => state.stopped = Some(reason),

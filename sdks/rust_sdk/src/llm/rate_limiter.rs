@@ -186,6 +186,11 @@ impl TokenBucket {
         }
     }
 
+    /// What a request costs: small ones cost the configured minimum.
+    fn charge(&self, estimated_tokens: u64) -> u64 {
+        estimated_tokens.max(self.config.min_tokens_per_request)
+    }
+
     /// Try to acquire tokens without waiting.
     ///
     /// Returns `true` if tokens were successfully consumed, `false` if
@@ -195,7 +200,7 @@ impl TokenBucket {
             return true;
         }
         self.refill();
-        let needed = estimated_tokens.max(self.config.min_tokens_per_request) as f64;
+        let needed = self.charge(estimated_tokens) as f64;
         if self.tokens >= needed {
             self.tokens -= needed;
             true
@@ -293,11 +298,13 @@ pub async fn acquire(estimated_tokens: u64) -> Result<f64, LlmError> {
             if bucket.try_acquire(estimated_tokens) {
                 return Ok(start.elapsed().as_secs_f64());
             }
-            // The bucket never holds more than this, so waiting cannot help.
-            let most = bucket.current_tpm * bucket.config.burst_allowance;
-            if estimated_tokens as f64 > most {
+            // The bucket never holds more than this, even after it has recovered from
+            // a 429, so waiting cannot help.
+            let most = bucket.base_tpm * bucket.config.burst_allowance;
+            let needed = bucket.charge(estimated_tokens);
+            if needed as f64 > most {
                 return Err(LlmError::RateLimit(format!(
-                    "Rate limiter: the request needs about {estimated_tokens} tokens, but the \
+                    "Rate limiter: the request needs about {needed} tokens, but the \
                      budget is {most:.0} per minute; raise LLM_RATE_LIMIT_TOKENS_PER_MIN"
                 )));
             }
@@ -496,12 +503,20 @@ mod tests {
         let too_large = acquire(1_000_000).await;
         let first = acquire(1_000).await;
         let second = acquire(1_000).await;
+        // After a 429 the budget is smaller for a while, but it can recover.
+        *GLOBAL_BUCKET.lock().unwrap() = limited(true);
+        GLOBAL_BUCKET.lock().unwrap().base_tpm = 1_400.0;
+        let may_fit_later = acquire(1_200).await;
+        GLOBAL_BUCKET.lock().unwrap().config.min_tokens_per_request = 2_000;
+        let minimum_too_large = acquire(1).await;
         *GLOBAL_BUCKET.lock().unwrap() = original;
 
         assert_eq!(disabled.unwrap(), 0.0);
         assert!(matches!(too_large, Err(LlmError::RateLimit(_))));
         assert!(first.is_ok());
         assert!(matches!(second, Err(LlmError::Timeout(_))));
+        assert!(matches!(may_fit_later, Err(LlmError::Timeout(_))));
+        assert!(matches!(minimum_too_large, Err(LlmError::RateLimit(_))));
     }
 
     #[test]
