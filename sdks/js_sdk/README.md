@@ -204,6 +204,9 @@ and `ackStreamItem` returns `{ recorded: false }`.
 - No call is repeated by default, because the first attempt may have done its work. The `retry`
   option of a client allows it for all calls except tool calls. A tool call is repeated only as
   often as `max_retries` in its `policy` says.
+- A repeated `sendMessage` sends the same envelope again, with the same `message_id`. The
+  specification asks for a new one for each attempt; this is a
+  [known deviation](https://github.com/rahulrajaram/sw4rm/blob/master/documentation/release-status.md#known-deviations).
 
 ```ts
 import { RegistryClient } from '@sw4rm/js-sdk';
