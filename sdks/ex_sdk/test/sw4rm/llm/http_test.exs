@@ -141,8 +141,10 @@ defmodule Sw4rm.LLM.HttpTest do
 
     assert text =~ "max_tokens"
 
-    port = serve(200, groq(nil, "length"))
-    assert {:error, {:api_error, 200, _}} = Groq.query("x", client: client(Groq, port))
+    for text <- [nil, " \n"] do
+      port = serve(200, groq(text, "length"))
+      assert {:error, {:api_error, 200, _}} = Groq.query("x", client: client(Groq, port))
+    end
 
     # Text that was cut is still text.
     port = serve(200, anthropic([%{type: "text", text: "a"}], "max_tokens"))
