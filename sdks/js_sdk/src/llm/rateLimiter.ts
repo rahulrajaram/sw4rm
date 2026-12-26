@@ -67,21 +67,22 @@ function envNumber(name: string, defaultVal: number): number {
 export function buildRateLimiterConfig(
   overrides?: Partial<RateLimiterConfig>,
 ): RateLimiterConfig {
-  const defaults: RateLimiterConfig = {
-    tokensPerMinute: envNumber('LLM_RATE_LIMIT_TOKENS_PER_MIN', 250000),
-    burstAllowance: 1.0,
-    minTokensPerRequest: 100,
-    maxWaitSeconds: 120.0,
-    enabled: envBool('LLM_RATE_LIMIT_ENABLED', '1'),
-    adaptiveEnabled: envBool('LLM_RATE_LIMIT_ADAPTIVE', '1'),
-    reductionFactor: envNumber('LLM_RATE_LIMIT_REDUCTION_FACTOR', 0.7),
-    recoveryFactor: envNumber('LLM_RATE_LIMIT_RECOVERY_FACTOR', 1.1),
-    cooldownSeconds: envNumber('LLM_RATE_LIMIT_COOLDOWN_SECONDS', 30),
-    successesForRecovery: envNumber('LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD', 20),
+  // An override set to undefined or null means "use the default". A variable that an
+  // override replaces is not read, so it cannot be an error.
+  const o = overrides ?? {};
+  return {
+    tokensPerMinute: o.tokensPerMinute ?? envNumber('LLM_RATE_LIMIT_TOKENS_PER_MIN', 250000),
+    burstAllowance: o.burstAllowance ?? 1.0,
+    minTokensPerRequest: o.minTokensPerRequest ?? 100,
+    maxWaitSeconds: o.maxWaitSeconds ?? 120.0,
+    enabled: o.enabled ?? envBool('LLM_RATE_LIMIT_ENABLED', '1'),
+    adaptiveEnabled: o.adaptiveEnabled ?? envBool('LLM_RATE_LIMIT_ADAPTIVE', '1'),
+    reductionFactor: o.reductionFactor ?? envNumber('LLM_RATE_LIMIT_REDUCTION_FACTOR', 0.7),
+    recoveryFactor: o.recoveryFactor ?? envNumber('LLM_RATE_LIMIT_RECOVERY_FACTOR', 1.1),
+    cooldownSeconds: o.cooldownSeconds ?? envNumber('LLM_RATE_LIMIT_COOLDOWN_SECONDS', 30),
+    successesForRecovery:
+      o.successesForRecovery ?? envNumber('LLM_RATE_LIMIT_RECOVERY_SUCCESS_THRESHOLD', 20),
   };
-  // An override set to undefined or null means "use the default".
-  const given = Object.entries(overrides ?? {}).filter(([, value]) => value != null);
-  return { ...defaults, ...Object.fromEntries(given) };
 }
 
 // ---------------------------------------------------------------------------

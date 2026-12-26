@@ -189,4 +189,5 @@ it('refuses a request that never fits the budget, and a limit that is no number'
   await expect(new TokenBucket({ tokensPerMinute: 1000 }).acquire(5000)).rejects.toBeInstanceOf(LlmError);
   vi.stubEnv('LLM_RATE_LIMIT_TOKENS_PER_MIN', 'abc');
   expect(() => buildRateLimiterConfig()).toThrow(/LLM_RATE_LIMIT_TOKENS_PER_MIN/);
+  expect(buildRateLimiterConfig({ tokensPerMinute: 5000 }).tokensPerMinute).toBe(5000);
 });

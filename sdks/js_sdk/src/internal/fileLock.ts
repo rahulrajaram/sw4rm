@@ -48,7 +48,7 @@ function listen(name: string): net.Server | undefined {
  *
  * Returns false if another process is the writer. Within this process a new
  * owner replaces the old one, which finds out when it asks again with `renew`.
- * The lock lasts until the process ends, or until `unlockFile`.
+ * The lock lasts until the process ends, or until `releaseLock`.
  */
 export function lockFile(file: string, owner: object, renew: boolean): boolean {
   const name = lockName(file);
@@ -65,11 +65,11 @@ export function lockFile(file: string, owner: object, renew: boolean): boolean {
   return true;
 }
 
-/** Give up the lock of `file` if `owner` holds it and nobody else ever did here. */
-export function unlockFile(file: string, owner: object): void {
-  const name = lockName(file);
-  const held = locks.get(name);
-  if (held?.owner !== owner || held.shared) return;
-  held.server?.close();
-  locks.delete(name);
+/** Give up what `owner` has locked, unless another owner here had it before. */
+export function releaseLock(owner: object): void {
+  for (const [name, held] of locks) {
+    if (held.owner !== owner || held.shared) continue;
+    held.server?.close();
+    locks.delete(name);
+  }
 }

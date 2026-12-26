@@ -825,12 +825,13 @@ export class JsonFilePolicyStore implements PolicyStore {
     const versions = await this.readVersions(this.getFilePath(policyId));
     // Older releases could store "a/b" and "a_b" in one file.
     const others = versions?.filter((policy) => policy.policyId !== policyId) ?? [];
-    let own = versions?.filter((policy) => policy.policyId === policyId);
+    let own = versions?.filter((policy) => policy.policyId === policyId) ?? [];
     const old = this.oldFilePath(policyId);
-    if (own === undefined && old) {
-      own = (await this.readVersions(old))?.filter((policy) => policy.policyId === policyId);
+    // The new file can be the old one of another policy, such as "a%2Fb" for "a/b".
+    if (own.length === 0 && old) {
+      own = (await this.readVersions(old))?.filter((policy) => policy.policyId === policyId) ?? [];
     }
-    return { own: own ?? [], others };
+    return { own, others };
   }
 
   /**

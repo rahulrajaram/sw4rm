@@ -373,7 +373,8 @@ describe('one writer per activity file', () => {
   const open = (file: string) => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
 
   it('does not overwrite a newer buffer when both opened the file before its directory existed', () => {
-    const file = path.join(path.dirname(tempFile()), 'later', 'activity.json');
+    const temp = tempFile();
+    const file = path.join(path.dirname(temp), 'later', path.basename(temp));
     const open = () => new PersistentActivityBuffer({ persistence: new JSONFilePersistence(file) });
     const older = open();
     const newer = open();

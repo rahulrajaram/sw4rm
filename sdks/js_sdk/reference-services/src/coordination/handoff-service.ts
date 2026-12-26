@@ -341,8 +341,11 @@ export class HandoffServiceImpl {
 
     this.expire(requestId);
     const current = this.status.get(requestId)!;
-    const needed = newStatus === HandoffStatus.COMPLETED ? HandoffStatus.ACCEPTED : HandoffStatus.PENDING;
-    if (current !== needed) {
+    // It can have expired by itself already, or in an earlier call.
+    const allowed = newStatus === HandoffStatus.COMPLETED
+      ? current === HandoffStatus.ACCEPTED
+      : current === HandoffStatus.PENDING || current === HandoffStatus.EXPIRED;
+    if (!allowed) {
       callback(null, {
         success: false,
         message: `Handoff '${requestId}' is ${HandoffStatus[current]}; only an ACCEPTED `

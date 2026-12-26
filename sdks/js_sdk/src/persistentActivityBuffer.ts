@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ActivityJournal } from './internal/activityJournal.js';
-import { lockFile, unlockFile } from './internal/fileLock.js';
+import { lockFile, releaseLock } from './internal/fileLock.js';
 import { readFileIfPresentSync, replaceFileSync } from './internal/files.js';
 import {
   EnvelopeState,
@@ -37,8 +37,6 @@ export interface PersistenceBackend {
   clear(): void;
   /** Keep damaged data under another name before starting empty. Returns the new names. */
   setAside?(): string[];
-  /** Let others use the data again. Called if the buffer could not start. */
-  release?(): void;
 }
 
 /** Raised when an existing activity file cannot be safely restored. */
@@ -246,10 +244,6 @@ export class JSONFilePersistence implements PersistenceBackend {
     this.loaded = true;
   }
 
-  release(): void {
-    if (existsSync(dirname(this.filePath))) unlockFile(this.filePath, this);
-  }
-
   load(): { records: Record<string, EnvelopeRecord>; order: string[] } {
     if (existsSync(dirname(this.filePath))) {
       this.own(false);
@@ -401,7 +395,7 @@ export class PersistentActivityBuffer {
     try {
       this.loadFromPersistence();
     } catch (error) {
-      this.persistence.release?.();
+      releaseLock(this.persistence); // Another process may use the file.
       throw error;
     }
   }

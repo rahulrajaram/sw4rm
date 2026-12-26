@@ -77,6 +77,8 @@ describe('handoffs', () => {
     expect(await finish('h5', 'COMPLETED')).toBe(false);
     await request('h6');
     expect(await finish('h6', 'EXPIRED')).toBe(true);
+    expect(await finish('h6', 'EXPIRED')).toBe(true);
+    expect(await finish('h6', 'COMPLETED')).toBe(false);
   });
 
   it('expires when nobody accepts in time', async () => {
@@ -84,6 +86,8 @@ describe('handoffs', () => {
     await new Promise((resolve) => { setTimeout(resolve, 20); });
     await expect(accept('h4', 'late')).rejects.toThrow('not in PENDING');
     await expect(call(HANDOFF, 'GetPendingHandoffs', { agent_id: 'late' })).resolves.toEqual({ pending_requests: [] });
+    await expect(call(HANDOFF, 'CompleteHandoff', { request_id: 'h4', status: 'EXPIRED' })).resolves.toEqual({
+      success: true, message: "Handoff 'h4' marked as EXPIRED" });
   });
 });
 

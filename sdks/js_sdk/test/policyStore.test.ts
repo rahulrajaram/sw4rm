@@ -566,6 +566,15 @@ describe('PolicyStore', () => {
         expect(await store.listPolicies()).toEqual(['a_b']);
       });
 
+      it('finds an old policy whose new file name another old policy has', async () => {
+        await fs.writeFile(path.join(tmpDir, 'a%2Fb.json'), JSON.stringify([policy('a%2Fb')]));
+        await fs.writeFile(path.join(tmpDir, 'a_b.json'), JSON.stringify([policy('a/b', '7')]));
+        expect((await store.getPolicy('a/b'))?.version).toBe('7');
+        await store.savePolicy(policy('a/b', '8'));
+        expect((await store.getHistory('a/b')).map((p) => p.version)).toEqual(['7', '8']);
+        expect((await store.getPolicy('a%2Fb'))?.version).toBe('1');
+      });
+
       it('loses no version when saves overlap', async () => {
         await Promise.all([1, 2, 3, 4, 5].map((n) => store.savePolicy(policy('p', String(n)))));
         expect(await store.getHistory('p')).toHaveLength(5);
