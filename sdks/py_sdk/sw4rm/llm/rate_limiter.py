@@ -12,6 +12,7 @@ Configuration via environment variables:
 import asyncio
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -66,7 +67,9 @@ class TokenBucket:
         self._min_tpm = max(1000.0, self._base_tpm * 0.25)
         self._tokens = self._current_tpm  # start full
         self._last_refill = time.monotonic()
-        self._lock = asyncio.Lock()
+        # Not an asyncio.Lock: that belongs to one event loop, and this bucket is
+        # shared by all loops of the process. Never await while holding it.
+        self._lock = threading.Lock()
         self._last_rate_limit_time: Optional[float] = None
         self._successes_since_limit = 0
 
@@ -110,7 +113,7 @@ class TokenBucket:
         wait_start = time.monotonic()
 
         while True:
-            async with self._lock:
+            with self._lock:
                 self._refill()
                 if self._tokens >= estimated_tokens:
                     self._tokens -= estimated_tokens
@@ -127,7 +130,7 @@ class TokenBucket:
         """Record a 429 event — adaptively reduce budget."""
         if not (self.config.enabled and self.config.adaptive_enabled):
             return
-        async with self._lock:
+        with self._lock:
             self._last_rate_limit_time = time.monotonic()
             self._successes_since_limit = 0
             new_limit = max(self._min_tpm, self._current_tpm * self.config.reduction_factor)
@@ -140,7 +143,7 @@ class TokenBucket:
         """Record a successful request for adaptive recovery."""
         if not (self.config.enabled and self.config.adaptive_enabled):
             return
-        async with self._lock:
+        with self._lock:
             self._successes_since_limit += 1
 
     @property

@@ -225,17 +225,23 @@ class RegistryServiceImpl(registry_pb2_grpc.RegistryServiceServicer):
     def _watch_heartbeats(self):
         """Report agents that stop sending heartbeats. Only DeregisterAgent removes one (spec 14)."""
         while not self._shutdown_manager.is_draining:
-            self._refresh_runtime_config()
-            time.sleep(self._cleanup_interval_seconds)
-            with self.lock:
-                oldest = time.monotonic() - self._heartbeat_timeout_seconds
-                silent = {a for a, heard in self._last_heard.items() if heard < oldest}
-                for agent_id in sorted(silent - self._unavailable):
-                    logging.warning(
-                        f"Agent {agent_id[:256]!r} is unavailable: no heartbeat for more than "
-                        f"{self._heartbeat_timeout_seconds:g} s. It stays registered."
-                    )
-                self._unavailable |= silent
+            time.sleep(self._cleanup_interval_seconds)  # also after a round that failed
+            try:
+                self._report_silent_agents()
+            except Exception as error:
+                logging.error(f"Error in the heartbeat watch: {str(error)[:512]!r}")
+
+    def _report_silent_agents(self):
+        self._refresh_runtime_config()
+        with self.lock:
+            oldest = time.monotonic() - self._heartbeat_timeout_seconds
+            silent = {a for a, heard in self._last_heard.items() if heard < oldest}
+            for agent_id in sorted(silent - self._unavailable):
+                logging.warning(
+                    f"Agent {agent_id[:256]!r} is unavailable: no heartbeat for more than "
+                    f"{self._heartbeat_timeout_seconds:g} s. It stays registered."
+                )
+            self._unavailable |= silent
 
     def get_registered_agents(self):
         """Get list of currently registered agents (for debugging)."""

@@ -325,7 +325,8 @@ class Agent:
 
         Control messages include preemption requests and shutdown controls. The
         default ignores those that name another agent in ``to``, because the
-        reference router delivers every message to every agent.
+        reference router delivers every message to every agent. A blank ``to``
+        names nobody, as if it were missing.
 
         Args:
             envelope: The control message envelope dictionary.
@@ -340,7 +341,8 @@ class Agent:
                 body = {}
             if not isinstance(body, dict):
                 return
-            if isinstance(body.get("to"), str) and body["to"] != self.agent_id:
+            target = body.get("to")
+            if isinstance(target, str) and target.strip() and target != self.agent_id:
                 return
             if body.get("type") == "PREEMPT_REQUEST":
                 self._preemption.requested = True

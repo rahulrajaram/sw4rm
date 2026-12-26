@@ -3,6 +3,7 @@
 import asyncio
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -125,6 +126,29 @@ class TestTokenBucket:
 # ---------------------------------------------------------------------------
 # Factory Tests
 # ---------------------------------------------------------------------------
+
+    def test_event_loops_in_several_threads_share_one_bucket(self, monkeypatch):
+        bucket = TokenBucket(RateLimiterConfig(tokens_per_minute=100_000, enabled=True))
+
+        def slow_refill():  # makes the threads meet, and adds no tokens
+            time.sleep(0.005)
+
+        monkeypatch.setattr(bucket, "_refill", slow_refill)
+
+        async def work():
+            for _ in range(10):
+                await bucket.acquire(1000)
+
+        with ThreadPoolExecutor(4) as pool:
+            for result in [pool.submit(asyncio.run, asyncio.wait_for(work(), 20)) for _ in range(4)]:
+                result.result()
+        assert bucket.available_tokens == 60_000
+
+    def test_a_bucket_can_be_created_after_an_event_loop_has_ended(self):
+        asyncio.run(asyncio.sleep(0))
+        bucket = TokenBucket(RateLimiterConfig(enabled=True))  # failed on Python 3.9
+        for _ in range(2):
+            assert asyncio.run(bucket.acquire(100)) < 1
 
 
 class TestFactory:

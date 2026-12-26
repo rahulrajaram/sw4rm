@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 
 import pytest
 
@@ -67,6 +68,14 @@ def test_the_preemption_message_of_the_readme_reaches_the_safe_point():
     payload = b'{"type": "PREEMPT_REQUEST", "reason": "urgent"}'
     agent.on_control({"content_type": "application/json", "payload": payload})
     assert agent.safe_point()
+
+
+@pytest.mark.parametrize("target, obeys", [("", True), (" ", True), (None, True), ("a", True), ("b", False)])
+def test_a_control_message_without_a_target_is_for_everybody(target, obeys):
+    agent = Agent("a", "A")
+    payload = json.dumps({"type": "PREEMPT_REQUEST", "to": target}).encode()
+    agent.on_control({"content_type": "application/json", "payload": payload})
+    assert agent.safe_point() is obeys
 
 
 @pytest.mark.parametrize("payload", [b"[]", b"3", b"null", b'"PREEMPT_REQUEST"', b"{", b"\xff"])
