@@ -129,7 +129,8 @@ const DEFAULT_ACTIVITY_CAPACITY: usize = 1000;
 /// How long a sent message waits for its RECEIVED ACK (spec section 11).
 const ACK_TIMEOUT_SECONDS: u64 = 10;
 
-/// How long a message that is being handled may still take after a stop signal.
+/// How long a message that is being handled may still take after a stop signal, and
+/// then a heartbeat.
 const STOP_GRACE: Duration = Duration::from_secs(8);
 
 /// Runtime for executing SW4RM agents
@@ -331,9 +332,10 @@ impl AgentRuntime {
         catch_panic("on_startup", agent.on_startup()).await??;
 
         let (stop_heartbeats, stopped) = oneshot::channel();
-        let heartbeats = self.start_heartbeat_task(stopped);
+        let mut heartbeats = self.start_heartbeat_task(stopped);
         let result = self.process_messages(&mut agent).await;
         drop(stop_heartbeats);
+        let heartbeats_end = tokio::time::Instant::now() + STOP_GRACE;
         if result.is_err() {
             heartbeats.abort();
         } else {
@@ -348,7 +350,11 @@ impl AgentRuntime {
         result?;
 
         // A registration that is still on its way must not come after the end of it.
-        let _ = heartbeats.await;
+        // A registry that does not answer must not keep the agent from stopping.
+        if tokio::time::timeout_at(heartbeats_end, &mut heartbeats).await.is_err() {
+            tracing::warn!("The last heartbeat was not answered in time");
+            heartbeats.abort();
+        }
 
         // Deregister agent
         if let Some(client) = &mut self.registry_client {

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sw4rm_sdk::clients::RouterClient;
@@ -21,6 +21,8 @@ type Answer<T> = std::result::Result<Response<T>, Status>;
 enum Seen {
     Registered,
     Deregistered,
+    /// One that gets no answer.
+    Heartbeat,
     Subscribed,
     /// Message ID, stage, error code.
     Ack(String, i32, i32),
@@ -38,6 +40,8 @@ struct Services {
     known: Arc<Mutex<HashSet<String>>>,
     /// How long the registry takes to register an agent.
     register_ms: Arc<AtomicU64>,
+    /// Whether the registry leaves heartbeats without an answer.
+    silent: Arc<AtomicBool>,
     /// A router from before 0.7.0 has no AckDelivery.
     old_router: bool,
 }
@@ -68,6 +72,10 @@ impl registry::registry_service_server::RegistryService for Services {
         &self,
         request: Request<registry::HeartbeatRequest>,
     ) -> Answer<registry::HeartbeatResponse> {
+        if self.silent.load(Ordering::SeqCst) {
+            self.seen.send(Seen::Heartbeat).unwrap();
+            std::future::pending::<()>().await;
+        }
         let ok = self
             .known
             .lock()
@@ -204,12 +212,17 @@ impl Run {
     }
 
     async fn start_with(dir: &Path, old_router: bool) -> Self {
+        Self::start_timed(dir, old_router, 30_000).await
+    }
+
+    async fn start_timed(dir: &Path, old_router: bool, timeout_ms: u64) -> Self {
         let (tx, seen) = unbounded_channel();
         let services = Services {
             seen: tx.clone(),
             stream: Default::default(),
             known: Default::default(),
             register_ms: Default::default(),
+            silent: Default::default(),
             old_router,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,6 +247,7 @@ impl Run {
         let mut config =
             AgentConfig::new("agent".to_string(), "Agent".to_string()).with_endpoints(endpoints);
         config.heartbeat_interval_ms = 20;
+        config.timeout_ms = timeout_ms;
         let preemption = PreemptionManager::new();
         let agent = TestAgent {
             config: config.clone(),
@@ -369,6 +383,23 @@ async fn an_agent_that_stops_while_it_registers_again_is_not_left_registered() {
     run.end().await.unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(known.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_registry_that_does_not_answer_a_heartbeat_does_not_block_the_stop() {
+    let stop = |timeout_ms| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Run::start_timed(dir.path(), false, timeout_ms).await;
+        run.services.silent.store(true, Ordering::SeqCst);
+        run.until(Seen::Heartbeat).await;
+        run.preemption.request_preemption(None);
+        // The grace time is 8 seconds.
+        let stopped = tokio::time::timeout(Duration::from_secs(20), run.until(Seen::Deregistered));
+        assert!(stopped.await.is_ok(), "still waiting with timeout_ms {timeout_ms}");
+        run.end().await.unwrap();
+    };
+    // The default time limit, and none.
+    tokio::join!(stop(30_000), stop(0));
 }
 
 #[tokio::test]
