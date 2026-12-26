@@ -418,4 +418,25 @@ describe('one writer per activity file', () => {
     }
     expect(open(file).size).toBe(1);
   }, 60_000);
+
+  it.runIf(process.platform === 'linux')('lets another process in after a failed load, but not after a good one', () => {
+    const source = path.resolve(import.meta.dirname, '../src/persistentActivityBuffer.ts');
+    const tsx = createRequire(import.meta.url).resolve('tsx');
+    const elsewhere = (file: string) => spawnSync(process.execPath, ['--import', tsx, '--input-type=module', '-e', `
+      const { PersistentActivityBuffer, JSONFilePersistence } = await import(${JSON.stringify(source)});
+      new PersistentActivityBuffer({ persistence: new JSONFilePersistence(${JSON.stringify(file)}) });
+    `], { encoding: 'utf-8' }).stderr;
+    const file = tempFile();
+    fs.writeFileSync(file, '{');
+    expect(() => open(file)).toThrow('corrupted');
+    expect(elsewhere(file)).toContain('corrupted');
+
+    fs.unlinkSync(file);
+    const first = open(file);
+    first.recordIncoming({ message_id: 'a' });
+    first.flush();
+    fs.writeFileSync(file, '{');
+    expect(() => open(file)).toThrow('corrupted'); // The first buffer took the lock before.
+    expect(elsewhere(file)).toContain('is in use');
+  }, 60_000);
 });

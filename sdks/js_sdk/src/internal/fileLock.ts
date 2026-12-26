@@ -6,6 +6,8 @@ import { basename, dirname, resolve } from 'node:path';
 interface Lock {
   owner: object;
   server?: net.Server;
+  /** Whether it was asked for again, so that another buffer may depend on it. */
+  shared?: boolean;
 }
 
 // One table per process, even if both the ESM and the CommonJS build are loaded.
@@ -46,7 +48,7 @@ function listen(name: string): net.Server | undefined {
  *
  * Returns false if another process is the writer. Within this process a new
  * owner replaces the old one, which finds out when it asks again with `renew`.
- * The lock lasts until the process ends.
+ * The lock lasts until the process ends, or until `unlockFile`.
  */
 export function lockFile(file: string, owner: object, renew: boolean): boolean {
   const name = lockName(file);
@@ -54,10 +56,20 @@ export function lockFile(file: string, owner: object, renew: boolean): boolean {
   if (held) {
     if (held.owner !== owner && renew) return false;
     held.owner = owner;
+    held.shared ||= !renew;
     return true;
   }
   const server = listen(name);
   if (server && !server.listening) return false;
   locks.set(name, { owner, server });
   return true;
+}
+
+/** Give up the lock of `file` if `owner` holds it and nobody else ever did here. */
+export function unlockFile(file: string, owner: object): void {
+  const name = lockName(file);
+  const held = locks.get(name);
+  if (held?.owner !== owner || held.shared) return;
+  held.server?.close();
+  locks.delete(name);
 }
